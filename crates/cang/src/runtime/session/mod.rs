@@ -55,6 +55,54 @@ use profile::CangHostProfiler;
 use rootfs::task::{HostBtrfsRootfsCommands, TaskRootfsLease, TaskRootfsManager};
 use supervisor::{HostSupervisor, Supervisor};
 
+// ---------------------------------------------------------------------------
+// PROTOTYPE: one extra block disk (`CANG_PROTO_EXTRA_DISK`)
+// ---------------------------------------------------------------------------
+
+/// One extra read-write block disk for the root-on-blk measurement arms
+/// (`tools/root-on-blk`). Those arms compare the same root tree over virtio-fs
+/// and over btrfs on virtio-blk inside a single guest, which needs a second disk;
+/// cang has no CLI surface for one, and this is deliberately the only place that
+/// reads the variable. A launch without it is unchanged.
+fn proto_extra_disk() -> Option<PathBuf> {
+    proto_extra_disk_from(env::var_os(PROTO_EXTRA_DISK_ENV))
+}
+
+fn proto_extra_disk_from(value: Option<OsString>) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// The serial the guest sees for that disk. No arm finds the device by it -
+/// device letters depend on attachment order - so the probe looks the image up
+/// by its own btrfs label.
+const PROTO_EXTRA_DISK_ID: &str = "cang-proto-extra";
+const PROTO_EXTRA_DISK_ENV: &str = "CANG_PROTO_EXTRA_DISK";
+
+#[cfg(test)]
+mod proto_extra_disk_tests {
+    use super::proto_extra_disk_from;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn an_unset_or_empty_variable_attaches_nothing() {
+        assert_eq!(proto_extra_disk_from(None), None);
+        assert_eq!(proto_extra_disk_from(Some(OsString::from(""))), None);
+    }
+
+    #[test]
+    fn a_path_attaches_that_disk() {
+        assert_eq!(
+            proto_extra_disk_from(Some(OsString::from("/tmp/tree.raw"))),
+            Some(PathBuf::from("/tmp/tree.raw"))
+        );
+    }
+}
+
 pub(crate) fn run_image_command(command: ImageCacheCommand) -> Result<String> {
     let cwd = env::current_dir()?
         .canonicalize()
@@ -530,6 +578,16 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     // share for it.
                     let launch_mounts = plan.bind_mounts.clone();
                     let mut launch_disks = disks.attachments();
+                    // PROTOTYPE ARM ONLY: one extra block disk named by the environment, so
+                    // an experiment can compare the same bytes over virtio-blk and virtio-fs
+                    // inside one guest. Not a CLI surface; nothing else may depend on it.
+                    if let Some(path) = proto_extra_disk() {
+                        launch_disks.push(config::DiskAttachment {
+                            id: PROTO_EXTRA_DISK_ID.to_owned(),
+                            path,
+                            read_only: false,
+                        });
+                    }
                     let mut extra_env = disks.env_pairs();
                     if let Some(disk) = &workspace_disk {
                         launch_disks.push(workspace::attachment(disk));
