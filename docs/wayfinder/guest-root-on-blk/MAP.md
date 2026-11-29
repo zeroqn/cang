@@ -33,7 +33,7 @@ measured 1.7-1.8x write regression
 (`notes/01-root-on-blk-arm-2026-11-28.md`) belongs to the *rejected* design and is
 kept only as its price; the costs that matter now are overlay copy-up and tmpfs
 RAM (`tickets/09-copy-up-and-ram-arm`), and the design lives or dies on whether
-the pinned 7.3.1 kernel accepts tmpfs as an upperdir
+the pinned 7.3.6 kernel accepts tmpfs as an upperdir
 (`tickets/08-tmpfs-overlay-upper`).
 
 ## Notes
@@ -99,6 +99,31 @@ comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
   writable layer is a `--mem`-capped tmpfs upper, and the 1.7-1.8x belongs to the
   rejected writable-btrfs-root design. No write lever ships; `noatime` is
   unconditional.
+
+- [Can libkrun's init mount the root overlay, and what survives that pivot?](tickets/01-pivot-vs-pid1.md)
+  (2026-11-29): the pivot is already in the fork - the overlay belongs between the
+  image mount and the `MS_MOVE`, before `mount_shared_root()`, with **one** tmpfs
+  carrying `/upper`+`/work` and `/` ending on the overlay's superblock. One
+  `LibkrunApi` method cannot carry it (the mount needs data and a guest-side
+  step), the fork's C ABI already exports the setter, and `root=/dev/vda` is
+  unreachable because `CONFIG_BLK_DEV_INITRD=n` - the bootstrap virtio-fs root is
+  mandatory.
+
+- [What do seccomp and Landlock need for a read-only-root boot with a tmpfs upper?](tickets/06-confinement.md)
+  (2026-11-29): zero seccomp delta (the 105-entry allowlist already covers the
+  block path, and `mount`/`umount2` are guest-side and pinned absent), Landlock
+  already grants a read-only image via `disk_rule`, and all four firmware configs
+  carry `OVERLAY_FS`/`TMPFS*`/`BTRFS_FS`/`VIRTIO_BLK`. Load-bearing: the image must
+  live **outside every read-write-granted ancestor**, or its `ReadOnly` rule is
+  theatre - which constrains where the image is stored.
+
+- [Does the pinned 7.3.6 kernel accept a tmpfs upperdir for overlayfs?](tickets/08-tmpfs-overlay-upper.md)
+  (2026-11-29): **yes, every probe passes** - `d_type`, `O_TMPFILE`,
+  `RENAME_WHITEOUT` (tmpfs mints the char 0/0), xattrs, fh decode - with
+  `trusted.*` and no `userxattr`; `MS_MOVE` carries the overlay; one tmpfs bounds
+  `/upper`+`/work` under one `size=`, its cap is `ENOSPC` on `write` and `SIGBUS` on
+  a faulted mmap, and `fsync` is a noop. Constraint it exposed: renaming a **lower
+  directory** is `EXDEV` unless the mount passes `redirect_dir=on`.
 
 ## Not yet specified
 

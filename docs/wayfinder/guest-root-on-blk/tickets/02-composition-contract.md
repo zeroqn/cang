@@ -33,7 +33,15 @@ Decide, with bob in the room, the composition contract:
 4. **`require_real_etc_dir`'s rule** (a real `/etc`, not the image's symlink):
    does the overlay make it moot, or does the guest still need the check on the
    *upper's* `/etc`?
-5. **The upper's cap rule**: a fraction of `--mem` (Q5 = b), with the `ENOSPC`
+5. **`redirect_dir`**: `08-tmpfs-overlay-upper` found that renaming a **lower
+   directory** returns `EXDEV` at the default `redirect_dir=follow`, and only
+   `redirect_dir=on` makes it work (by writing `trusted.overlay.redirect` into the
+   upper). Decide whether the mount passes it: a root tree gets directory renames
+   when a package manager moves `/usr/lib/x` or a build's `mv` crosses a
+   directory that lives in the lower. Say which of the two, and what `on` costs
+   (an extra xattr write per redirected rename, and the redirect's lifetime in
+   the upper).
+6. **The upper's cap rule**: a fraction of `--mem` (Q5 = b), with the `ENOSPC`
    message naming the cap. Pin the fraction, and say what the guest does when a
    mount (`/tmp`?) should have its own tmpfs instead of sharing the upper's.
 

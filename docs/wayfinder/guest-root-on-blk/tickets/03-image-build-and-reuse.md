@@ -34,7 +34,13 @@ the first draft of this ticket assumed, and leaves a build problem:
    *content* of the store/tree (the `/nix` lower keys on sorted store names)?
    Which one survives an image rebuild that changes nothing relevant, and what
    does `cang` do when the image is present but stale?
-5. **Read-only enforcement.** The image is attached read-only in the fork
+5. **Where the image is allowed to live.** `06-confinement` found the image's
+   `ReadOnly` Landlock rule is only real if no ancestor grants read-write: inside
+   the per-task state dir (`landlock.rs:275-282`) it would be writable in fact
+   while reporting `MountEnforced`. The image is shared by every guest, so it
+   cannot live in a task dir at all - decide the directory, its permissions, and
+   what proves the rule (a Landlock audit, not a config read).
+6. **Read-only enforcement.** The image is attached read-only in the fork
    (`fs_device_new`'s sibling `block_device_new(&disk.id, &disk.path, read_only)`)
    and mounted `-o ro`; say what proves at the guest that it is *not* writable,
    and what the launch does when the host path is a symlink or a device.
