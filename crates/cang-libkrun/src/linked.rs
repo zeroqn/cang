@@ -280,6 +280,35 @@ impl LibkrunApi for LinkedLibkrunApi {
         Ok(handle)
     }
 
+    fn init_builder_root_disk(
+        &mut self,
+        handle: Handle,
+        device: &str,
+        fstype: Option<&str>,
+        options: Option<&str>,
+    ) -> Result<Handle> {
+        let builder = self.take_kind(handle, "init builder", as_init_builder)?;
+        self.put(
+            handle,
+            Slot::InitBuilder(builder.set_root_disk_remount(device, fstype, options)),
+        );
+        Ok(handle)
+    }
+
+    fn init_builder_root_overlay(
+        &mut self,
+        handle: Handle,
+        upper_mib: u64,
+        bind_targets: &[&str],
+    ) -> Result<Handle> {
+        let builder = self.take_kind(handle, "init builder", as_init_builder)?;
+        self.put(
+            handle,
+            Slot::InitBuilder(builder.set_root_overlay(upper_mib, bind_targets)),
+        );
+        Ok(handle)
+    }
+
     fn init_builder_build(&mut self, handle: Handle) -> Result<Handle> {
         let builder = self.take_kind(handle, "init builder", as_init_builder)?;
         // See the module comment: the config outlives the VM.

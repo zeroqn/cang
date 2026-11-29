@@ -91,7 +91,6 @@ fn proto_root_image() -> Option<PathBuf> {
     proto_extra_disk_from(env::var_os(PROTO_ROOT_IMAGE_ENV))
 }
 
-const PROTO_ROOT_IMAGE_ID: &str = "cang-proto-root";
 const PROTO_ROOT_IMAGE_ENV: &str = "CANG_PROTO_ROOT_IMAGE";
 
 #[cfg(test)]
@@ -602,7 +601,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     }
                     if let Some(path) = proto_root_image() {
                         launch_disks.push(config::DiskAttachment {
-                            id: PROTO_ROOT_IMAGE_ID.to_owned(),
+                            id: crate::runtime::launch::config::ROOT_IMAGE_DISK_ID.to_owned(),
                             path,
                             read_only: true,
                         });

@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::runtime::launch::config::{LaunchConfig, NetworkMode};
+use crate::runtime::launch::config::{LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID};
 use crate::runtime::publish::tsi_port_forwards;
 use crate::runtime::seccomp::{self, SeccompMode};
 use crate::runtime::session::supervisor::rlimits::host_nofile_hard_limit;
@@ -752,9 +752,23 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             "krun_init_builder_env",
             self.api.init_builder_env(init, &env),
         )?;
+        // A block-root launch has no `/workspace` graft yet - the farm carries no
+        // such directory and the rendezvous bind is not implemented - so its
+        // workdir is the root. Chdir'ing into a missing directory kills the guest
+        // before the payload runs, and creating an empty one would silently look
+        // like a workspace with no files in it.
+        let root_image = config
+            .disks
+            .iter()
+            .position(|disk| disk.id == ROOT_IMAGE_DISK_ID);
+        let workdir = if root_image.is_some() {
+            "/"
+        } else {
+            config.workdir.as_str()
+        };
         init = setup(
             "krun_init_builder_workdir",
-            self.api.init_builder_workdir(init, &config.workdir),
+            self.api.init_builder_workdir(init, workdir),
         )?;
         let guest_nofile_rlimit = guest_nofile_rlimit_entry(host_nofile_hard_limit);
         tracing::debug!(
@@ -775,6 +789,51 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
                 self.api.init_builder_dhcp(init, true),
             )?;
             tracing::debug!("krun_init_builder_dhcp: complete");
+        }
+        // A root image attached as a disk becomes the guest's root: the init
+        // mounts it read-only as an overlay lower and pivots. The device name is
+        // positional (virtio-blk letters follow attachment order), so it is
+        // derived from this disk's index rather than probed, and the overlay's
+        // tmpfs is a quarter of the guest's RAM, the cap the composition
+        // contract fixed.
+        if let Some(index) = root_image {
+            let device = format!("/dev/vd{}", (b'a' + index as u8) as char);
+            let upper_mib = u64::from(config.ram_mib) / 4;
+            tracing::debug!(
+                device = %device,
+                upper_mib,
+                "krun_init_builder_set_root_disk_remount: begin"
+            );
+            init = setup(
+                "krun_init_builder_set_root_disk_remount",
+                self.api
+                    .init_builder_root_disk(init, &device, Some("btrfs"), None),
+            )?;
+            // Every path the guest's own init validates, plus every mount this
+            // launch still serves from the host: the overlay carries the launch's
+            // contract, and the init binds each one from the rendezvous. The list
+            // is the same one cang-guest-init checks
+            // (`crates/cang-guest-init/src/guest_init/runtime/cang.rs:24-30`); a
+            // target with no directory in the share fails the boot by name rather
+            // than leaving an empty mountpoint behind.
+            let mut bind_targets: Vec<&str> = vec![
+                "/workspace",
+                "/home/dev/.pi",
+                "/home/dev/.zvec-grep",
+                "/home/dev/.local/share/cortexkit",
+                "/home/dev/.cargo",
+            ];
+            for mount in &config.mounts {
+                if !bind_targets.iter().any(|known| *known == mount.target) {
+                    bind_targets.push(mount.target.as_str());
+                }
+            }
+            init = setup(
+                "krun_init_builder_set_root_overlay",
+                self.api
+                    .init_builder_root_overlay(init, upper_mib, &bind_targets),
+            )?;
+            tracing::debug!("krun_init_builder_set_root_overlay: complete");
         }
         let init_config = setup("krun_init_builder_build", self.api.init_builder_build(init))?;
         tracing::debug!(init_config, "krun_init_config_apply_in: begin");

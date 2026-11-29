@@ -51,6 +51,8 @@ enum Call {
     InitBuilderWorkdir(usize, String),
     InitBuilderRlimits(usize, Vec<String>),
     InitBuilderDhcp(usize, bool),
+    InitBuilderRootDisk(usize, String, Option<String>, Option<String>),
+    InitBuilderRootOverlay(usize, u64, Vec<String>),
     InitBuilderBuild(usize),
     InitConfigApplyIn(usize, usize, usize),
     MmioDeviceManagerNew,
@@ -229,6 +231,41 @@ impl LibkrunApi for FakeLibkrunApi {
     fn init_builder_dhcp(&mut self, builder: usize, enable: bool) -> Result<usize> {
         self.record(Call::InitBuilderDhcp(builder, enable));
         self.checked("krun_init_builder_dhcp")?;
+        Ok(builder)
+    }
+
+    fn init_builder_root_disk(
+        &mut self,
+        builder: usize,
+        device: &str,
+        fstype: Option<&str>,
+        options: Option<&str>,
+    ) -> Result<usize> {
+        self.record(Call::InitBuilderRootDisk(
+            builder,
+            device.to_owned(),
+            fstype.map(str::to_owned),
+            options.map(str::to_owned),
+        ));
+        self.checked("krun_init_builder_set_root_disk_remount")?;
+        Ok(builder)
+    }
+
+    fn init_builder_root_overlay(
+        &mut self,
+        builder: usize,
+        upper_mib: u64,
+        bind_targets: &[&str],
+    ) -> Result<usize> {
+        self.record(Call::InitBuilderRootOverlay(
+            builder,
+            upper_mib,
+            bind_targets
+                .iter()
+                .map(|target| (*target).to_owned())
+                .collect(),
+        ));
+        self.checked("krun_init_builder_set_root_overlay")?;
         Ok(builder)
     }
 
