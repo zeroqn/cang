@@ -203,3 +203,30 @@ overlay at all, and whether the guest's exit status survives a non-virtiofs `/`
 (libkrun's carrier is gated on `statfs("/")` - `notes/03` §1.3a - and only cang's
 own carrier is exercised by the `session` arm). Those are the first two rows a
 authorized live run should be read for.
+
+## First live calibration run (2026-11-29, bob's go)
+
+Arms `refusals,boot` on this host, five launches, campaign
+`/home/dev/disp/rootblk-20261128T041752Z/arms/run1`: **`VERDICT: FAIL (12 failed, 3
+passed)`** - and that is the correct result, because nothing is implemented. The
+harness itself passed its own test: five real guests booted, consoles were captured
+and scored, the positive control passed, and the attached image reached the guest
+(`/dev/vdb: LABEL="CANG_PROTO_TREE"`).
+
+The rows that failed are the list of what implementation must deliver:
+`boot-root-is-overlay` reads `fuse` with lower/upper/work absent;
+`boot-pivot-happened` still sees `/init.krun` and `/.cang_config.json`;
+`boot-write-lands-in-shmem` reports `stdev=25, shmem_delta_kb=0`; `boot-df-reports-the-cap`
+reports the host's 150 GiB; and `refusal-no-boot-leak` is `leaked=3 of 4` because
+attaching a corrupt, non-btrfs or degenerate image is harmless today - nothing
+mounts it. Those refusals go green only when the launch starts to consume the
+image, so a harness that passed them now would be measuring a no-op.
+
+The run also found one real defect in the tool, now fixed: the plan-time image
+check ran `podman image exists` without the caller's `CONTAINERS_STORAGE_CONF` and
+refused a loaded image as `image-not-loaded`.
+
+**The ticket stays open** on the implementation, not on the harness: the arms are
+ready and calibrated, and `notes/08` records the exact command, the campaign, and
+what remains unproven (the overlay/pivot, confined flanks, and the exit-status
+carrier across a non-virtiofs `/`).

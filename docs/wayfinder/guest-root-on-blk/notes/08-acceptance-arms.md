@@ -355,3 +355,46 @@ Artifacts of this preparation: `tools/guest-root-arms/` in
 `/home/dev/cang/cang-rootblk` (uncommitted), and the selftest's own scratch dirs,
 which it removes. Nothing was written under `/home/dev/disp` outside
 `rootblk-20261128T041752Z/arms/`, and nothing there survives the self-test.
+
+## First live run, 2026-11-29 (arms `refusals,boot`)
+
+Authorized by bob as the first live calibration. Campaign
+`/home/dev/disp/rootblk-20261128T041752Z/arms/run1`, five launches, guest image
+`localhost/cang:latest`, binary `/nix/store/9b5jz8xy…-cang-0.26.3` built from the
+`proto/root-blk` worktree with the `CANG_PROTO_ROOT_IMAGE` seam (read-only attach
+only - no overlay, no pivot), `--mem 4`.
+
+**What the run proves, independent of the design:** the harness works end to end on
+this host. Five real guests booted, each console was captured and scored, the
+positive control (`blk-boot`) passed, the plan-time refusals fired with their own
+tokens, and the attached image really reached the guest - a separate one-off boot
+reports `/dev/vdb: LABEL="CANG_PROTO_TREE" TYPE="btrfs"` beside
+`/dev/vda: LABEL="CANG_CONTAINERS"`.
+
+**What it proves about the design: nothing yet, and the failures name exactly what
+is missing.** `VERDICT: FAIL (12 failed, 3 passed)`, with these read-outs:
+
+| row | read-out | what it means |
+|---|---|---|
+| `boot-vm-exit` | rc=0, `probe_done=1` | the guest ran; the arm itself is sound |
+| `boot-root-is-overlay` | `fuse`, lower/upper/work `absent` | `/` is still the virtio-fs export - the pivot is unimplemented |
+| `boot-pivot-happened` | `init=/init.krun:1 .krun_config:0 .cang_config:1` | the bootstrap paths are still visible, so no pivot happened |
+| `boot-write-lands-in-shmem` | `stdev=25 on_disk=0 shmem_delta_kb=0` | a write to `/` still goes to the share, not to RAM |
+| `boot-df-reports-the-cap` | total = 161 061 273 600 (150 GiB) | `df /` reports the host filesystem, not a tmpfs cap |
+| `refusal-*` | `leaked=3 of 4`; corrupt / non-btrfs / degenerate images all `rc=0, booted=True` | attaching a garbage image is harmless *today* precisely because nothing mounts it - the refusals are part of the unimplemented work, not of the harness |
+
+That last row is the most useful thing the run bought: the refusal arms are
+**red for the right reason** and will go green only when the launch starts to
+*consume* the image. A harness that passed them now would be measuring a no-op.
+
+**A defect the run found, and fixed:** the plan-time image check ran
+`podman image exists` without the caller's `CONTAINERS_STORAGE_CONF`, so a
+perfectly loaded image was refused as `image-not-loaded`. Fixed in
+`tools/guest-root-arms/run-arms.sh` (the preflight now reads the same storage
+config the launches use); re-run after the fix reached the launches.
+
+**Not established by this run:** anything about the overlay or pivot (no
+implementation), live behaviour under shipped seccomp/Landlock for a block root
+(the `confined` arm did not run), the `compose`/`copyup`/`compare`/`session` arms,
+and whether the guest exit status survives a non-virtiofs `/` - all still
+source-claims.
