@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::env;
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::cli::{DiskMaintenanceOptions, RuntimeOptions};
@@ -183,6 +183,36 @@ pub(crate) fn run_exec_command(
     )
 }
 
+/// The btrfs-snapshot task rootfs snapshots the image rootfs into task state, so
+/// that state has to live on btrfs. Refused here, naming the path and the
+/// backend, rather than failing inside `buildah unshare` a materialisation later
+/// with a message about a subvolume.
+const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683E;
+
+fn require_btrfs_state_root(path: &Path) -> Result<()> {
+    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    bytes.push(0);
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a NUL-terminated byte string that outlives the call,
+    // and `stat` is a valid, writable `statfs` buffer.
+    let rc = unsafe { libc::statfs(bytes.as_ptr() as *const libc::c_char, &mut stat) };
+    if rc != 0 {
+        anyhow::bail!(
+            "state location '{}' cannot be inspected ({}): the btrfs-snapshot task rootfs backend requires a btrfs state root",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    if stat.f_type as libc::c_long != BTRFS_SUPER_MAGIC {
+        anyhow::bail!(
+            "state location '{}' is not btrfs (filesystem type 0x{:x}): the btrfs-snapshot task rootfs backend requires btrfs",
+            path.display(),
+            stat.f_type as libc::c_long
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -> Result<ExitCode> {
     let mut profiler = CangHostProfiler::new_started_at(
         host_profile_enabled(&options),
@@ -306,6 +336,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
 
     match plan.task_rootfs_backend {
         TaskRootfsBackend::BtrfsSnapshot => {
+            require_btrfs_state_root(plan.state_layout.root_dir())?;
             let task_id = rootfs::task::new_task_id(&plan.workspace_slug);
             let manager = TaskRootfsManager::new(
                 plan.state_layout.root_dir().to_path_buf(),

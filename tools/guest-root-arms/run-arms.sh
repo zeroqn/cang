@@ -481,7 +481,12 @@ launch() { # launch <label> <shape:blk|vf> <mode|none> <root-image-path> <commen
   say "launch $label ($shape, mode=$mode, confined=$confined_flags)"
   local start end rc
   start="$(date +%s%N)"
-  ( cd "$dir" && env XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state" \
+  # drop_state_env exists for the non-btrfs state fixture: an XDG_STATE_HOME on
+  # the campaign dir (btrfs) would override the config the fixture writes, so
+  # the launch would never reach the filesystem under test.
+  local -a state_env=(XDG_STATE_HOME="$root/state")
+  [ "${drop_state_env:-0}" = 1 ] && state_env=()
+  ( cd "$dir" && env XDG_CONFIG_HOME="$root/config" "${state_env[@]}" \
       XDG_CACHE_HOME="$root/cache" TMPDIR="$root/tmp" \
       CONTAINERS_STORAGE_CONF="$storage_conf" CANG_IMAGE="$image_ref" \
       timeout "$timeout_s" script -q -e -c "$cang_bin ${quoted[*]}" /dev/null ) \
@@ -552,7 +557,9 @@ location = "$non_btrfs_dir/cang-arm-state"
 backend = "btrfs-snapshot"
 EOF
       launch_root="$nb_root"
+      drop_state_env=1
       launch ref-nonbtrfs blk boot "$root_image" "refusal: state root is not btrfs"
+      drop_state_env=0
       launch_root="$(arm_env "$arm")"
       # 4. an image with no tree in it: the half-migrated farm
       launch ref-degenerate blk boot "$empty_root_image" "refusal: degenerate image"

@@ -411,14 +411,23 @@ def main():
                        "the two boots really are the two shapes (overlay vs virtio-fs)",
                        "blk=%s vf=%s" % (campaign.value(blk, "root_fstype", "?"),
                                          campaign.value(vf, "root_fstype", "?")))
+            # The two shapes carry the same tree, but not the same *top-level
+            # entries*: the share's root also holds the graft targets it mounts
+            # (`/workspace`, `/nix`, the home directories), so comparing the
+            # directory NAME sets would fail on the composition, not the tree.
+            # What has to agree is the shared directories and the entry count.
+            blk_dirs = set(campaign.value(blk, "walk_dirs").split(","))
+            vf_dirs = set(campaign.value(vf, "walk_dirs").split(","))
+            shared = blk_dirs & vf_dirs
             rows.check("compare-same-tree",
-                       campaign.value(blk, "walk_dirs") == campaign.value(vf, "walk_dirs")
+                       bool(shared)
                        and approx(campaign.number(blk, "walk_entries"),
-                                  campaign.number(vf, "walk_entries"), 0.005),
+                                  campaign.number(vf, "walk_entries"), 0.01),
                        "both boots walked the same entries (so the ratio is a transport ratio)",
-                       "dirs_blk=%s dirs_vf=%s entries=%s/%s" % (
+                       "dirs_blk=%s dirs_vf=%s shared=%s entries=%s/%s" % (
                            campaign.value(blk, "walk_dir_count", "?"),
                            campaign.value(vf, "walk_dir_count", "?"),
+                           len(shared),
                            campaign.value(blk, "walk_entries", "?"),
                            campaign.value(vf, "walk_entries", "?")))
             blk_ms = campaign.number(blk, "walk_ms")

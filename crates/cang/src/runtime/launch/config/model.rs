@@ -612,5 +612,37 @@ pub(crate) fn validate_root_image(path: &Path) -> Result<()> {
             path.display()
         );
     }
+    // The magic surviving is not the superblock surviving: a damaged superblock
+    // keeps its magic and loses everything around it, and the mount then fails
+    // inside the guest, past the pivot, naming neither the file nor the damage.
+    // `bytenr` must be this superblock's own offset and the declared size must fit
+    // the file (struct btrfs_super_block: bytenr at 0x30, total_bytes at 0x70).
+    let mut head = [0_u8; 0x78];
+    file.seek(SeekFrom::Start(BTRFS_SUPERBLOCK_OFFSET - 0x40))
+        .and_then(|_| file.read_exact(&mut head))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "root image '{}' is too small to hold a btrfs superblock: {error}",
+                path.display()
+            )
+        })?;
+    let bytenr = u64::from_le_bytes(head[0x30..0x38].try_into().expect("8 bytes"));
+    let total_bytes = u64::from_le_bytes(head[0x70..0x78].try_into().expect("8 bytes"));
+    if bytenr != BTRFS_SUPERBLOCK_OFFSET - 0x40 {
+        anyhow::bail!(
+            "root image '{}' has a corrupt btrfs superblock (bytenr {bytenr}, expected \
+             {}): the magic survived but the superblock did not",
+            path.display(),
+            BTRFS_SUPERBLOCK_OFFSET - 0x40
+        );
+    }
+    if total_bytes > metadata.len() {
+        anyhow::bail!(
+            "root image '{}' is truncated or corrupt: its superblock declares \
+             {total_bytes} bytes and the file is {} bytes",
+            path.display(),
+            metadata.len()
+        );
+    }
     Ok(())
 }
