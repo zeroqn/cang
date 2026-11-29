@@ -26,6 +26,12 @@ ADR, not the implementation:
 ticket kills it (the overlay-upper viability question below is the sharpest), the
 map ends by recording that verdict with its number.
 
+**Status 2026-11-29:** the decisions are made - the pinned 7.3.6 kernel accepts a
+tmpfs upper, the init sequence is specified, the writable surface and the
+rendezvous-share mechanism are decided, the image is priced and keyed, and the
+copy-up/cap costs are measured live. What is left on the map is the **acceptance-arm
+set** (`07`) that a real boot is scored against.
+
 **Redrawn 2026-11-29** after the write-regression grill
 (`tickets/05-write-regression-levers`): bob's shape is a **read-only image shared
 by all guests** with a **tmpfs upper**, not a per-task writable btrfs root. The
@@ -157,25 +163,28 @@ comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
   miss blocks for the build rather than falling back. At most three block devices;
   the "fewer blk" rule was written about hand-grown disks, which this is not.
 
+- [What replaces host-side access to a dead guest's statuses and root?](tickets/04-host-postmortem-and-preserve-debug.md)
+  (2026-11-29): statuses are written through the **rendezvous share** into a
+  host-visible per-task directory, so a dead guest's `scx`/`nix-prep`/`podman-prep`/
+  `fd-pressure`/`responsive` statuses are readable on the host with no new device
+  and no new channel; `--preserve-debug` keeps the state dir, the console log and
+  those statuses and never materialises the tmpfs upper; a dead guest's root is
+  inspected offline from the image recipe, not by mounting it; and the refusal
+  names what is preserved and where.
+
 ## Not yet specified
 
-- The device count in practice: a launch now has up to three block devices (root
-  image, container store, `/nix` lower). `03` records the two-device fallback;
-  what is unmeasured is whether three virtio-blk devices cost anything at boot.
-- Whether this is a mode (`--root=blk`) or becomes the default, and what happens
-  on a host whose state root is not btrfs (the task-rootfs backend already
-  requires btrfs, so this may be a non-question).
+- Whether three virtio-blk devices cost anything measurable at boot (root image,
+  container store, `/nix` lower); `03` records the two-device fallback.
+- Whether root-on-blk is a mode (`--root=blk`) or the default, and the refusal a
+  non-btrfs state root gets (today's task-rootfs backend already needs btrfs, so
+  this may be a non-question).
 - aarch64 and the `-kvm-lto`/`-kvm` firmware variants: same defconfig symbols,
   untested.
-- Whether a task that writes a lot (a package install into `/usr`, a build into
-  `/opt`) is meant to work at all under a volatile upper, or whether the docs
-  simply say "the root is disposable; put build output on `/workspace`". The
-  copy-up numbers bound it - a 100 MiB rewrite costs 38.7 ms and its bytes in RAM -
-  so this is now a documentation decision more than a technical one.
-- Whether the upper's 25 % cap needs a floor for sub-2 GiB `--mem` launches
-  (`09`'s arm suggested 512 MiB, which would exceed 25 % at `--mem 1`).
-- What `attr_timeout`/`entry_timeout` freshness means for the *grafts* that stay
-  on virtio-fs once the root is no longer a share.
+- Documentation shape for "the root is disposable": where build output belongs
+  (`/workspace`), and what a task loses when it dies mid-write. Now a writing
+  decision rather than a technical one - the copy-up numbers bound it.
+- Whether the upper's 25 % cap needs a floor for sub-2 GiB `--mem` launches.
 
 ## Out of scope
 
