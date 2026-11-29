@@ -1,7 +1,7 @@
 ---
 label: wayfinder:prototype
 title: What do copy-up and the tmpfs cap actually cost a task?
-status: in_progress
+status: closed
 blocked_by: [08-tmpfs-overlay-upper]
 claimed_by: "proto-copyup-arm"
 ---
@@ -112,3 +112,58 @@ init ordering/`MS_MOVE`/exit-code carrier stay `tickets/01`'s; `--seccomp=off
 --landlock=off` throughout; no concurrent-guest sharing; and the fixture's
 100 MiB file is synthetic (the real root entries are 17 MB, so no real copy-up
 approaches it).
+
+## Resolution (2026-11-29, `proto-copyup-arm` + pi)
+
+Four boots with the shipped composition built *inside* an ordinary guest (the
+fork has no overlay step yet): the campaign's btrfs image mounted `ro` as the
+lower, **one** 1 536 MiB tmpfs carrying `/upper`+`/work`, `redirect_dir` varied per
+arm. Evidence and the full tables: `notes/07-copy-up-and-ram-arm.md`.
+
+**The composition is what the design says it is.** `stat -f` on the overlay
+reports `overlayfs` with 393 216 blocks x 4 096 = 1 610 612 736 B - exactly the
+tmpfs's `size=`, so `df /` reports the cap; a write succeeds immediately with **no
+remount step**; a write to the lower returns `EROFS`; and `btrfs filesystem df` of
+the lower is **byte-identical before and after every copy-up**, which is the
+read-only image's proof that a task cannot write it.
+
+**1. Copy-up costs the file's bytes, and nothing more.** 1 MiB: 2.6 ms, `Shmem`
++976 kB. 100 MiB: 38.7 ms, `Shmem` +102 236 kB. `chmod` of the same 100 MiB file:
+37.1 ms - **identical to a one-byte write**, so it is a full data copy (metacopy is
+off and a btrfs->tmpfs clone is impossible). Cold, the same 100 MiB copy ranged
+**219-3 159 ms**, and that spread is the *lower's* page cache, not the upper. The
+practical rule for the composition contract: a root made of store symlinks and
+small `/etc` files copies up in microseconds; a task that rewrites a large image
+file pays its bytes once per boot.
+
+**2. No whole-directory copy worry.** Unlinking inside a 1 002-entry lower
+directory costs 0.61-0.65 ms and puts an empty directory plus one char-0/0
+whiteout in the upper - the lower's other 1 001 entries are not touched. Renaming
+over a lower file: 0.31-0.38 ms. Renaming a lower **directory**: `EXDEV(18)` at
+the default, **works with `redirect_dir=on`** at 0.21-0.27 ms and copies no data -
+which ratifies ticket `02`'s decision with a number.
+
+**3. The cap fails cleanly, and never through the OOM killer.** With `size=64M`,
+`write(2)` stopped at exactly 67 108 864 B with **`ENOSPC(28)`**, and a faulted
+mmap died with **`SIGBUS`** at 66 060 288 B in the forked child that owned it - the
+guest survived (`MemAvailable` 3.5 GiB), `oom_kill` stayed 0, and the space was
+recoverable by unlinking. So the cap is a local, attributable failure: a task that
+fills it learns what it filled. `fsync` on the upper costs 0.001 ms against
+3.5-5.4 ms through the virtio-fs root.
+
+**4. Do not key on `st_ino`.** `index=off` (the default) means a copied-up file
+does not share the lower's inode, and a lower hard link is broken by copy-up; any
+tool that identifies files by inode across a copy-up will be wrong.
+
+**Recommendation on the cap (bob's call, and ticket `02` already fixed 25 %):**
+25 % of `--mem`, as decided - at `--mem 4` that is 1 GiB, some 3 million times a
+task-shaped workload's real root writes (`notes/02`: ~0.35 kB). The arm also
+suggested a **512 MiB floor**; I have not adopted it, because `--mem` accepts any
+positive GiB (`crates/cang/src/cli/mod.rs:1276-1285`) and at `--mem 1` a 512 MiB
+floor would exceed the 25 % rule. Worth a decision only if sub-2 GiB launches are
+a real target, and then it belongs in `02`, not here.
+
+**Not established:** the pivot, init ordering and `MS_MOVE` (this arm composes the
+overlay inside a normally booted guest, so ticket `01`'s sequence stays a source
+claim); behaviour under real seccomp/Landlock (`=off` throughout); concurrent
+guests sharing one image; and a single stable number for a cold 100 MiB copy.

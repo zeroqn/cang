@@ -135,6 +135,16 @@ comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
   each their own tmpfs. A failed bind mount is a hard refusal, never an empty
   directory.
 
+- [What do copy-up and the tmpfs cap actually cost a task?](tickets/09-copy-up-and-ram-arm.md)
+  (2026-11-29): copy-up costs exactly the file's bytes (1 MiB: 2.6 ms, 100 MiB:
+  38.7 ms, and `chmod` the same as a write); unlinking inside a 1 002-entry lower
+  directory does not copy the directory; a lower-directory rename is `EXDEV(18)`
+  without `redirect_dir=on` and 0.21-0.27 ms with it; the cap fails as a clean
+  `ENOSPC(28)` / `SIGBUS` with the guest alive and no OOM kill; `fsync` on the upper
+  is free; and the read-only lower stays byte-identical throughout. Do not key on
+  `st_ino` - `index=off` gives a copied-up file a new inode and breaks lower hard
+  links.
+
 ## Not yet specified
 
 - How this interacts with `--workspace-disk` (which already puts `/workspace`
@@ -149,7 +159,11 @@ comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
   untested.
 - Whether a task that writes a lot (a package install into `/usr`, a build into
   `/opt`) is meant to work at all under a volatile upper, or whether the docs
-  simply say "the root is disposable; put build output on `/workspace`".
+  simply say "the root is disposable; put build output on `/workspace`". The
+  copy-up numbers bound it - a 100 MiB rewrite costs 38.7 ms and its bytes in RAM -
+  so this is now a documentation decision more than a technical one.
+- Whether the upper's 25 % cap needs a floor for sub-2 GiB `--mem` launches
+  (`09`'s arm suggested 512 MiB, which would exceed 25 % at `--mem 1`).
 - What `attr_timeout`/`entry_timeout` freshness means for the *grafts* that stay
   on virtio-fs once the root is no longer a share.
 

@@ -123,3 +123,13 @@ host without a new disk or a new channel.
 leaves it to the `/nix` lower (`03-image-build-and-reuse`, which decides how many
 block disks a launch has), the `--workspace-disk` interaction, and mode-versus-
 default.
+
+**Confirmed live (2026-11-29, `notes/07-copy-up-and-ram-arm.md`):** the 25 % cap
+fails as a clean `ENOSPC(28)` on `write` and `SIGBUS` on a faulted mmap in a
+`size=64M` arm, with the guest alive and no OOM kill; `redirect_dir=on` makes a
+lower-directory rename work at 0.21-0.27 ms copying no data, against `EXDEV(18)` at
+the default; copy-up costs the file's bytes (1 MiB: 2.6 ms; 100 MiB: 38.7 ms) and
+`chmod` costs the same as a write; unlinking inside a 1 002-entry lower directory
+does not copy the directory; and the lower image stays byte-identical through all
+of it. One caveat for anything that identifies files by inode: with `index=off` a
+copy-up breaks lower hard links and gives the file a new `st_ino`.
