@@ -389,7 +389,7 @@ esac
 command -v podman >/dev/null 2>&1 || refuse no-podman "podman is not on PATH (nix develop provides it)"
 command -v script >/dev/null 2>&1 || refuse no-script "script(1) is not on PATH (util-linux)"
 command -v timeout >/dev/null 2>&1 || refuse no-timeout "timeout(1) is not on PATH"
-podman image exists "$image_ref" >/dev/null 2>&1 ||
+CONTAINERS_STORAGE_CONF="$storage_conf" podman image exists "$image_ref" >/dev/null 2>&1 ||
   refuse image-not-loaded "$image_ref is not in containers storage ($storage_conf)"
 
 # ---- the plan file, and the dry-run ---------------------------------------

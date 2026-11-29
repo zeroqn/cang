@@ -82,6 +82,18 @@ fn proto_extra_disk_from(value: Option<OsString>) -> Option<PathBuf> {
 const PROTO_EXTRA_DISK_ID: &str = "cang-proto-extra";
 const PROTO_EXTRA_DISK_ENV: &str = "CANG_PROTO_EXTRA_DISK";
 
+/// PROTOTYPE ARM ONLY: the root image, attached read-only from
+/// `CANG_PROTO_ROOT_IMAGE`. This is the `--surface env` seam the acceptance arms
+/// drive (`tools/guest-root-arms/`); it attaches the image and nothing else - the
+/// overlay and the pivot are not implemented, so a guest booted with it still has
+/// a virtio-fs `/` and the `boot` arm is expected to fail its rows.
+fn proto_root_image() -> Option<PathBuf> {
+    proto_extra_disk_from(env::var_os(PROTO_ROOT_IMAGE_ENV))
+}
+
+const PROTO_ROOT_IMAGE_ID: &str = "cang-proto-root";
+const PROTO_ROOT_IMAGE_ENV: &str = "CANG_PROTO_ROOT_IMAGE";
+
 #[cfg(test)]
 mod proto_extra_disk_tests {
     use super::proto_extra_disk_from;
@@ -586,6 +598,13 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             id: PROTO_EXTRA_DISK_ID.to_owned(),
                             path,
                             read_only: false,
+                        });
+                    }
+                    if let Some(path) = proto_root_image() {
+                        launch_disks.push(config::DiskAttachment {
+                            id: PROTO_ROOT_IMAGE_ID.to_owned(),
+                            path,
+                            read_only: true,
                         });
                     }
                     let mut extra_env = disks.env_pairs();
