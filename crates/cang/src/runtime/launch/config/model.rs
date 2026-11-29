@@ -567,3 +567,50 @@ pub(crate) struct LaunchConfig {
     pub(crate) seccomp: SeccompMode,
     pub(crate) landlock: LandlockMode,
 }
+/// The root image a launch was handed: a regular file whose superblock is btrfs.
+///
+/// Refused here, at plan time, with the reason in the message, because the
+/// alternative is what an earlier build did: attach whatever the caller named and
+/// let the guest fail somewhere past the pivot with a mount error that names
+/// neither the file nor the problem (arms `refusals`, `notes/11`).
+// The superblock starts at 64 KiB; its magic sits 0x40 into `struct
+// btrfs_super_block` (csum[32], fsid[16], bytenr, flags, then magic), so the
+// eight bytes to compare are at 0x1_0040.
+const BTRFS_SUPERBLOCK_OFFSET: u64 = 0x1_0040;
+const BTRFS_MAGIC: &[u8; 8] = b"_BHRfS_M";
+
+pub(crate) fn validate_root_image(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+        anyhow::anyhow!(
+            "root image '{}' does not exist or cannot be read: {error}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        anyhow::bail!(
+            "root image '{}' is not a regular file (a directory, symlink or device is refused)",
+            path.display()
+        );
+    }
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        anyhow::anyhow!("root image '{}' cannot be opened: {error}", path.display())
+    })?;
+    let mut magic = [0_u8; 8];
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(BTRFS_SUPERBLOCK_OFFSET))
+        .and_then(|_| file.read_exact(&mut magic))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "root image '{}' is too small to hold a btrfs superblock: {error}",
+                path.display()
+            )
+        })?;
+    if &magic != BTRFS_MAGIC {
+        anyhow::bail!(
+            "root image '{}' is not a btrfs filesystem (bad superblock magic at 64 KiB); \
+             build it with `mkfs.btrfs --rootdir`",
+            path.display()
+        );
+    }
+    Ok(())
+}

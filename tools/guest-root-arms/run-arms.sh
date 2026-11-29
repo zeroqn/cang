@@ -455,6 +455,10 @@ launch() { # launch <label> <shape:blk|vf> <mode|none> <root-image-path> <commen
       flag) args+=(--root-image "$image_path") ;;
       env) export CANG_PROTO_ROOT_IMAGE="$image_path" ;;
     esac
+  else
+    # The control shape is the share. An exported seam would make the control
+    # boot the shape it is meant to contrast with: run18 read overlayfs on both.
+    unset CANG_PROTO_ROOT_IMAGE
   fi
   [ "$mode" != none ] && args+=(-- sh -c "$(probe_cmd "$mode")")
   {
@@ -489,6 +493,9 @@ launch() { # launch <label> <shape:blk|vf> <mode|none> <root-image-path> <commen
     cat "$dir/stats0"
     printf 'launch_ms=%s\n' "$(( (end - start) / 1000000 ))"
     printf 'state_raw_count=%s\n' "$(find "$root/state" -name '*.raw' -type f 2>/dev/null | wc -l)"
+    # The containers-store disk is a *.raw under the state dir and is not an
+    # image copy, so the copy check counts what is left after removing it.
+    printf 'other_state_raw_count=%s\n' "$(find "$root/state" -name '*.raw' -type f 2>/dev/null | grep -vc 'cang-containers.raw$' || true)"
     printf 'state_raw_paths=%s\n' "$(find "$root/state" -name '*.raw' -type f 2>/dev/null | tr '\n' ' ')"
   } > "$dir/stats"
   rm -f "$dir/stats0"

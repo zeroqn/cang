@@ -600,6 +600,8 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                         });
                     }
                     if let Some(path) = proto_root_image() {
+                        // Refused by name here rather than mounted and failed later.
+                        crate::runtime::launch::config::validate_root_image(&path)?;
                         launch_disks.push(config::DiskAttachment {
                             id: crate::runtime::launch::config::ROOT_IMAGE_DISK_ID.to_owned(),
                             path,

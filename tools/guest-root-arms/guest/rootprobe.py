@@ -493,6 +493,10 @@ def mode_compose():
 
 
 def mode_compare():
+    # The shape, so a comparison boot says which shape it was: the walk
+    # alone leaves the scorer reading a field this mode never emitted.
+    fstype, _, _ = stat_f("/")
+    emit("root_fstype", fstype)
     """Only the walk: the A/B between two boots, nothing else."""
     start = time.monotonic()
     entries, links, dirs = walk()
