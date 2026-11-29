@@ -26,11 +26,19 @@ tmpfs upper**, which changes what a dead guest leaves behind:
 
 Decide:
 
-1. **Which statuses must outlive the guest**, and through which channel: a small
-   tmpfs mounted at `/run` plus a host-side pull over vsock (`cang exec`/attach
-   already reach a live guest), a per-task scratch disk (a new block disk - the
-   "fewer blk" rule applies), or "none: a dead guest's statuses are gone, and the
-   host only ever sees what it streamed".
+1. **Which statuses must outlive the guest**, and through which channel. Four
+   candidates now, the last one new and cheapest:
+   - a host-side pull over vsock while the guest is alive (`cang exec`/attach
+     already reach it) - costs nothing, but reports nothing about a guest that
+     died;
+   - a per-task scratch disk (a new block device - the "fewer blk" rule applies);
+   - "none: a dead guest's statuses are gone";
+   - **a host-visible subdirectory in the rendezvous share**
+     (`02-composition-contract`'s mechanism): the guest writes its statuses
+     through the same virtio-fs export it already mounts, and the host reads them
+     from the per-task directory afterwards - no new device, no new channel, and
+     it works after a dead guest because the file lives on the host. Say what it
+     costs (a write per status update over FUSE, and a host directory per task).
 2. **What `--preserve-debug` means now** (`crates/cang/src/cli/mod.rs:281`,
    cleanup at `runtime/session/mod.rs:521`): keep nothing, keep the console log
    only, or materialise the upper's contents somewhere before teardown (and who

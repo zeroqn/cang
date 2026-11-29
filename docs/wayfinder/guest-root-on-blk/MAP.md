@@ -12,8 +12,8 @@ nothing a task writes ever touches a disk. The destination is the spec plus an
 ADR, not the implementation:
 
 - the boot sequence (bootstrap virtio-fs root -> libkrun's init mounts the image
-  ro, tmpfs `/upper`+`/work`, composes the overlay, pivots) and its `LibkrunApi`
-  delta;
+  ro, tmpfs `/upper`+`/work`, composes the overlay, pivots, re-exposes the
+  rendezvous share) and its `LibkrunApi` delta;
 - where every writable path goes (the upper) and what stays a graft, plus the
   upper's cap rule;
 - how the one image per digest is built, keyed and published, and what that
@@ -124,6 +124,16 @@ comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
   `/upper`+`/work` under one `size=`, its cap is `ENOSPC` on `write` and `SIGBUS` on
   a faulted mmap, and `fsync` is a noop. Constraint it exposed: renaming a **lower
   directory** is `EXDEV` unless the mount passes `redirect_dir=on`.
+
+- [What is writable, and where does each writable path go?](tickets/02-composition-contract.md)
+  (2026-11-29): one **rendezvous** virtio-fs share (the bootstrap root) holds a
+  subdirectory per thing the guest must see, and the fork's init re-exposes it
+  inside the new root after the pivot so `cang-guest-init` can `mount --bind` each
+  target in place; `/etc` is written by the guest on the upper; `/.cang_config.json`
+  stays on the bootstrap root and is never copied; the upper's cap is 25 % of
+  `--mem`, printed, with a named `ENOSPC`; `redirect_dir=on`; `/tmp` and `/run` are
+  each their own tmpfs. A failed bind mount is a hard refusal, never an empty
+  directory.
 
 ## Not yet specified
 
