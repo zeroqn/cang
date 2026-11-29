@@ -1,0 +1,131 @@
+---
+label: wayfinder:map
+title: Booting cang's guest root from a btrfs block image
+---
+
+## Destination
+
+A **decided, specified** design for serving the guest root as a **read-only
+shared block image composed by the guest as overlayfs over a per-guest tmpfs
+upper**, so the root's metadata stops paying a FUSE round trip per entry while
+nothing a task writes ever touches a disk. The destination is the spec plus an
+ADR, not the implementation:
+
+- the boot sequence (bootstrap virtio-fs root -> libkrun's init mounts the image
+  ro, tmpfs `/upper`+`/work`, composes the overlay, pivots) and its `LibkrunApi`
+  delta;
+- where every writable path goes (the upper) and what stays a graft, plus the
+  upper's cap rule;
+- how the one image per digest is built, keyed and published, and what that
+  replaces (`/nix`'s block lower, or the farm, or both);
+- what replaces host-side visibility of a dead guest's statuses;
+- the residual costs (overlay copy-up, tmpfs RAM) measured live, and the live
+  arms that decide it.
+
+"The way is clear" means no decision is left before someone builds it - or, if a
+ticket kills it (the overlay-upper viability question below is the sharpest), the
+map ends by recording that verdict with its number.
+
+**Redrawn 2026-11-29** after the write-regression grill
+(`tickets/05-write-regression-levers`): bob's shape is a **read-only image shared
+by all guests** with a **tmpfs upper**, not a per-task writable btrfs root. The
+measured 1.7-1.8x write regression
+(`notes/01-root-on-blk-arm-2026-11-28.md`) belongs to the *rejected* design and is
+kept only as its price; the costs that matter now are overlay copy-up and tmpfs
+RAM (`tickets/09-copy-up-and-ram-arm`), and the design lives or dies on whether
+the pinned 7.3.1 kernel accepts tmpfs as an upperdir
+(`tickets/08-tmpfs-overlay-upper`).
+
+## Notes
+
+**Domain.** cang's guest root is ONE host-composed directory shared over virtio-fs
+and mounted as `/`: `runtime/vm/libkrun/launcher.rs:451` `fs_device_new(CANG_FS_ROOT_TAG,
+&config.task_rootfs, false)`, where `task_rootfs` is the *prepared root*
+(`runtime/session/supervisor/vm_child.rs:642` `with_root_export(prepared_root.root())`).
+The prepared root is built on the host: the task rootfs snapshot bind-grafted in
+(`runtime/vm/prepared_root/mod.rs:113`) then every launch mount grafted at its
+target, plus boot-written `/etc`
+(`runtime/vm/prepared_root/etc.rs:30` `materialize`, and `:46`
+`require_real_etc_dir` insists `/etc` is a *real directory* and not the image's
+symlink) and `/.cang_config.json` written straight into the root
+(`runtime/launch/config/codec.rs:22`). The launch's disks are assembled at
+`runtime/session/mod.rs:532`.
+
+**The fork already ships the pivot.** `deps/libkrun/init/init-blob/src/config.rs:354`
+`set_root_disk_remount(device, fstype, options)` writes `KRUN_BLOCK_ROOT_*` into
+the init config; `deps/libkrun/init/init-binary/src/fs.rs:152`
+`mount_block_root_device()` mounts it, `MS_MOVE`s it over `/` and chroots, and
+`init-binary/src/main.rs:75` loads `/.krun_config.json` *before* that pivot
+(`:79`). The pinned firmware has `CONFIG_BTRFS_FS=y` and `CONFIG_VIRTIO_BLK=y` in
+all four x86_64 configs and `CONFIG_BLK_DEV_INITRD` **off**
+(`deps/libkrunfw/config-libkrunfw_x86_64:2869`, `:1515`, `:243`), so no initramfs
+is needed. `crates/cang-libkrun` does not expose that call yet: the seam is
+`LibkrunApi` + `linked.rs` + one call inside `launcher.rs:727`
+`configure_init_config`.
+
+**The measured price is in hand.** `notes/01-root-on-blk-arm-2026-11-28.md`
+(6 live boots, both `/nix` shapes): a cold walk of the root's own tree is **12.2x**
+slower on virtio-fs (761 vs 62 us per entry), 200 PATH stats **6.5x**, exec a
+wash, and fsync'd writes **1.7-1.8x slower on blk**. The root tree is a
+4 792-symlink farm into `/nix/store` plus 17 MB, so the farm is cheap and the
+store is where the volume is - and the store already has a block path.
+Share the same bytes across arms and hold everything else equal (the arm lives
+in `tools/root-on-blk/` on branch `proto/root-blk`, commit `861a654f`).
+
+**The redrawn shape, and what it costs.** The image is read-only and shared by
+every concurrent guest, so there is no per-task image copy and no guest btrfs
+journal on any write; the task's writes live in a tmpfs upper whose size cap
+comes from `--mem`, and the overlay is mounted by libkrun's init, extending the
+pivot at `deps/libkrun/init/init-binary/src/fs.rs:152`
+(`set_root_disk_remount`, `init-blob/src/config.rs:354`, is not exposed by
+`crates/cang-libkrun` yet). Two consequences found while grilling: `/etc` and
+`/.cang_config.json` must be produced by the guest or the bootstrap root, not
+written into the root by the host; and **`/run` is not a tmpfs in the guest
+today** (`init-binary/src/fs.rs:24-70`, guest-init's `/run/cang` sits on the
+root), so the guest's status files would move from "readable on the host after a
+dead guest" to "gone with the RAM" - `tickets/04-host-postmortem-and-preserve-debug`.
+
+**Standing preferences for this effort.** The "fewer blk" rule from
+`docs/wayfinder/workspace-virtiofs-performance/MAP.md` applies: a new block disk
+has to displace work from an existing one, and a blk lever that only saves a
+comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
+"it pays" claim needs a confined guest. Consult the `wayfinder` and
+`domain-modeling` skills when resolving.
+
+## Decisions so far
+
+- [Is the measured write regression acceptable, or which lever fixes it?](tickets/05-write-regression-levers.md)
+  (2026-11-29): designed away - the root image is read-only and shared, the
+  writable layer is a `--mem`-capped tmpfs upper, and the 1.7-1.8x belongs to the
+  rejected writable-btrfs-root design. No write lever ships; `noatime` is
+  unconditional.
+
+## Not yet specified
+
+- How this interacts with `--workspace-disk` (which already puts `/workspace`
+  and, by derivation, the `/nix` lower on blk). If the root image also carries
+  the store, the two disks collapse into one; if not, one launch has two block
+  disks and the "fewer blk" rule has to be argued. Sharpens once
+  `03-image-build-and-reuse` answers what tree goes in the image.
+- Whether this is a mode (`--root=blk`) or becomes the default, and what happens
+  on a host whose state root is not btrfs (the task-rootfs backend already
+  requires btrfs, so this may be a non-question).
+- aarch64 and the `-kvm-lto`/`-kvm` firmware variants: same defconfig symbols,
+  untested.
+- Whether a task that writes a lot (a package install into `/usr`, a build into
+  `/opt`) is meant to work at all under a volatile upper, or whether the docs
+  simply say "the root is disposable; put build output on `/workspace`".
+- What `attr_timeout`/`entry_timeout` freshness means for the *grafts* that stay
+  on virtio-fs once the root is no longer a share.
+
+## Out of scope
+
+- 9p, a FUSE client in the guest, or virtiofsd: the fork has none of them
+  (`deps/libkrun/src/devices/src/virtio/`), and adding one is a different effort.
+- Any host-side sync-back of the guest root: the guest image is authoritative
+  (`docs/wayfinder/workspace-virtiofs-performance/MAP.md`).
+- DAX (`docs/wayfinder/workspace-virtiofs-performance` settled its own levers).
+- Making the root image writable per task (the design the arm measured). It is
+  rejected, and its numbers stay in `notes/01` as its price.
+- Keeping host-side `find`/`du` performance on the root as a goal in itself -
+  the shares that stay are measured on their own merits.
