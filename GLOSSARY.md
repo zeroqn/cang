@@ -240,6 +240,31 @@ _Avoid_: tuning knobs, responsiveness mode
 The guest's `earlyoom` process, which kills the largest memory consumer at 10% free memory, before the kernel's own killer acts. It ignores swap (this guest's swap is zram) and skips any process at `oom_score_adj` -1000, so it and the OOM guard share one protected set.
 _Avoid_: oom killer, early oom daemon
 
+
+**guest root**:
+The filesystem a task VM mounts as `/`. Today one host-composed directory exported over virtio-fs; the decided shape is a read-only block image plus a per-guest tmpfs upper (see [ADR 0010](docs/adr/0010-guest-root-on-readonly-block-image.md)).
+_Avoid_: rootfs (that is the task rootfs material, which is not the same object), container root
+
+**root image**:
+The shared, read-only, content-keyed btrfs image on virtio-blk that a guest composes as its root's overlay lower. It carries the image's root entries (the farm) and never the store.
+_Avoid_: rootfs image, base image (that is the OCI image), disk image
+
+**farm**:
+The part of an OCI image's root filesystem that the root image carries: every top-level entry except `nix/` and `workspace/`, which is mostly symlinks into `/nix/store` plus a few megabytes of real files.
+_Avoid_: rootfs contents, image payload
+
+**upper**:
+The per-guest writable tmpfs that overlayfs layers over the root image. Volatile by design: its bytes live in guest RAM and die with the VM.
+_Avoid_: scratch layer, overlay disk
+
+**copy-up**:
+overlayfs copying a whole lower file into the upper on its first write or metadata change. Costs the file's bytes, so it is cheap for small files and expensive for large ones.
+_Avoid_: promote, pull-in
+
+**rendezvous share**:
+The single virtio-fs export a root-on-block launch keeps: the bootstrap root, which also carries one subdirectory per host path the guest must see. The init re-exposes it inside the new root so `cang-guest-init` can bind-mount those subdirectories into place, and it is what makes host-visible guest artifacts (statuses) cheap.
+_Avoid_: graft share, bind root, host share
+
 ## Example dialogue
 
 Dev: Should this task use a named VM instance?

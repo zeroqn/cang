@@ -104,6 +104,13 @@ no `auto` backend, no initial cang `reflink` backend, and no copy/reflink
 fallback for the default btrfs path; choose `fuse-overlay` explicitly when the
 future portable overlay path is wanted.
 
+The guest **root** is a separate object from the task rootfs material above, and
+its transport is decided but not yet implemented: a read-only, content-keyed block
+image carrying the image's root entries, composed as overlayfs by the guest over a
+per-guest tmpfs upper, with the store staying the `/nix` lower. See
+[ADR 0010](adr/0010-guest-root-on-readonly-block-image.md) for the decision and its
+measured trade-offs; today's launches still serve the root as one virtio-fs export.
+
 ## Host `/nix` overlay
 
 For `/nix`, normal cang launches now use a workspace-scoped host kernel
