@@ -1,9 +1,9 @@
 ---
 label: wayfinder:prototype
 title: How is the shared read-only root image built, keyed and published?
-status: in_progress
+status: closed
 blocked_by: []
-claimed_by: "proto-image-build"
+claimed_by: "proto-image-build + pi (closed on bob's go)"
 ---
 
 ## Question
@@ -237,3 +237,68 @@ Whether the two-disk count of 1a is acceptable (a `02-composition-contract` /
 map question), whether the init grows the store-mount step 1a needs, and any live
 behaviour: no VM was booted, so nothing here proves the image mounts, the pivot
 works, or the guest sees `ro`.
+
+## Resolution (2026-11-29, on bob's `go`; overturn freely)
+
+The prototype's numbers are in `notes/06-image-build-and-reuse.md`, and the one
+question it left was bob's: farm-only leaves up to **three** block devices (root
+image + workspace/container-store disk + `/nix` lower), while carrying the store
+inside the root image leaves two. Decided: **farm-only**, because the device count
+is the wrong thing to optimise here.
+
+**1. What goes in the image: the farm, not the store.** Two independent reasons,
+each of them measurable:
+
+- **Where `/nix` writes go.** With the store in the root image, every store write
+  (a `nix build`, a garbage collection's bookkeeping, a daemon checkpoint) copies
+  up into the *root's tmpfs upper* - into RAM, gone at exit - instead of `/nix`'s
+  own upper, which is where they go today. The copy-up arm priced exactly that
+  shape: 100 MiB of copy-up = 38.7 ms and its bytes in `Shmem` (`notes/07`). A
+  store write path is not a thing to put in a volatile upper.
+- **Keying survives image churn.** The `/nix` lower is keyed by the *content* of
+  the store (`persistent_disks/nix_lower.rs`), so N image digests that share a
+  store share one store image. A root image that carried the store would key on
+  the pair, and every new digest would rebuild 8.24 GiB of logical content
+  (279 MiB exclusive, 41 s) although the store had not moved.
+
+**2. The recipe, and where it lives.** `mkfs.btrfs -q -L <label> --rootdir=<farm>
+--reflink --shrink <image>` inside `buildah unshare`, the same recipe the `/nix`
+lower uses. Numbers: **7.74 MiB exclusive, 0.48 s**, against 2.64 MiB for an empty
+filesystem - so the farm image is essentially free. `--rootdir` materialises first
+(`cp -a --reflink=auto` of the 24 top-level entries) because `mkfs` wants a
+directory; `--reflink` needs a **same-filesystem btrfs source** (`EOPNOTSUPP` on
+ext4, `EXDEV` across filesystems) and is silent when it cannot apply. The image
+lives under `image_cache_dir()`, a **sibling of the task dirs**, `0700`/`0600` -
+inside a per-task state dir its `ReadOnly` Landlock rule would be writable in fact
+(`notes/04`).
+
+**3. Crash-safe publish.** Inherit what the `/nix` lower already does: an
+`ImageLock` (shared while a VM reads it, exclusive to rebuild), a temp file plus
+`rename` into place, and state written *after* the rename. One difference: a cold
+miss **blocks** for the 0.48 s build rather than falling back to a virtio-fs root,
+because a launch that silently takes the other path is a benchmark result dressed
+as a config choice; the *rebuild* path stays non-blocking (the corruption case is
+a rebuild, not a cold cache).
+
+**4. Keys are content, never the digest.** Two builds of one tree differ in
+`fsid`, so the digest is not a content key at all: the farm keys on 4 579
+`sorted path|kind|payload` lines (one build, ~1 ms), the store on its 694 store
+names (the `/nix` lower's existing key). "Stale" means the state identity written
+after the rename disagrees with the recomputed key - never the file's mtime.
+
+**5. Read-only enforcement.** Attach read-only (the chain audited in `notes/04`),
+mount `-o ro` (the option string is what reaches `SB_RDONLY`, `fs_context.c:31`),
+and refuse rather than rebuild when the path is a symlink or a device. The live
+proof is `/sys/block/vdX/ro` plus a `remount,rw` that fails - the arm ticket `07`
+schedules.
+
+**Why the "fewer blk" rule does not veto this.** That rule came from a launch that
+made an operator grow a disk by hand ("manually grow disk is painful, fewer blk is
+better", `docs/wayfinder/workspace-virtiofs-performance/MAP.md`). A read-only,
+content-keyed, auto-built 7.7 MiB image needs no hand management, so the pain the
+rule protects against does not arise; what it costs is one device slot and one
+more mount in the guest's sequence, both of which the composition contract already
+pays for `/nix`'s lower today. The two-disk variant is recorded above with its
+numbers, and the trigger for revisiting is concrete: if device slots or the guest's
+`/dev/vdX` litter ever bite, farm+store is the fallback, at 279 MiB and 41 s per
+image generation and with `/nix`'s writes moved into the root's upper.

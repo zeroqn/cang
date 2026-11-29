@@ -145,13 +145,23 @@ comma is out. `--seccomp=off --landlock=off` arms are for comparison only; any
   `st_ino` - `index=off` gives a copied-up file a new inode and breaks lower hard
   links.
 
+- [How is the shared read-only root image built, keyed and published?](tickets/03-image-build-and-reuse.md)
+  (2026-11-29, closed on bob's `go`): the image carries the **farm only** - 7.74
+  MiB exclusive, 0.48 s, built by the `/nix` lower's own
+  `mkfs.btrfs --rootdir --reflink --shrink` in `buildah unshare` - and the store
+  stays the `/nix` lower, because a store in the root image would put every store
+  write in the root's volatile upper and would rebuild 279 MiB/41 s per image
+  digest instead of keying on store content. Images live in `image_cache_dir()`
+  (outside the Landlock read-write ancestors), publish temp+rename under
+  `ImageLock`, key on **content** (never the digest - `fsid` differs), and a cold
+  miss blocks for the build rather than falling back. At most three block devices;
+  the "fewer blk" rule was written about hand-grown disks, which this is not.
+
 ## Not yet specified
 
-- How this interacts with `--workspace-disk` (which already puts `/workspace`
-  and, by derivation, the `/nix` lower on blk). If the root image also carries
-  the store, the two disks collapse into one; if not, one launch has two block
-  disks and the "fewer blk" rule has to be argued. Sharpens once
-  `03-image-build-and-reuse` answers what tree goes in the image.
+- The device count in practice: a launch now has up to three block devices (root
+  image, container store, `/nix` lower). `03` records the two-device fallback;
+  what is unmeasured is whether three virtio-blk devices cost anything at boot.
 - Whether this is a mode (`--root=blk`) or becomes the default, and what happens
   on a host whose state root is not btrfs (the task-rootfs backend already
   requires btrfs, so this may be a non-question).
