@@ -149,6 +149,16 @@ def sysfs_ro(device):
         return "unavailable"
 
 
+def reachable(path):
+    """Where an overlay directory actually is once the pivot has shadowed it."""
+    if not path or path == "/":
+        return path
+    if os.path.isdir(path):
+        return path
+    under_bootstrap = "/.cang-host" + path
+    return under_bootstrap if os.path.isdir(under_bootstrap) else path
+
+
 def enclosing_mount(target, rows):
     """The longest mount target that contains `target` (a path prefix)."""
     best = None
@@ -171,6 +181,13 @@ def root_shape():
     lower = option(root[3], "lowerdir").split(":")[0]
     upper = option(root[3], "upperdir")
     work = option(root[3], "workdir")
+    # After the pivot the overlay's own directories are shadowed: they were mounted
+    # inside the bootstrap root, which now lives at /.cang-host, so /lower is
+    # reachable as /.cang-host/lower. The option string still names the original
+    # path, so resolve each one where it actually is.
+    lower = reachable(lower)
+    upper = reachable(upper)
+    work = reachable(work)
     lower_mount = enclosing_mount(lower, rows) if lower else None
     upper_mount = enclosing_mount(upper, rows) if upper else None
     work_mount = enclosing_mount(work, rows) if work else None
@@ -273,6 +290,12 @@ def mode_boot():
         emit("write_file_on_block_device",
              1 if os.stat(path).st_dev in disks else 0)
         emit("write_file_stdev_name", disks.get(os.stat(path).st_dev, "none"))
+        # Read Shmem before the unlink: deleting the file frees the very pages the
+        # delta is measuring, which is how an earlier version of this probe
+        # reported a 1 MiB write as 0 kB.
+        emit("shmem_kb_before", before)
+        emit("shmem_kb_after", meminfo_kb("Shmem"))
+        emit("shmem_delta_kb", (meminfo_kb("Shmem") - before) if before >= 0 else -1)
         os.unlink(path)
     except OSError as exc:
         emit("write_errno", "%s(%s)" % (getattr(exc, "errno", "?"), exc.strerror))

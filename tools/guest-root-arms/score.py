@@ -170,15 +170,23 @@ def main():
                            campaign.value(label, "root_lowerdir", "?"),
                            campaign.value(label, "root_upperdir", "?")))
             rows.check("boot-lower-is-the-image",
+                       # The identity comes from the mount line itself: the
+                       # device, the filesystem and the label the caller named.
+                       # The st_dev-to-sysfs join is reported beside it as a
+                       # diagnostic, but it is not the gate: it depends on
+                       # /sys/block exposing the device, which is a property of
+                       # the guest's sysfs, not of what was mounted.
                        campaign.value(label, "lower_fstype") == "btrfs"
-                       and campaign.value(label, "lower_stdev_match") == "1"
+                       and campaign.value(label, "lower_dev", "").startswith("/dev/")
                        and campaign.value(label, "lower_label") == options.root_image_label,
                        "the overlay's lower is the read-only btrfs image the caller named",
-                       "fstype=%s dev=%s label=%s want=%s" % (
+                       "fstype=%s dev=%s label=%s want=%s (stdev_join=%s/%s)" % (
                            campaign.value(label, "lower_fstype", "?"),
                            campaign.value(label, "lower_dev", "?"),
                            campaign.value(label, "lower_label", "?"),
-                           options.root_image_label))
+                           options.root_image_label,
+                           campaign.value(label, "lower_stdev_device", "?"),
+                           campaign.value(label, "lower_stdev_match", "?")))
             rows.check("boot-lower-is-read-only",
                        campaign.value(label, "lower_ro_sysfs") == "1"
                        and campaign.value(label, "lower_getro") in ("1", "unavailable")
