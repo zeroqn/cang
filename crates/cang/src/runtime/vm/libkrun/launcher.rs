@@ -737,6 +737,16 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         exec_args.extend(config.argv.iter().cloned());
         let mut env = config.env.clone();
         env.extend(config.guest_config_env.iter().cloned());
+        // A block-root launch's `/etc` is the image's, so the guest writes the two
+        // files that depend on this launch (`/etc/hostname`, `/etc/hosts`) from
+        // this value. The fork already reads HOSTNAME to set the kernel hostname.
+        let root_image_env = config
+            .disks
+            .iter()
+            .any(|disk| disk.id == ROOT_IMAGE_DISK_ID);
+        if root_image_env && !config.hostname.is_empty() {
+            env.push(("HOSTNAME".to_owned(), config.hostname.clone()));
+        }
         tracing::debug!(
             exec_path = %config.exec_path,
             argv_len = config.argv.len(),

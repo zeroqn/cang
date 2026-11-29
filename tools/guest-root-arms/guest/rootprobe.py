@@ -35,6 +35,9 @@ WALK_EXCLUDE = {
     "proc", "sys", "dev", "run", "tmp", "mnt", "media", "lost+found",
     "workspace", "nix", "lower", "upper", "work", "home", "root",
     "cang-probe", "cang-probe-write", "cang-probe-cap",
+    # The rendezvous mount: the bootstrap root (the image tree) is reachable
+    # there, and walking it counts the image, not the root's own farm.
+    "cang-share", ".cang-host",
 }
 
 
@@ -155,8 +158,13 @@ def reachable(path):
         return path
     if os.path.isdir(path):
         return path
-    under_bootstrap = "/.cang-host" + path
-    return under_bootstrap if os.path.isdir(under_bootstrap) else path
+    # The share's mountpoint is the launch's contract (`/cang-share`); the older
+    # `/.cang-host` name is still tried so an archived campaign re-scores.
+    for prefix in ("/cang-share", "/.cang-host"):
+        under_share = prefix + path
+        if os.path.isdir(under_share):
+            return under_share
+    return path
 
 
 def enclosing_mount(target, rows):
@@ -381,8 +389,9 @@ def show_statuses():
         try:
             with open(path) as handle:
                 for token in handle.read().split():
-                    if token.startswith("state="):
-                        state = token[len("state="):]
+                    if token.startswith("state=") or token.startswith("level="):
+                        key = "state=" if token.startswith("state=") else "level="
+                        state = token[len(key):]
                         parsed += 1
                         break
         except OSError:

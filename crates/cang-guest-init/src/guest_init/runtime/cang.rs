@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -129,6 +130,8 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
         validate_prepared_root_paths(&prepared_root_targets(&env_contract))
     })?;
     debug_breadcrumb("validate-prepared-root complete");
+    profiler.measure_result("ensure-run-tmpfs", ensure_run_tmpfs_mounted)?;
+    profiler.measure_result("ensure-launch-etc", ensure_launch_etc_files)?;
     profiler.measure_result("ensure-tmp-tmpfs", ensure_tmp_tmpfs_mounted)?;
     // Before anything long-lived is started, and not merely before the shell:
     // libkrun's init leaves this process with the descriptor limits it inherited
@@ -651,6 +654,68 @@ fn validate_prepared_root_path(path: &Path) -> Result<()> {
         "cang prepared-root path '{}' is missing; host prepared-root bind grafting failed",
         path.display()
     );
+}
+
+/// `/run` gets its own tmpfs before any status file is written: on a block-root
+/// launch the root is an overlay whose writable layer is a tmpfs, so a `/run`
+/// left on the root would put per-boot state inside the task's writable root and
+/// make its size a function of another filesystem.
+fn ensure_run_tmpfs_mounted() -> Result<()> {
+    let run = Path::new("/run");
+    fs::create_dir_all(run).context("failed to create cang /run mount target")?;
+    let mounts = fs::read_to_string("/proc/mounts").context("failed to read /proc/mounts")?;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(mountpoint), Some(fs_type)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if mountpoint == "/run" {
+            if source == "tmpfs" && fs_type == "tmpfs" {
+                return Ok(());
+            }
+            bail!("cang /run target is already mounted from {source} as {fs_type}, not tmpfs");
+        }
+    }
+    command::run(
+        "mount",
+        &[
+            "-t",
+            "tmpfs",
+            "tmpfs",
+            "-o",
+            "rw,nosuid,nodev,size=64M",
+            "/run",
+        ],
+    )
+    .context("failed to mount cang /run tmpfs")
+}
+
+/// `/etc/hostname` and `/etc/hosts` are the guest's own: on a block root `/etc`
+/// is the image's, and the two files that depend on *this* launch are written
+/// here, on the writable layer, rather than having been written into the root by
+/// the host before boot (tickets 02 Q9).
+fn ensure_launch_etc_files() -> Result<()> {
+    let Some(hostname) = env::var("HOSTNAME").ok().filter(|name| !name.is_empty()) else {
+        return Ok(());
+    };
+    let etc = Path::new("/etc");
+    fs::create_dir_all(etc).context("failed to create cang /etc")?;
+    let hostname_file = etc.join("hostname");
+    if !hostname_file.exists() {
+        fs::write(&hostname_file, format!("{hostname}\n"))
+            .with_context(|| format!("failed to write {}", hostname_file.display()))?;
+    }
+    let hosts_file = etc.join("hosts");
+    if !hosts_file.exists() {
+        let content = format!(
+            "127.0.0.1\tlocalhost {hostname}\n::1\tlocalhost ip6-localhost ip6-loopback\n169.254.1.2\thost.containers.internal host.docker.internal\n"
+        );
+        fs::write(&hosts_file, content)
+            .with_context(|| format!("failed to write {}", hosts_file.display()))?;
+    }
+    Ok(())
 }
 
 fn ensure_tmp_tmpfs_mounted() -> Result<()> {
