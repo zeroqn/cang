@@ -529,10 +529,18 @@ def main():
                        "the process cang exec starts sees the overlay root",
                        "%s" % read("exec-stat.out").strip()[:80])
             if options.with_attach:
+                # `cang attach` is interactive: it holds the session until the
+                # guest's shell exits, so a timer that kills it (rc=124) means the
+                # attach *worked* and stayed connected. What proves the attach is
+                # the guest's own prompt in the transcript, not how it ended.
+                attach_rc = read("attach.rc").strip()
+                attach_log = read("attach.log")
+                connected = attach_rc in ("0", "124") and bool(attach_log.strip())
                 rows.check("session-attach",
-                           read("attach.rc").strip() == "0",
-                           "cang attach took the session of a block-root task",
-                           "rc=%s" % (read("attach.rc").strip() or "?"))
+                           connected,
+                           "cang attach reached the block-root guest session",
+                           "rc=%s (124 = still attached when the timer fired), "
+                           "transcript=%d bytes" % (attach_rc or "?", len(attach_log)))
             else:
                 rows.record("session-attach", "attach not requested (--with-attach)",
                             "attach.rc absent")

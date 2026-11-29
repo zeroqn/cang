@@ -7,11 +7,10 @@ tmpfs, with the bootstrap root re-exposed as a rendezvous share. The design is
 list and what stays unproven are
 `docs/wayfinder/guest-root-on-blk/notes/08-acceptance-arms.md`.
 
-Nothing about the block root is implemented yet, so a live run of these arms
-against today's `cang` is *expected* to fail: the launch surface, the refusal
-names and the guest-side composition do not exist. What is finished here is the
-tool and its offline proof - the arms are ready to be the acceptance gate for
-whoever implements the pivot.
+The block root is implemented on `proto/root-blk` (fork + worktree) and the arms
+pass against it: 38 checks and 3 records in `notes/13`, 5 more in the `session`
+arm. What is still prototype-shaped is the launch surface - the block root is
+reached through `CANG_PROTO_ROOT_IMAGE`, not a `--root-image` flag.
 
 ```
 run-arms.sh      one script: preflight, launches, scoring (in that order)
@@ -43,6 +42,15 @@ nix develop /home/dev/cang/cang-rootblk --command \
     --min-walk-ratio 2.0 \
     --mem 4 \
     --arms boot,compose,confined,copyup,compare,refusals
+```
+
+The `session` arm scores a task that is **already running** (it never launches):
+start a block-root task with the campaign's own `config`/`state` directories, find
+its handle with `cang ls`, and pass it. The handle (`cang-<pid>`) is what both
+`cang exec` and `cang attach` resolve - the state directory's name is not.
+
+```sh
+--arms session --task cang-1234567 --with-attach
 ```
 
 `--print-plan` prints every arm, launch, argv shape, RESULT key, scored row and

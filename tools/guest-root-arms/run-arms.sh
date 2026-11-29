@@ -581,7 +581,10 @@ EOF
         >"$out_dir/arms/session/exec-stat.out" 2>>"$out_dir/arms/session/exec.err"
       echo "$?" > "$out_dir/arms/session/exec-stat.rc"
       if [ "$with_attach" -eq 1 ]; then
-        timeout 60 script -q -e -c "$cang_bin attach --force $task" /dev/null \
+        # The attach call must run in the same campaign environment as exec: a bare
+        # command reads the default state root and reports "no active task".
+        local attach_cmd="env XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state CONTAINERS_STORAGE_CONF=$storage_conf CANG_IMAGE=$image_ref $cang_bin attach --force $task"
+        timeout 60 script -q -e -c "$attach_cmd" /dev/null \
           >"$out_dir/arms/session/attach.log" 2>&1
         echo "$?" > "$out_dir/arms/session/attach.rc"
       fi
