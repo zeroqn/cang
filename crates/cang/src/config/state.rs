@@ -10,6 +10,8 @@ const STATE_CONFIG_SECTION: &str = "state";
 const STATE_LOCATION_KEY: &str = "location";
 const TASK_ROOTFS_CONFIG_SECTION: &str = "task-rootfs";
 const TASK_ROOTFS_BACKEND_KEY: &str = "backend";
+const ROOT_CONFIG_SECTION: &str = "root";
+const ROOT_BLOCK_KEY: &str = "block";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CangConfig {
@@ -17,6 +19,7 @@ pub(crate) struct CangConfig {
     loaded: bool,
     state_location_override: Option<PathBuf>,
     task_rootfs_backend: Option<TaskRootfsBackend>,
+    root_block: Option<bool>,
 }
 
 impl CangConfig {
@@ -36,12 +39,20 @@ impl CangConfig {
         self.task_rootfs_backend
     }
 
+    /// `[root] block`: whether the guest's `/` is composed over a read-only btrfs
+    /// image (the default) or left on the host-composed share. `--no-block-root`
+    /// wins over it.
+    pub(crate) fn root_block(&self) -> Option<bool> {
+        self.root_block
+    }
+
     fn missing(path: PathBuf) -> Self {
         Self {
             path,
             loaded: false,
             state_location_override: None,
             task_rootfs_backend: None,
+            root_block: None,
         }
     }
 }
@@ -50,12 +61,14 @@ impl CangConfig {
 struct ParsedConfig {
     state_location_override: Option<PathBuf>,
     task_rootfs_backend: Option<TaskRootfsBackend>,
+    root_block: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     State,
     TaskRootfs,
+    Root,
     Unknown,
 }
 
@@ -95,6 +108,7 @@ fn read_config_from_path(config_path: &Path) -> Result<CangConfig> {
         loaded: true,
         state_location_override: parsed.state_location_override,
         task_rootfs_backend: parsed.task_rootfs_backend,
+        root_block: parsed.root_block,
     })
 }
 
@@ -112,6 +126,7 @@ fn parse_config(contents: &str) -> Result<ParsedConfig> {
             section = match trimmed[1..trimmed.len() - 1].trim() {
                 STATE_CONFIG_SECTION => Section::State,
                 TASK_ROOTFS_CONFIG_SECTION => Section::TaskRootfs,
+                ROOT_CONFIG_SECTION => Section::Root,
                 _ => Section::Unknown,
             };
             continue;
@@ -128,6 +143,13 @@ fn parse_config(contents: &str) -> Result<ParsedConfig> {
             }
             Section::TaskRootfs if key == TASK_ROOTFS_BACKEND_KEY => {
                 parsed.task_rootfs_backend = Some(parse_task_rootfs_backend_value(value.trim())?);
+            }
+            Section::Root if key == ROOT_BLOCK_KEY => {
+                parsed.root_block = Some(parse_bool_value(
+                    value.trim(),
+                    ROOT_CONFIG_SECTION,
+                    ROOT_BLOCK_KEY,
+                )?);
             }
             _ => {}
         }
@@ -153,6 +175,16 @@ fn parse_task_rootfs_backend_value(value: &str) -> Result<TaskRootfsBackend> {
         .ok_or_else(|| anyhow!("[task-rootfs].backend must be a double-quoted string"))?;
 
     TaskRootfsBackend::parse_config_value(value).map_err(|err| anyhow!(err))
+}
+
+/// `true`/`false`, unquoted: a boolean key is not a string key, and anything
+/// else is an error rather than a silently ignored line.
+fn parse_bool_value(value: &str, section: &str, key: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(anyhow!("[{section}].{key} must be true or false")),
+    }
 }
 
 fn parse_double_quoted_string(value: &str) -> Option<&str> {
@@ -198,6 +230,26 @@ mod tests {
         assert!(!config.loaded());
         assert_eq!(config.state_location_override(), None);
         assert_eq!(config.task_rootfs_backend(), None);
+        assert_eq!(config.root_block(), None);
+    }
+
+    #[test]
+    fn parse_config_accepts_the_root_block_key() {
+        let off = crate::config::state::parse_config("[root]\nblock = false\n")
+            .expect("config should parse");
+        let on = crate::config::state::parse_config("[root]\nblock = true\n")
+            .expect("config should parse");
+
+        assert_eq!(off.root_block, Some(false));
+        assert_eq!(on.root_block, Some(true));
+    }
+
+    #[test]
+    fn parse_config_rejects_a_root_block_that_is_not_a_boolean() {
+        let err = crate::config::state::parse_config("[root]\nblock = \"false\"\n")
+            .expect_err("a quoted boolean should fail");
+
+        assert!(err.to_string().contains("must be true or false"));
     }
 
     #[test]
@@ -254,5 +306,6 @@ mod tests {
 
         assert_eq!(config.state_location_override, None);
         assert_eq!(config.task_rootfs_backend, None);
+        assert_eq!(config.root_block, None);
     }
 }

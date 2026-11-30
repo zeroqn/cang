@@ -82,17 +82,6 @@ fn proto_extra_disk_from(value: Option<OsString>) -> Option<PathBuf> {
 const PROTO_EXTRA_DISK_ID: &str = "cang-proto-extra";
 const PROTO_EXTRA_DISK_ENV: &str = "CANG_PROTO_EXTRA_DISK";
 
-/// PROTOTYPE ARM ONLY: the root image, attached read-only from
-/// `CANG_PROTO_ROOT_IMAGE`. This is the `--surface env` seam the acceptance arms
-/// drive (`tools/guest-root-arms/`); it attaches the image and nothing else - the
-/// overlay and the pivot are not implemented, so a guest booted with it still has
-/// a virtio-fs `/` and the `boot` arm is expected to fail its rows.
-fn proto_root_image() -> Option<PathBuf> {
-    proto_extra_disk_from(env::var_os(PROTO_ROOT_IMAGE_ENV))
-}
-
-const PROTO_ROOT_IMAGE_ENV: &str = "CANG_PROTO_ROOT_IMAGE";
-
 #[cfg(test)]
 mod proto_extra_disk_tests {
     use super::proto_extra_disk_from;
@@ -498,6 +487,33 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                 None => profiler.record_metadata("nix_lower_block_status", "disabled"),
             }
 
+            // The guest's root: the image's own farm (every top-level entry
+            // except the two that stay mounts) as a read-only btrfs image, which
+            // libkrun's init mounts as an overlay lower over a tmpfs upper and
+            // pivots into. This is the default for every launch; `None` means the
+            // plan said `--no-block-root` (or `[root] block = false`), and a farm
+            // that cannot be built or validated is a refusal that names that
+            // flag - never a quiet boot on the other shape.
+            let root_image = profiler.measure_result("root_image_preparation", || {
+                rootfs::root_image::prepare_block_root(nix_overlay_lease.intent(), plan.block_root)
+            })?;
+            match &root_image {
+                Some(image) => {
+                    profiler.record_metadata(
+                        "root_image_status",
+                        image.disk().status.as_profile_value(),
+                    );
+                    profiler.record_metadata(
+                        "root_image_path",
+                        image.disk().path.display().to_string(),
+                    );
+                    profiler.record_metadata("root_image_identity", image.disk().identity.clone());
+                    profiler
+                        .record_metadata("root_image_entries", image.disk().entries.to_string());
+                }
+                None => profiler.record_metadata("root_image_status", "disabled"),
+            }
+
             // A workspace server's own bookkeeping: the state file `cang
             // workspace stop`/`status` read (removed when this scope ends) and
             // the monitor's report, which decides the exit code below.
@@ -630,14 +646,11 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             read_only: false,
                         });
                     }
-                    if let Some(path) = proto_root_image() {
-                        // Refused by name here rather than mounted and failed later.
-                        crate::runtime::launch::config::validate_root_image(&path)?;
-                        launch_disks.push(config::DiskAttachment {
-                            id: crate::runtime::launch::config::ROOT_IMAGE_DISK_ID.to_owned(),
-                            path,
-                            read_only: true,
-                        });
+                    // The guest's root disk, read-only, already validated by the
+                    // preparation above. Its id is the constant the launcher looks
+                    // the disk up by to derive the device name from its position.
+                    if let Some(image) = &root_image {
+                        launch_disks.push(image.attachment());
                     }
                     let mut extra_env = disks.env_pairs();
                     if let Some(disk) = &workspace_disk {
@@ -1133,6 +1146,7 @@ mod tests {
             workspace_size: None,
             workspace_format: false,
             workspace_serve: false,
+            no_block_root: false,
             mem_gib: None,
             network_mode: config::NetworkMode::Tsi,
             pulse: None,

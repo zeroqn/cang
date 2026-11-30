@@ -271,6 +271,13 @@ pub(crate) struct Cli {
     workspace_format: bool,
 
     #[arg(
+        long = "no-block-root",
+        help = "Keep the guest root on the host-composed share instead of a read-only btrfs image",
+        long_help = "Keep the guest's `/` on the host-composed virtio-fs share.\n\nBy default libkrun's init composes the guest root from a read-only btrfs image on virtio-blk - every top-level entry of the image's rootfs except `/nix` and `/workspace`, which stay mounts - over a tmpfs upper capped at a quarter of `--mem`, and pivots into it. This flag asks for the previous shape instead, for this launch.\n\nThere is no silent fallback: a launch that did not ask for this flag and whose root image cannot be built or validated is refused by name, and the refusal names this flag as the way to boot the old shape."
+    )]
+    no_block_root: bool,
+
+    #[arg(
         long = "guest-init",
         value_name = "PATH",
         help = "Override cang-guest-init in the microvm image"
@@ -984,6 +991,7 @@ impl Cli {
             workspace_size: self.workspace_size,
             workspace_format: self.workspace_format,
             workspace_serve: false,
+            no_block_root: self.no_block_root,
 
             mem_gib: self.mem_gib,
             network_mode: if self.tsi {
@@ -1051,6 +1059,9 @@ pub(crate) struct RuntimeOptions {
     pub(crate) workspace_relay: Option<bool>,
     pub(crate) workspace_size: Option<String>,
     pub(crate) workspace_format: bool,
+    /// `--no-block-root`: keep the guest's `/` on the host-composed share. The
+    /// block root is the default, so this is the only spelling of the decision.
+    pub(crate) no_block_root: bool,
     /// `cang workspace serve`: the same launch with the server's lifetime, its
     /// exclusive image lease and its mount ownership. The disk is
     /// `workspace_disk` and the mount point is `workspace`, exactly as for a
@@ -3206,6 +3217,29 @@ fn workspace_stop_and_status_need_no_vm() {
     assert!(
         Cli::try_parse_from(["cang", "workspace", "bogus", "/tmp/ws.raw"]).is_err(),
         "the workspace surface is exactly serve/stop/status"
+    );
+}
+
+#[test]
+fn the_block_root_is_the_default_and_one_flag_opts_out() {
+    let options = Cli::try_parse_from(["cang", "--", "true"])
+        .expect("plain launch should parse")
+        .try_into_runtime_options()
+        .expect("valid options");
+    assert!(
+        !options.no_block_root,
+        "a launch that says nothing gets the block root"
+    );
+
+    let options = Cli::try_parse_from(["cang", "--no-block-root", "--", "true"])
+        .expect("the opt-out should parse")
+        .try_into_runtime_options()
+        .expect("valid options");
+    assert!(options.no_block_root);
+
+    assert!(
+        Cli::try_parse_from(["cang", "--block-root"]).is_err(),
+        "there is no flag that asks for the default back"
     );
 }
 

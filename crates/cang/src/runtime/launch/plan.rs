@@ -85,6 +85,10 @@ pub(crate) struct LaunchPlan {
     /// Whether `/nix` is composed in the guest from a block lower (with its upper
     /// inside the workspace tree). Derived from the workspace disk alone.
     pub(crate) nix_block_lower: bool,
+    /// Whether the guest's `/` is composed over a read-only btrfs image of the
+    /// image's farm. On by default; `--no-block-root` or `[root] block = false`
+    /// turns it off, and the flag wins over the config.
+    pub(crate) block_root: bool,
     pub(crate) config_diagnostics: ConfigDiagnostics,
 }
 
@@ -218,6 +222,10 @@ impl LaunchPlan {
             // launch without one keeps the host-composed overlay on the share. There is
             // no flag for this any more.
             nix_block_lower: workspace_disk.is_some(),
+            // The guest root's block image is the default composition. The only
+            // flag is the opt-out, so it wins over the config key, which can only
+            // say the same thing more permanently.
+            block_root: !options.no_block_root && config.root_block().unwrap_or(true),
             config_diagnostics: ConfigDiagnostics {
                 config_path: config.path().to_path_buf(),
                 config_loaded: config.loaded(),
@@ -587,6 +595,7 @@ mod tests {
             workspace_format: false,
             workspace_relay: None,
             workspace_serve: false,
+            no_block_root: false,
             mem_gib: None,
             network_mode: NetworkMode::Tsi,
             pulse: None,
@@ -1162,6 +1171,50 @@ mod tests {
             config_home.join("cang").join("cang.toml")
         );
         assert!(plan.config_diagnostics.config_loaded);
+    }
+
+    #[test]
+    fn the_guest_root_is_a_block_image_unless_the_launch_opts_out() {
+        assert!(
+            plan_with(runtime_options()).block_root,
+            "a launch that says nothing gets the block root"
+        );
+
+        let mut options = runtime_options();
+        options.no_block_root = true;
+        assert!(!plan_with(options).block_root);
+
+        // The config key spells the same decision for every launch from this
+        // config directory, and the flag still wins over it.
+        let dir = tempfile::tempdir().expect("tempdir should exist");
+        let config_home = dir.path().join("config");
+        fs::create_dir_all(config_home.join("cang")).expect("config dir should exist");
+        fs::write(
+            config_home.join("cang").join("cang.toml"),
+            "[root]\nblock = false\n",
+        )
+        .expect("config should be written");
+        let plan = LaunchPlan::from_env_values(
+            runtime_options(),
+            PathBuf::from("/tmp/project"),
+            Some(dir.path().join("state").as_path()),
+            Some(config_home.as_path()),
+            Some(dir.path().join("home").as_path()),
+        )
+        .expect("plan should build");
+        assert!(!plan.block_root, "[root] block = false is the opt-out too");
+
+        let mut options = runtime_options();
+        options.no_block_root = true;
+        let plan = LaunchPlan::from_env_values(
+            options,
+            PathBuf::from("/tmp/project"),
+            Some(dir.path().join("state").as_path()),
+            Some(config_home.as_path()),
+            Some(dir.path().join("home").as_path()),
+        )
+        .expect("plan should build");
+        assert!(!plan.block_root);
     }
 
     #[test]

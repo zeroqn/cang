@@ -59,16 +59,16 @@ cat > "$work/bin/cang" <<'FAKE'
 if [ "${1:-}" = "--help" ]; then
   echo "Usage: cang [OPTIONS]"
   echo "  --mem <GiB>  Set microvm memory in GiB"
-  if [ "$(cat "$CANG_FAKE_SURFACE" 2>/dev/null || echo flag)" = flag ]; then
-    echo "  --root-image <PATH>  Serve the guest root from this read-only btrfs image"
+  if [ "$(cat "$CANG_FAKE_OPT_OUT" 2>/dev/null || echo opt-out)" = opt-out ]; then
+    echo "  --no-block-root  Keep the guest root on the host-composed share"
   fi
   exit 0
 fi
 echo "fake cang: this selftest launches nothing"
 exit 0
 FAKE
-printf 'flag' > "$work/surface"
-export CANG_FAKE_SURFACE="$work/surface"
+printf 'opt-out' > "$work/optout"
+export CANG_FAKE_OPT_OUT="$work/optout"
 # The fakes come first: this selftest must not consult the host's real podman (the
 # image is not loaded here, which would be a refusal for the wrong reason).
 export PATH="$work/bin:$PATH"
@@ -123,7 +123,7 @@ done
 
 common=(--cang "$work/bin/cang" --image localhost/cang:latest
         --storage-conf "$work/storage.conf" --out-dir "$campaign" --mem 4
-        --root-image "$work/root.raw" --root-image-label CANG_PROTO_ROOT
+        --root-image "$work/root.raw" --root-image-label CANG_ROOT
         --root-image-id d6d24c30a115 --expect-root-entries 4580
         --rendezvous-path /cang-share --min-walk-ratio 2.0
         --empty-root-image "$work/empty.raw")
@@ -162,7 +162,7 @@ for row in boot-vm-exit boot-root-is-overlay boot-lower-is-the-image \
   compose-vm-exit compose-workspace compose-nix compose-home-cargo \
   compose-etc-guest-written compose-run-tmpfs compose-rendezvous-exposed \
   compose-no-bind-failure compose-root-walk \
-  confined-no-off-flags confined-argv-has-root-image confined-launch-succeeded \
+  confined-no-off-flags confined-argv-asks-block-root confined-launch-succeeded \
   confined-image-ro-at-guest \
   copyup-vm-exit copyup-lower-write-refused copyup-costs-the-file \
   copyup-chmod-costs-a-copy copyup-cap-is-enospc copyup-df-reports-the-cap \
@@ -181,7 +181,8 @@ for case in missing corrupt nonbtrfs degenerate; do
     *) no "plan names refusal case $case ($plan_cases)" ;;
   esac
 done
-check_contains "$work/plan.txt" "PLAN root-image-argv=--root-image PATH" "plan names the launch surface"
+check_contains "$work/plan.txt" "PLAN block-root=default (the control shape passes --no-block-root)" \
+  "plan names the launch surface"
 check_contains "$work/plan.txt" "PLAN rows=guest RESULT keys:" "plan lists the RESULT key families"
 check_contains "$work/plan.txt" "PLAN launch=vf-compare" "plan names the virtio-fs control launch"
 
@@ -221,13 +222,13 @@ fi
 expect_refuse "non-btrfs-dir-missing" "absent-dir" "a missing --non-btrfs-dir is refused" \
   --dry-run --arms refusals "${common[@]}" --non-btrfs-dir "$work/absent-dir"
 if [ -n "$btrfs_root" ]; then
-  printf 'none' > "$work/surface"
-  expect_refuse "no-root-image-surface" "--root-image" \
-    "a cang without the surface is refused" --dry-run --arms boot "${common[@]}"
+  printf 'none' > "$work/optout"
+  expect_refuse "no-block-root-surface" "--no-block-root" \
+    "a cang without the opt-out is refused" --dry-run --arms boot "${common[@]}"
 else
   skipped "the surface and image refusals (need a btrfs --out-dir)"
 fi
-printf 'flag' > "$work/surface"
+printf 'opt-out' > "$work/optout"
 if [ -n "$nonbtrfs" ]; then
   expect_refuse "out-dir-not-btrfs" "needs btrfs" "an --out-dir that is not btrfs is refused" \
     --dry-run --arms boot "${common[@]}" --out-dir "$nonbtrfs/campaign-$$"
@@ -246,7 +247,7 @@ if [ -n "$btrfs_root" ]; then
     no "--dry-run (rc=$rc): $(tail -3 "$work/dry.out")"
   fi
   check_contains "$campaign/plan.txt" "PLAN arm=boot" "the dry run wrote the plan into the campaign dir"
-  check_contains "$campaign/plan.txt" "root-image $work/root.raw label=CANG_PROTO_ROOT" \
+  check_contains "$campaign/plan.txt" "root-image $work/root.raw label=CANG_ROOT" \
     "the plan records the artifact it would have used"
   if [ -z "$(ls -A "$campaign/launches" 2>/dev/null)" ]; then
     ok "the dry run created no launch directory"
@@ -265,7 +266,7 @@ score_variant() { # score_variant <variant> -> writes $work/score-<variant>.out,
   python3 "$fixtures" --out "$dir" --variant "$variant" >/dev/null || return 99
   python3 "$score" --out-dir "$dir" --arms boot,compose,confined,copyup,compare,refusals,session \
     --mem 4 --expect-root-entries 4580 --min-walk-ratio 2.0 \
-    --root-image-label CANG_PROTO_ROOT --rendezvous-path /cang-share \
+    --root-image-label CANG_ROOT --rendezvous-path /cang-share \
     --refusal-table "$table" --with-attach >"$work/score-$variant.out" 2>&1
   return $?
 }
@@ -293,10 +294,11 @@ bootstrap-visible boot-pivot-happened
 entries-off compose-root-walk
 no-rendezvous compose-rendezvous-exposed
 bind-failed compose-no-bind-failure
-ratio-low compare-walk-ratio
+shapes-same compare-shapes-differ
 cap-eio copyup-cap-is-enospc
 copyup-metadata-only copyup-costs-the-file
 image-copied compare-no-per-task-image-copy
+image-not-cached compare-no-per-task-image-copy
 confined-off confined-no-off-flags
 refusal-booted refusal-corrupt
 refusal-no-match refusal-missing
@@ -322,7 +324,7 @@ if [ -n "$btrfs_root" ] && [ -n "$nonbtrfs" ]; then
   FAKE_PODMAN_IMAGE_EXISTS=1 "$run" --arms boot,refusals \
     --cang "$work/bin/cang" --image localhost/cang:latest \
     --storage-conf "$work/storage.conf" --out-dir "$harness_campaign" --mem 4 \
-    --root-image "$work/root.raw" --root-image-label CANG_PROTO_ROOT \
+    --root-image "$work/root.raw" --root-image-label CANG_ROOT \
     --non-btrfs-dir "$nonbtrfs" --empty-root-image "$work/empty.raw" \
     >"$work/harness.out" 2>&1
   rc=$?
@@ -346,8 +348,11 @@ if [ -n "$btrfs_root" ] && [ -n "$nonbtrfs" ]; then
     "the harness records that its own preflight passed"
   check_contains "$harness_campaign/launches/blk-boot/stats" "mode=boot" \
     "the harness records each launch's probe mode"
-  check_contains "$harness_campaign/launches/blk-boot/argv" "--root-image" \
-    "the block-root launch really carried the surface flag"
+  if grep -q -- '--no-block-root' "$harness_campaign/launches/blk-boot/argv"; then
+    no "the block-root launch opted out of the block root"
+  else
+    ok "the block-root launch took the default (its argv carries no opt-out)"
+  fi
   check_contains "$work/harness.out" "FAIL   boot-vm-exit" \
     "a launch with no RESULT lines fails its first row"
   check_contains "$work/harness.out" "FAIL   refusal-corrupt" \

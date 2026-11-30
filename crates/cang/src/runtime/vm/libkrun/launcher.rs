@@ -740,11 +740,11 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         // A block-root launch's `/etc` is the image's, so the guest writes the two
         // files that depend on this launch (`/etc/hostname`, `/etc/hosts`) from
         // this value. The fork already reads HOSTNAME to set the kernel hostname.
-        let root_image_env = config
+        let block_root = config
             .disks
             .iter()
             .any(|disk| disk.id == ROOT_IMAGE_DISK_ID);
-        if root_image_env && !config.hostname.is_empty() {
+        if block_root && !config.hostname.is_empty() {
             env.push(("HOSTNAME".to_owned(), config.hostname.clone()));
         }
         tracing::debug!(
@@ -762,11 +762,11 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             "krun_init_builder_env",
             self.api.init_builder_env(init, &env),
         )?;
-        // A block-root launch has no `/workspace` graft yet - the farm carries no
-        // such directory and the rendezvous bind is not implemented - so its
-        // workdir is the root. Chdir'ing into a missing directory kills the guest
-        // before the payload runs, and creating an empty one would silently look
-        // like a workspace with no files in it.
+        // A block-root launch's `/workspace` arrives as a bind from the rendezvous
+        // share after the pivot, not as a directory inside the farm, so the workdir
+        // the init config carries is the root. Chdir'ing into a directory that only
+        // exists later kills the guest before the payload runs, and creating an
+        // empty one would silently look like a workspace with no files in it.
         let root_image = config
             .disks
             .iter()

@@ -29,7 +29,7 @@ BOOT = {
     "lower_dev": "/dev/vdb",
     "lower_ro_sysfs": "1",
     "lower_getro": "1",
-    "lower_label": "CANG_PROTO_ROOT",
+    "lower_label": "CANG_ROOT",
     "lower_remount_rw_rc": "32",
     "lower_remount_rw_errno": "EACCES(13)",
     "lower_remount_rw_msg": "mount: /lower: mount point is read-only.",
@@ -158,11 +158,15 @@ MUTATIONS = {
     "entries-off": {("blk-compose", "walk_entries"): "4000"},
     "no-rendezvous": {("blk-compose", "share_mounts"): "none"},
     "bind-failed": {("blk-compose", "bind_failures"): "1"},
-    "ratio-low": {("vf-compare", "walk_ms"): "330.0"},
+    # `compare-walk-ratio` is a RECORD by design (the farm walks at the same speed
+    # on both shapes, notes/11), so a low ratio cannot fail it; this mutation
+    # breaks the *check* that decides whether the ratio means anything.
+    "shapes-same": {("vf-compare", "root_fstype"): "overlayfs"},
     "cap-eio": {("blk-copyup", "cap_errno"): "5(Input/output error)"},
     "copyup-metadata-only": {("blk-copyup", "copyup_bytes"): "0",
                              ("blk-copyup", "copyup_size_matches"): "0"},
-    "image-copied": {("blk-compare", "state_raw_count"): "1"},
+    "image-copied": {("blk-compare", "other_state_raw_count"): "1"},
+    "image-not-cached": {("blk-compare", "cached_root_image"): "/out/arms/compare/root.raw"},
     "confined-off": {("blk-confined", "confined_flags"): "off"},
     "refusal-booted": {"__console__": ("ref-corrupt", "RESULT probe_start=boot")},
     "refusal-no-match": {"__console__": ("ref-missing", "cang: something went wrong")},
@@ -203,11 +207,18 @@ def main():
     ]
     for label in REFUSALS:
         launches.append((label, 1, {"probe_start": None}, {"mode": "boot", "shape": "blk"}))
+    # The refusal arm's own boot, which populates the cache the cases then damage.
+    launches.append(("ref-prep", 0, {"probe_start": None}, {"mode": "none", "shape": "blk"}))
 
+    root_image_cache = ("/home/dev/disp/rootblk-fixture/arms/compare/state/cang"
+                        "/microvm/images/btrfs-snapshots/root-images/sha256-abc.raw")
     stats_default = {
-        "confined_flags": "none", "surface": "flag", "argv_has_root_image": "1",
-        "launch_ms": "3400", "state_raw_count": "0", "state_raw_paths": "",
-        "local_preflight": "passed", "root_image": "/home/dev/disp/arms/root.raw",
+        "confined_flags": "none", "block_root": "default", "argv_has_no_block_root": "0",
+        "launch_ms": "3400", "state_raw_count": "1", "state_raw_paths": root_image_cache,
+        "other_state_raw_count": "0",
+        "cached_root_image": root_image_cache, "cached_root_image_count": "1",
+        "local_preflight": "passed",
+        "root_image_reference": "/home/dev/disp/arms/root.raw",
     }
     for label, rc, values, extra in launches:
         merged = {k: v for k, v in values.items() if v is not None}
@@ -215,7 +226,13 @@ def main():
         stats.update(extra)
         if label == "vf-compare":
             stats["launch_ms"] = "3300"
-            stats["argv_has_root_image"] = "0"
+            # The control is the opt-out: it boots the share and builds no image.
+            stats["block_root"] = "opt-out"
+            stats["argv_has_no_block_root"] = "1"
+            stats["state_raw_count"] = "0"
+            stats["state_raw_paths"] = ""
+            stats["cached_root_image"] = ""
+            stats["cached_root_image_count"] = "0"
         for (target, key), value in [
                 item for item in mutation.items()
                 if isinstance(item[0], tuple) and len(item[0]) == 2]:
@@ -240,8 +257,12 @@ def main():
     nonce = "cang-session-1764000000-4242"
     with open(os.path.join(options.out, "session-nonce"), "w") as handle:
         handle.write(nonce)
+    # `session-attach` wants a transcript *and* a status of 0 or 124: an attach
+    # that connected and then exited is a pass, and so is one the timer killed.
+    # The fixture used to write the status alone, so the row could never pass.
     session = {"exec.out": nonce + "\n", "exec.rc": "0\n", "exec-exit.rc": "7\n",
-               "exec-stat.out": "overlayfs\n", "attach.rc": "0\n"}
+               "exec-stat.out": "overlayfs\n", "attach.rc": "0\n",
+               "attach.log": "cang-guest root: $ "}
     for name, text in session.items():
         with open(os.path.join(options.out, "arms", "session", name), "w") as handle:
             handle.write(text)

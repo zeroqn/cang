@@ -28,9 +28,12 @@ pub(crate) const WORKSPACE_TAG: &str = "cang-workspace";
 /// mount, because the guest mounts that disk instead.
 pub const WORKSPACE_DISK_ID: &str = "cang-workspace";
 
-/// PROTOTYPE ARM ONLY: the read-only root image `CANG_PROTO_ROOT_IMAGE` attaches.
-/// The launcher finds it by this id to address the guest device by position and
-/// to compose the overlay; the real design will carry this in the launch plan.
+/// The disk id of the launch's read-only root image: the guest's `/`.
+///
+/// The value is a contract and keeps its original spelling: the launcher finds the
+/// disk by this id to address the guest device by position and to compose the
+/// overlay, and the acceptance arms (`tools/guest-root-arms/`) recognise the launch
+/// by it.
 pub(crate) const ROOT_IMAGE_DISK_ID: &str = "cang-proto-root";
 pub(crate) const WORKSPACE_TARGET: &str = "/workspace";
 pub const PI_TAG: &str = "cang-pi";

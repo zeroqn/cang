@@ -120,6 +120,9 @@ const STATE_BUILT_AT_KEY: &str = "built_at";
 /// belonged to the other image (`csum failed`, `SIGBUS` on page-in, chromium
 /// dying before it can log). Every launch therefore holds the image *shared* for
 /// as long as the VM can read it, and only a rebuild takes it *exclusive*.
+/// What [`ImageLock::acquire`] calls the image it holds, in its messages.
+const LOCK_SUBJECT: &str = "/nix lower";
+
 #[derive(Clone)]
 pub(crate) struct ImageLock {
     file: std::sync::Arc<std::fs::File>,
@@ -127,13 +130,22 @@ pub(crate) struct ImageLock {
 
 impl ImageLock {
     fn acquire(path: &Path, exclusive: bool) -> Result<Self> {
+        Self::acquire_for(path, exclusive, LOCK_SUBJECT)
+    }
+
+    /// The same hold, with the subject the messages name.
+    ///
+    /// Two images follow this rule - the `/nix` lower and the guest's root image -
+    /// and a refusal that names the wrong one sends the reader to the wrong cache
+    /// directory, so the caller says which it is.
+    pub(crate) fn acquire_for(path: &Path, exclusive: bool, subject: &str) -> Result<Self> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
-            .with_context(|| format!("failed to open the /nix lower lock '{}'", path.display()))?;
+            .with_context(|| format!("failed to open the {subject} lock '{}'", path.display()))?;
         let operation = if exclusive {
             libc::LOCK_EX
         } else {
@@ -146,7 +158,7 @@ impl ImageLock {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 bail!(
-                    "another cang launch is using the /nix lower image '{}' (state root '{}'): concurrent launches must not rebuild an image a live VM is reading - give each one its own [state] location",
+                    "another cang launch is using the {subject} image '{}' (state root '{}'): concurrent launches must not rebuild an image a live VM is reading - give each one its own [state] location",
                     path.display(),
                     path.parent()
                         .map(|p| p.display().to_string())
@@ -154,7 +166,7 @@ impl ImageLock {
                 );
             }
             return Err(err).with_context(|| {
-                format!("failed to lock the /nix lower image '{}'", path.display())
+                format!("failed to lock the {subject} image '{}'", path.display())
             });
         }
         Ok(Self {
@@ -284,7 +296,7 @@ impl NixLowerImageBuilder for HostNixLowerImageBuilder {
 ///
 /// Split out so the argument vector is asserted on its own: `--rootdir` takes the
 /// source as one `=`-joined operand, and the image is the last positional.
-pub(super) fn mkfs_args(source_nix_dir: &Path, tmp_image: &Path, label: &str) -> Vec<String> {
+pub(crate) fn mkfs_args(source_nix_dir: &Path, tmp_image: &Path, label: &str) -> Vec<String> {
     vec![
         "-q".to_owned(),
         "-L".to_owned(),
@@ -304,7 +316,7 @@ pub(super) fn mkfs_args(source_nix_dir: &Path, tmp_image: &Path, label: &str) ->
 /// which is every target cang builds - and still exits 0; a launch that treated
 /// that line as failure would never build an image. The output is kept for
 /// diagnostics and logged, never parsed.
-fn run_in_storage_namespace(
+pub(crate) fn run_in_storage_namespace(
     unshare_program: impl AsRef<OsStr>,
     program: impl AsRef<OsStr>,
     args: &[String],
@@ -319,7 +331,8 @@ fn run_in_storage_namespace(
         .output()
         .map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => anyhow!(
-                "mkfs.btrfs and buildah are required to build the /nix lower image; install btrfs-progs and buildah and retry"
+                "'{}' and buildah are required to run a command inside the Buildah storage namespace; install both and retry",
+                program.to_string_lossy()
             ),
             _ => err.into(),
         })

@@ -320,10 +320,13 @@ def main():
             rows.check("confined-no-off-flags", stats.get("confined_flags") == "none",
                        "the launch asked for the shipped seccomp and Landlock defaults",
                        "confined_flags=%s" % stats.get("confined_flags", "?"))
-            rows.check("confined-argv-has-root-image",
-                       stats.get("argv_has_root_image") == "1",
-                       "the confined arm really asked for a block root (non-vacuity)",
-                       "surface=%s" % stats.get("surface", "?"))
+            rows.check("confined-argv-asks-block-root",
+                       stats.get("block_root") == "default"
+                       and stats.get("argv_has_no_block_root") == "0",
+                       "the confined arm really took the default block root (non-vacuity)",
+                       "block_root=%s argv_has_no_block_root=%s" % (
+                           stats.get("block_root", "?"),
+                           stats.get("argv_has_no_block_root", "?")))
             rows.check("confined-launch-succeeded",
                        campaign.rc(label) == 0
                        and campaign.value(label, "probe_done") == "1",
@@ -444,13 +447,20 @@ def main():
             before, after = campaign.host("image-before"), campaign.host("image-after")
             raws = sorted({campaign.stats(label).get("state_raw_paths", "")
                            for label in (blk, vf)})
+            # The root image a launch builds lives in the arm's own state root, in
+            # the shared per-digest cache (one file), not beside the task: that is
+            # what makes it reusable, and a per-task copy is what this row refuses.
+            cached = campaign.stats(blk).get("cached_root_image", "")
             rows.check("compare-no-per-task-image-copy",
                        before != "" and before == after
                        and all(campaign.stats(l).get("other_state_raw_count", "0") == "0"
-                               for l in (blk, vf)),
+                               for l in (blk, vf))
+                       and "/microvm/images/btrfs-snapshots/root-images/" in cached
+                       and campaign.stats(blk).get("cached_root_image_count") == "1",
                        "the image is untouched by a launch and no per-task image copy appears",
-                       "image %s -> %s, state *.raw %s" % (
-                           before or "?", after or "?", raws))
+                       "image %s -> %s, state *.raw %s, cached root image %s (%s file(s))" % (
+                           before or "?", after or "?", raws,
+                           cached or "?", campaign.stats(blk).get("cached_root_image_count", "?")))
             blk_launch = campaign.number(blk, "launch_ms")
             vf_launch = campaign.number(vf, "launch_ms")
             if options.max_launch_overhead_pct >= 0:

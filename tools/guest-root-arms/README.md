@@ -9,8 +9,23 @@ list and what stays unproven are
 
 The block root is implemented on `proto/root-blk` (fork + worktree) and the arms
 pass against it: 38 checks and 3 records in `notes/13`, 5 more in the `session`
-arm. What is still prototype-shaped is the launch surface - the block root is
-reached through `CANG_PROTO_ROOT_IMAGE`, not a `--root-image` flag.
+arm.
+
+**Launch surface (step A): the block root is the default.** A launch builds the
+farm image itself, keyed by the image digest, and attaches it; there is no flag
+that names an image and no environment seam. `--no-block-root` is the only
+spelling of the decision, and it is what produces this tool's virtio-fs
+*control*: the block shape passes no flag, the control passes the opt-out. The
+archived `--surface env` path (`CANG_PROTO_ROOT_IMAGE`) is gone with the seam -
+`--surface` no longer exists. The preflight requires the binary under test to
+advertise `--no-block-root`, because a control that silently booted the block
+root would be no control at all.
+
+`--root-image` is therefore no longer what a launch attaches; it is the
+campaign's *reference* copy of the farm (the label, the entry count and the
+before/after stat), which is what `--root-image-label`, `--root-image-id` and
+`--expect-root-entries` score against. Take one from a previous campaign's state
+root (`<arm>/state/cang/microvm/images/btrfs-snapshots/root-images/<digest>.raw`).
 
 ```
 run-arms.sh      one script: preflight, launches, scoring (in that order)
@@ -35,8 +50,8 @@ nix develop /home/dev/cang/cang-rootblk --command \
     --storage-conf /path/to/storage.conf \
     --out-dir "$camp/run1" \
     --root-image /path/to/root-farm.raw \
-    --root-image-label CANG_PROTO_ROOT \
-    --root-image-id <content key> \
+    --root-image-label CANG_ROOT \
+    --root-image-id <image digest key, sha256-...> \
     --expect-root-entries 4580 \
     --rendezvous-path /cang-share \
     --min-walk-ratio 2.0 \
@@ -56,6 +71,13 @@ its handle with `cang ls`, and pass it. The handle (`cang-<pid>`) is what both
 `--print-plan` prints every arm, launch, argv shape, RESULT key, scored row and
 refusal case without touching anything; `--dry-run` runs the whole preflight and
 writes `plan.txt` into the campaign directory, then stops.
+
+Three refusal cases have no caller-supplied input left to be wrong about, so the
+`refusals` arm damages cang's **own** cached image under its arm state root, and
+one launch (`ref-prep`) exists only to populate that cache: `missing` makes the
+cache directory unwritable so the image cannot be built, `corrupt` blanks the
+cached superblock while keeping its magic, `degenerate` replaces the cached image
+with `--empty-root-image`, and `nonbtrfs` is unchanged.
 
 ## Campaign discipline
 
