@@ -1,0 +1,11 @@
+[package]
+name = "cang-rootfs"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -7,6 +7,7 @@ members = [
   "crates/cang-relay-pump",
   "crates/cang-attach-protocol",
   "crates/cang-exec-protocol",
+  "crates/cang-rootfs",
   "crates/cang-repository-tests",
 ]
 default-members = [
@@ -17,6 +18,7 @@ default-members = [
   "crates/cang-relay-pump",
   "crates/cang-attach-protocol",
   "crates/cang-exec-protocol",
+  "crates/cang-rootfs",
   "crates/cang-repository-tests",
 ]
 resolver = "3"
@@ -52,6 +54,7 @@ mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.1", feat
 cang-attach-protocol = { path = "crates/cang-attach-protocol" }
 cang-libkrun = { path = "crates/cang-libkrun" }
 cang-exec-protocol = { path = "crates/cang-exec-protocol" }
+cang-rootfs = { path = "crates/cang-rootfs" }
 seccompiler = { version = "0.5", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

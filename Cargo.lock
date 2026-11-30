@@ -170,6 +170,7 @@ dependencies = [
  "cang-attach-protocol",
  "cang-exec-protocol",
  "cang-libkrun",
+ "cang-rootfs",
  "clap",
  "landlock",
  "libc",
@@ -203,6 +204,7 @@ dependencies = [
  "anyhow",
  "cang-attach-protocol",
  "cang-exec-protocol",
+ "cang-rootfs",
  "clap",
  "libc",
  "mimalloc",
@@ -247,6 +249,14 @@ dependencies = [
 [[package]]
 name = "cang-repository-tests"
 version = "0.26.3"
+
+[[package]]
+name = "cang-rootfs"
+version = "0.26.3"
+dependencies = [
+ "anyhow",
+ "tempfile",
+]
 
 [[package]]
 name = "caps"

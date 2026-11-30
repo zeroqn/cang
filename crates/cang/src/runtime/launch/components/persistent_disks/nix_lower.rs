@@ -297,15 +297,10 @@ impl NixLowerImageBuilder for HostNixLowerImageBuilder {
 /// Split out so the argument vector is asserted on its own: `--rootdir` takes the
 /// source as one `=`-joined operand, and the image is the last positional.
 pub(crate) fn mkfs_args(source_nix_dir: &Path, tmp_image: &Path, label: &str) -> Vec<String> {
-    vec![
-        "-q".to_owned(),
-        "-L".to_owned(),
-        label.to_owned(),
-        format!("--rootdir={}", source_nix_dir.display()),
-        "--reflink".to_owned(),
-        "--shrink".to_owned(),
-        tmp_image.display().to_string(),
-    ]
+    // The recipe is shared with the guest's root image (`cang-rootfs`), which is
+    // the same `mkfs.btrfs --rootdir --reflink --shrink` over a staging tree:
+    // one implementation, so the two images cannot drift apart in their flags.
+    cang_rootfs::image::mkfs_args(source_nix_dir, tmp_image, label)
 }
 
 /// Run `program args...` inside `unshare_program unshare`, and judge the outcome

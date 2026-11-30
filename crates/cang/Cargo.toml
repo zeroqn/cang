@@ -17,6 +17,7 @@ mimalloc.workspace = true
 cang-attach-protocol.workspace = true
 cang-libkrun.workspace = true
 cang-exec-protocol.workspace = true
+cang-rootfs.workspace = true
 seccompiler.workspace = true
 serde.workspace = true
 serde_json.workspace = true

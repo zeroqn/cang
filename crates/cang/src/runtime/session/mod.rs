@@ -499,10 +499,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
             })?;
             match &root_image {
                 Some(image) => {
-                    profiler.record_metadata(
-                        "root_image_status",
-                        image.disk().status.as_profile_value(),
-                    );
+                    profiler.record_metadata("root_image_status", image.disk().status.as_str());
                     profiler.record_metadata(
                         "root_image_path",
                         image.disk().path.display().to_string(),

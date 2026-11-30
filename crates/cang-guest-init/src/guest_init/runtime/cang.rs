@@ -3,11 +3,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// The rendezvous share's status directory: where the host sees the same bytes
+// (`<prepared-root>/status` on the task's own root) and where the guest reaches
+// them. `cang-rootfs` owns the path, because the host half of the composition
+// creates the directory this mount binds over `/run/cang`.
+use cang_rootfs::guest::SHARE_STATUS_DIR;
+
 use crate::guest_init::components::env::{
     CONTAINERS_STORE_ENV, CangEnv, ContainerStoreBackend, DEFAULT_SHELL, ENTER_AS_ROOT_ENV,
     nix_remote_uri,
 };
-
 use crate::guest_init::components::home::identity::{DevIdentity, validate_host_identity};
 use crate::guest_init::runtime::exec::ExecConfig;
 use crate::guest_init::runtime::session::{self, ManagedSessionConfig};
@@ -708,9 +713,6 @@ fn ensure_status_channel_mounted() -> Result<()> {
     }
 }
 
-/// Where the host sees the same bytes: `<prepared-root>/status` on the task's own
-/// root, reachable in the guest as `/cang-share/status`.
-const SHARE_STATUS_DIR: &str = "/cang-share/status";
 /// `/run` gets its own tmpfs before any status file is written: on a block-root
 /// launch the root is an overlay whose writable layer is a tmpfs, so a `/run`
 /// left on the root would put per-boot state inside the task's writable root and

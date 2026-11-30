@@ -808,7 +808,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         // contract fixed.
         if let Some(index) = root_image {
             let device = format!("/dev/vd{}", (b'a' + index as u8) as char);
-            let upper_mib = u64::from(config.ram_mib) / 4;
+            let upper_mib = cang_rootfs::plan::upper_mib(config.ram_mib);
             tracing::debug!(
                 device = %device,
                 upper_mib,
@@ -1151,27 +1151,13 @@ fn c_path_launcher(path: &std::path::Path) -> std::ffi::CString {
 /// binding the share's empty `workspace/` over it made the guest see a mounted
 /// `/workspace`, so `ensure_ready` skipped the disk mount and the task ran in a
 /// directory that is deleted with it. The list is therefore a filter over the
-/// launch's mounts rather than a fixed set.
+/// launch's mounts rather than a fixed set - the rule itself is
+/// [`cang_rootfs::plan::root_bind_targets`], which the guest's own init and this
+/// adapter both have to agree with, so it is stated once, over mount targets,
+/// and this turns the launch's mounts into targets.
 pub(super) fn root_bind_targets(mounts: &[BindMount]) -> Vec<&str> {
-    const KNOWN_TARGETS: [&str; 5] = [
-        "/workspace",
-        "/home/dev/.pi",
-        "/home/dev/.zvec-grep",
-        "/home/dev/.local/share/cortexkit",
-        "/home/dev/.cargo",
-    ];
-    let served = |target: &str| mounts.iter().any(|mount| mount.target == target);
-    let mut targets: Vec<&str> = KNOWN_TARGETS
-        .iter()
-        .copied()
-        .filter(|target| served(target))
-        .collect();
-    for mount in mounts {
-        if !targets.iter().any(|known| *known == mount.target) {
-            targets.push(mount.target.as_str());
-        }
-    }
-    targets
+    let targets: Vec<&str> = mounts.iter().map(|mount| mount.target.as_str()).collect();
+    cang_rootfs::plan::root_bind_targets(&targets)
 }
 fn setup<T>(name: &str, result: Result<T>) -> Result<T> {
     result.with_context(|| format!("libkrun setup failed: {name}"))

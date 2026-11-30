@@ -19,6 +19,7 @@ libc.workspace = true
 mimalloc.workspace = true
 cang-attach-protocol.workspace = true
 cang-exec-protocol.workspace = true
+cang-rootfs.workspace = true
 vt100.workspace = true
 
 [dev-dependencies]
