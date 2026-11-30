@@ -157,18 +157,24 @@ manual cleanup or a workspace overlay reset if they become inconsistent.
 
 ### `/nix` on the block devices, driven by the workspace disk
 
-The host overlay above is the fallback. A launch that names a workspace disk - the
-btrfs tree described in [usage](usage.md) - gets `/nix` from virtio-blk instead,
-and the *guest* composes the overlay: the read-only btrfs image of the image's store
-(mounted at `/run/cang/nix-lower`) is `lowerdir`, and the writable layer lives in
-the **workspace tree**. Reading the store off a block device is what pays:
-`find /nix/store` 206-215 ms against 864-2033 ms and `du -s` 267 ms against
-9.2-10.4 s with the same tree over virtio-fs, before the upper moved as well.
+The host overlay above is only what a launch keeps when the block lower cannot be
+served. **Every launch builds the block lower**: the read-only btrfs image of the
+image's store, mounted in the guest at `/run/cang/nix-lower`, and the *guest* composes
+the overlay over it. Reading the store off a block device is what pays: `find
+/nix/store` 206-215 ms against 864-2033 ms and `du -s` 267 ms against 9.2-10.4 s with
+the same tree over virtio-fs.
 
-There is no flag for any of it. `/nix` follows the workspace: `--workspace-disk`
-means the block pair, no workspace disk means the host-composed overlay. The
-`--nix=lower:...,upper:...` axis this section used to describe is gone; the guest-side
-`CANG_NIX_LOWER_*` variables remain, as the contract between the two halves.
+What the workspace disk decides is only where the **writable upper** lives:
+
+- **with `--workspace-disk`** (the btrfs tree described in [usage](usage.md)) the
+  upper is a generation directory inside that tree, so store writes are guest-local;
+- **without one** the upper is the host's own generation directory under the task's
+  state, reached over the rendezvous share at `/cang-share/nix-upper`, which the host
+  seeds exactly as it does for its composed overlay.
+
+Either way `/nix` has one mount and the guest composes it. There is no flag for any of
+it: the `--nix=lower:...,upper:...` axis this section used to describe is gone, and
+the guest-side `CANG_NIX_LOWER_*` variables remain as the contract between the halves.
 
 The upper is one generation directory per image digest inside the tree:
 
@@ -234,15 +240,49 @@ data reads are what the host's page cache wins.
   required, and across filesystems the tree's apparent size is. A filesystem
   that cannot hold it is refused up front rather than left to a multi-gigabyte
   `mkfs.btrfs` that fails late.
-- Whether a failure keeps the launch depends on which `/nix` the launch has as a
-  pair. `--nix=lower:auto` (the default) keeps the host-composed overlay and says
-  so on stderr - `cang: /nix block lower unavailable, keeping the host-composed
-  overlay (--nix=lower:auto): <err>` - and `--nix=lower:blk` refuses the launch
-  with that reason instead. Once the block pair is served there is no overlay to
-  fall back to, so a guest-side mount failure fails `/nix` prep by name
-  (`cang-guest-init: … (upperdir '…', lowerdir '/run/cang/nix-lower')` in the
-  guest's status file and log) rather than reporting a `/nix` that was never
-  composed.
+- A lower that cannot be built keeps the host-composed overlay and says so on
+  stderr - `cang: /nix block lower unavailable, keeping the host-composed overlay:
+  <err>`. Once the block pair *is* served there is no overlay to fall back to, so a
+  guest-side mount failure fails `/nix` prep by name (`cang-guest-init: … (upperdir
+  '…', lowerdir '/run/cang/nix-lower')` in the guest's status file and log) rather
+  than reporting a `/nix` that was never composed.
+
+## What writing to the workspace disk costs
+
+The workspace image is a btrfs filesystem inside a file, served through virtio-blk, so
+a write into it costs whatever btrfs charges for the bytes *and* whatever the host
+filesystem charges for the file's extents. Measured with 512 MB of incompressible
+data and `conv=fsync`, inside one guest, the deciding variable turned out to be neither
+the transport nor any mount option, but **whether the write is growing the filesystem
+or reusing freed space**:
+
+- **growing** - new files, nothing deleted, so every write allocates fresh extents and
+  new data block groups: **32-67 MB/s**, uniformly;
+- **reusing** - the previous file was deleted, so the next write lands in space that
+  already exists: **280-370 MB/s** once it settles, roughly four times the same
+  service's rendezvous share (a steady 82-98 MB/s);
+- the growth is visible in `btrfs filesystem df`: `Data, single: total` 3.01 GiB ->
+  7.01 GiB across six such writes.
+
+`discard=async`, `commit=`, `autodfrag` and a `nodatacow` upper (on the image and on
+its directory) all measured inside the reusing band, i.e. **none of them touches the
+growth path**; `direct_io` on the disk was measured too, and only lifted the floor from
+32 to 44 MB/s while leaving the spread intact. So there is no knob to set here.
+
+What this means in practice, because it is the workload and not cang:
+
+- a build that writes **new** store output runs at 32-67 MB/s, slower than the same
+  data over the share would be;
+- a rebuild that replaces files runs at 280-370 MB/s, four times faster than the share;
+- the numbers in older notes that looked contradictory were each sampling one of these
+  two states.
+
+Two changes would touch the growth path, and neither is obviously worth it: priming a
+new image by writing and deleting a large file (which pays the slow path once, and is a
+straight loss for any task that writes less than the primed size), and moving the
+workspace to a filesystem that allocates per file without btrfs's 1 GiB chunk
+machinery (which the guest's `/nix` upper depends on, since it is seeded with btrfs
+subvolume snapshots).
 
 ## Guest memory and zram swap
 
