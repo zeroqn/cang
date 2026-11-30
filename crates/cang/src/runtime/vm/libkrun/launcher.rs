@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::runtime::launch::config::{LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID};
+use crate::runtime::launch::config::{BindMount, LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID};
 use crate::runtime::publish::tsi_port_forwards;
 use crate::runtime::seccomp::{self, SeccompMode};
 use crate::runtime::session::supervisor::rlimits::host_nofile_hard_limit;
@@ -826,18 +826,15 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             // (`crates/cang-guest-init/src/guest_init/runtime/cang.rs:24-30`); a
             // target with no directory in the share fails the boot by name rather
             // than leaving an empty mountpoint behind.
-            let mut bind_targets: Vec<&str> = vec![
-                "/workspace",
-                "/home/dev/.pi",
-                "/home/dev/.zvec-grep",
-                "/home/dev/.local/share/cortexkit",
-                "/home/dev/.cargo",
-            ];
-            for mount in &config.mounts {
-                if !bind_targets.iter().any(|known| *known == mount.target) {
-                    bind_targets.push(mount.target.as_str());
-                }
-            }
+            // Only paths this launch actually serves from the host are bound: a
+            // `--workspace-disk` launch carries no `/workspace` graft (its tree is
+            // the disk, mounted by cang-guest-init), and binding the share's empty
+            // `workspace/` over it made the guest see a mounted `/workspace`, so the
+            // disk mount was skipped and the task ran on a directory that is deleted
+            // with it. The list is therefore a filter over the launch's own mounts,
+            // not a fixed set: one entry per graft, and `/workspace` drops out
+            // exactly when the launch serves it from a disk.
+            let bind_targets = root_bind_targets(&config.mounts);
             init = setup(
                 "krun_init_builder_set_root_overlay",
                 self.api
@@ -1145,6 +1142,37 @@ fn c_path_launcher(path: &std::path::Path) -> std::ffi::CString {
     std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
 }
 
+/// The paths libkrun's init binds from the rendezvous share when it composes the
+/// root overlay: this launch's own grafts, filtered to the ones cang's guest init
+/// validates, and nothing it does not serve.
+///
+/// `/workspace` is the entry that matters. A `--workspace-disk` launch carries no
+/// `/workspace` graft - the tree is the disk, mounted by cang-guest-init - and
+/// binding the share's empty `workspace/` over it made the guest see a mounted
+/// `/workspace`, so `ensure_ready` skipped the disk mount and the task ran in a
+/// directory that is deleted with it. The list is therefore a filter over the
+/// launch's mounts rather than a fixed set.
+pub(super) fn root_bind_targets(mounts: &[BindMount]) -> Vec<&str> {
+    const KNOWN_TARGETS: [&str; 5] = [
+        "/workspace",
+        "/home/dev/.pi",
+        "/home/dev/.zvec-grep",
+        "/home/dev/.local/share/cortexkit",
+        "/home/dev/.cargo",
+    ];
+    let served = |target: &str| mounts.iter().any(|mount| mount.target == target);
+    let mut targets: Vec<&str> = KNOWN_TARGETS
+        .iter()
+        .copied()
+        .filter(|target| served(target))
+        .collect();
+    for mount in mounts {
+        if !targets.iter().any(|known| *known == mount.target) {
+            targets.push(mount.target.as_str());
+        }
+    }
+    targets
+}
 fn setup<T>(name: &str, result: Result<T>) -> Result<T> {
     result.with_context(|| format!("libkrun setup failed: {name}"))
 }

@@ -576,16 +576,21 @@ fn cang_env_from(env: &impl EnvSource) -> Result<CangEnv> {
 /// `cargo/` there after it mounts the disk, so the path is absent at validation
 /// time by design.
 fn prepared_root_targets(env_contract: &EnterEnv) -> Vec<&'static str> {
+    // A `--workspace-disk` launch owns two of these paths itself: the tree it
+    // mounts at /workspace and the cargo home it creates inside that tree. The
+    // host grafts neither, so requiring them here would refuse a launch whose
+    // mountpoints `mount-workspace-disk` creates a step later.
+    let disk = env_contract.cang.workspace_disk.is_some();
     PREPARED_ROOT_TARGETS
         .iter()
         .copied()
         .filter(|path| {
-            !(env_contract.cang.workspace_disk.is_some()
-                && *path == crate::guest_init::components::disk::workspace::CARGO_HOME_TARGET)
+            !(disk
+                && (*path == crate::guest_init::components::disk::workspace::CARGO_HOME_TARGET
+                    || *path == crate::guest_init::components::disk::workspace::MOUNT_POINT))
         })
         .collect()
 }
-
 fn env_flag(env: &impl EnvSource, name: &str) -> bool {
     env.var(name).as_deref() == Some("1")
 }
@@ -1169,7 +1174,12 @@ mod tests {
             !prepared_root_targets(&disk)
                 .contains(&crate::guest_init::components::disk::workspace::CARGO_HOME_TARGET)
         );
-        assert!(prepared_root_targets(&disk).contains(&"/workspace"));
+        // Both paths belong to the disk launch: the tree it mounts at
+        // /workspace and the cargo home inside that tree. On a block root there
+        // is no host-grafted empty /workspace either (the share carries no such
+        // entry), so requiring it here would refuse the launch before
+        // mount-workspace-disk could create the mountpoint.
+        assert!(!prepared_root_targets(&disk).contains(&"/workspace"));
     }
 
     #[test]
