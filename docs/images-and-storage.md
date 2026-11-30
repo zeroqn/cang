@@ -105,11 +105,15 @@ fallback for the default btrfs path; choose `fuse-overlay` explicitly when the
 future portable overlay path is wanted.
 
 The guest **root** is a separate object from the task rootfs material above, and
-its transport is decided but not yet implemented: a read-only, content-keyed block
-image carrying the image's root entries, composed as overlayfs by the guest over a
-per-guest tmpfs upper, with the store staying the `/nix` lower. See
+it is served from a read-only, digest-keyed block image carrying the image's root
+entries, composed as overlayfs by libkrun's init over a per-guest tmpfs upper of
+`--mem / 4`, with the store staying the `/nix` lower. That is the launch
+**default**; `--no-block-root` (or `[root] block = false`) boots the previous
+single virtio-fs export instead, and a root image that cannot be built fails the
+launch rather than falling back. See
 [ADR 0010](adr/0010-guest-root-on-readonly-block-image.md) for the decision and its
-measured trade-offs; today's launches still serve the root as one virtio-fs export.
+measured trade-offs. Root writes are RAM: they die with the task, and a root file
+large enough to matter costs its bytes in the upper when it is copied up.
 
 ## Host `/nix` overlay
 

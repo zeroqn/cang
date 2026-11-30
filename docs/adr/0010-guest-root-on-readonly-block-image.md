@@ -1,7 +1,12 @@
 # Guest root on a read-only block image over a tmpfs upper
 
-Status: accepted (decided 2026-11-29; **not yet implemented** - today's `cang`
-still serves the root as one virtio-fs export)
+Status: accepted and **implemented as the launch default** (2026-11-30).
+`--no-block-root`, or `[root] block = false`, asks for the previous virtio-fs
+root; there is no silent fallback, so a root image that cannot be built or
+validated fails the launch with a refusal naming the flag. One part of this ADR
+is **not** implemented yet: statuses are not yet written through the share (see
+"Statuses" below), so a block-root launch leaves no `/run/cang/*.status` behind
+after the guest exits.
 
 The guest root is served as a **read-only btrfs image on virtio-blk**, shared by
 every concurrent guest, composed by the guest as overlayfs over a **per-guest
@@ -72,7 +77,9 @@ Three further facts bounded the options:
   costs above.
 - Host-side post-mortem of a dead guest's root is gone: the farm is identical for
   every task, so the image is inspected offline, and what a task actually changed
-  (its upper) is gone by design. Statuses survive because they are written to the
-  host through the share.
+  (its upper) is gone by design. **Statuses are meant to survive by being written
+  to the host through the share - that half is not built yet**, so today a
+  block-root launch leaves no `/run/cang/*.status` after the guest exits, and
+  `--preserve-debug` keeps the state directory and the console log only.
 - The share does not disappear; it becomes the rendezvous directory and the thing
   that makes host-visible guest artifacts cheap.
