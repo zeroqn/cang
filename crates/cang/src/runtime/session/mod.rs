@@ -41,7 +41,7 @@ use crate::runtime::launch::config::{
 };
 use crate::runtime::launch::{
     HostPersistentDiskPreparer, LaunchPlan, NixLowerDiskStatus, PersistentDiskPreparer,
-    prepare_nix_lower_block,
+    UpperPlacement, prepare_nix_lower_block,
 };
 use attach::AttachInputPolicy;
 use cang_attach_protocol::{
@@ -81,6 +81,41 @@ fn proto_extra_disk_from(value: Option<OsString>) -> Option<PathBuf> {
 /// by its own btrfs label.
 const PROTO_EXTRA_DISK_ID: &str = "cang-proto-extra";
 const PROTO_EXTRA_DISK_ENV: &str = "CANG_PROTO_EXTRA_DISK";
+
+/// Where this launch's writable `/nix` upper lives. The lower is the read-only
+/// block image for every launch; the upper follows the workspace disk, and nothing
+/// else: a launch that serves `/workspace` from its own btrfs tree keeps the upper
+/// inside that tree (only the guest can reach that filesystem), and a launch with
+/// no such disk gives the guest the host's own generation directory instead, over
+/// the rendezvous share.
+fn nix_upper_placement(has_workspace_disk: bool) -> UpperPlacement {
+    if has_workspace_disk {
+        UpperPlacement::WorkspaceDisk
+    } else {
+        UpperPlacement::HostShare
+    }
+}
+
+#[cfg(test)]
+mod nix_upper_placement_tests {
+    use super::{UpperPlacement, nix_upper_placement};
+
+    /// The decision is the workspace disk and nothing else - no flag, no
+    /// environment variable - and both arms are a `/nix` the guest composes.
+    #[test]
+    fn the_upper_follows_the_workspace_disk() {
+        assert_eq!(
+            nix_upper_placement(true),
+            UpperPlacement::WorkspaceDisk,
+            "a workspace disk already carries the tree the upper lives in"
+        );
+        assert_eq!(
+            nix_upper_placement(false),
+            UpperPlacement::HostShare,
+            "without one, the host's generation directory is the only upper there is"
+        );
+    }
+}
 
 #[cfg(test)]
 mod proto_extra_disk_tests {
@@ -457,17 +492,21 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
             }
 
             // The guest's /nix lower on a read-only btrfs block file, built from
-            // this image's store content. `None` means the launch asked for the
-            // host-composed overlay; an unavailable lower is an error unless the
-            // user allowed the fallback, so a slow `/nix` is never silent.
-            // `/nix` follows the workspace disk: no flag decides this, the plan does.
+            // this image's store content - for every launch. Only the writable upper
+            // follows the workspace disk: inside that tree when the launch serves
+            // `/workspace` from its own disk, and the host's own generation directory
+            // over the rendezvous share otherwise. `None` means the lower could not be
+            // served and the launch keeps the host-composed overlay, which is never
+            // silent: the reason is on stderr and in the profile.
+            let upper_placement = nix_upper_placement(workspace_disk.is_some());
             let nix_lower_block = profiler.measure_result("nix_lower_block_preparation", || {
                 prepare_nix_lower_block(
                     nix_overlay_lease.intent(),
                     guest_init_binary,
-                    plan.nix_block_lower,
+                    upper_placement,
                 )
             })?;
+
             match &nix_lower_block {
                 Some(block) => {
                     profiler.record_metadata(
@@ -483,6 +522,10 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     );
                     profiler
                         .record_metadata("nix_lower_block_identity", block.disk().identity.clone());
+                    profiler.record_metadata(
+                        "nix_lower_block_upper",
+                        block.placement().as_profile_value(),
+                    );
                 }
                 None => profiler.record_metadata("nix_lower_block_status", "disabled"),
             }
@@ -627,11 +670,12 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             .task_dir()
                             .join(crate::runtime::launch::config::MANAGED_GUEST_KERNEL_CONSOLE_LOG),
                     };
-                    // A block-mode launch adds the read-only lower disk; the writable
-                    // layer is a directory inside the workspace tree, which the guest
-                    // creates after it mounts that disk, so the host contributes no
-                    // share for it.
-                    let launch_mounts = plan.bind_mounts.clone();
+                    // A block-mode launch adds the read-only lower disk. The writable
+                    // layer is either a directory inside the workspace tree (the guest
+                    // creates it after it mounts that disk) or the host's own
+                    // generation directory, which is grafted into the rendezvous share
+                    // below.
+                    let mut launch_mounts = plan.bind_mounts.clone();
                     let mut launch_disks = disks.attachments();
                     // PROTOTYPE ARM ONLY: one extra block disk named by the environment, so
                     // an experiment can compare the same bytes over virtio-blk and virtio-fs
@@ -657,6 +701,15 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     if let Some(block) = &nix_lower_block {
                         launch_disks.push(block.attachment());
                         extra_env.extend(block.env_pairs());
+                        // An upper that lives on the host reaches the guest inside the
+                        // rendezvous share, as one mount of the whole generation
+                        // directory (`upper`, `work-guest` and the DB staging
+                        // directories). Its target is a path *in the share*, not one in
+                        // the composed root, so the guest's init binds nothing for it
+                        // and the guest composes the upper into its own `/nix` overlay.
+                        if let Some(mount) = block.share_upper_mount() {
+                            launch_mounts.push(mount);
+                        }
                     }
                     // `/nix` gets exactly one mount. When the guest composes the
                     // overlay from the block pair, the host grafts nothing there:

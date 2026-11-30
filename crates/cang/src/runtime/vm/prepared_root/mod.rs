@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::runtime::launch::config::{BindMountSourceKind, LaunchConfig, canonical_mount_target};
+use crate::runtime::launch::config::{
+    BindMountSourceKind, LaunchConfig, canonical_mount_target, share_relative_target,
+};
 pub(crate) mod etc;
 
 use etc::RuntimeEtcFiles;
@@ -341,6 +343,14 @@ fn validate_source_dir(source: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Where a mount target's graft lives, under the root export.
+///
+/// Normally that is the target itself, relative to the export. A target inside the
+/// rendezvous share is grafted at the share's own root instead: the guest mounts the
+/// export at the share path, so `<share>/nix-upper` has to be `<export>/nix-upper`
+/// for the guest to read it at `/cang-share/nix-upper`. Nothing is grafted at that
+/// path in the composed root, and the guest's init binds nothing for it
+/// (`crate::runtime::vm::libkrun::launcher::root_bind_targets`).
 fn prepared_target(root_export: &Path, mount_target: &str) -> Result<PathBuf> {
     let canonical = canonical_mount_target(mount_target)?;
     if canonical != mount_target {
@@ -350,8 +360,21 @@ fn prepared_target(root_export: &Path, mount_target: &str) -> Result<PathBuf> {
             canonical
         );
     }
+    let Some(share_relative) = share_relative_target(&canonical) else {
+        return relative_under(root_export, &canonical);
+    };
+    if share_relative.is_empty() {
+        bail!(
+            "cang prepared-root bind target '{}' is the rendezvous share's own root, which is where the launch's root export already is",
+            mount_target
+        );
+    }
+    relative_under(root_export, &format!("/{share_relative}"))
+}
+
+fn relative_under(root_export: &Path, path: &str) -> Result<PathBuf> {
     let mut relative = PathBuf::new();
-    for component in Path::new(&canonical).components() {
+    for component in Path::new(path).components() {
         match component {
             Component::RootDir => {}
             Component::Normal(value) => relative.push(value),
@@ -680,6 +703,82 @@ mod tests {
             )
         );
         assert_eq!(calls[19], Call::RuntimeEtc(root.display().to_string()));
+    }
+
+    /// A mount whose target is inside the rendezvous share is grafted at the share's
+    /// own root: the guest mounts the export at `/cang-share`, so the directory has
+    /// to be `<export>/nix-upper` for the guest to read it at `/cang-share/nix-upper`.
+    /// Grafting it at `<export>/cang-share/nix-upper` would put it at
+    /// `/cang-share/cang-share/nix-upper` instead.
+    #[test]
+    fn prepared_root_plan_grafts_a_share_rooted_target_inside_the_share() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for path in [
+            "task/rootfs",
+            "workspace-src",
+            "home/.pi",
+            "home/.local/share/cortexkit",
+            "home/.config/dirge",
+            "home/.local/share/dirge",
+            "home/.dirge",
+            "state/cargo",
+            "state/nix-overlay",
+        ] {
+            fs::create_dir_all(dir.path().join(path)).expect("source dir");
+        }
+        let state = dir.path().join("task");
+        let mut config = config(dir.path());
+        let share_upper_tag = format!("cang-user-volume-{}", config.mounts.len());
+        config.mounts.push(BindMount::directory(
+            dir.path().join("state/nix-overlay"),
+            share_upper_tag,
+            crate::runtime::launch::components::persistent_disks::nix_lower::SHARE_UPPER_TARGET,
+        ));
+        let plan =
+            PreparedRootPlan::new_with_runtime_etc(&config, &state, runtime_etc()).expect("plan");
+        let commands = RecordingCommands::default();
+
+        commands.apply(&plan).expect("apply should plan commands");
+
+        let root = state.join(PREPARED_ROOT_DIR);
+        let calls = commands.calls.borrow();
+        assert!(
+            calls.contains(&Call::Bind(
+                dir.path().join("state/nix-overlay").display().to_string(),
+                root.join("nix-upper").display().to_string()
+            )),
+            "the share upper is grafted at the share's root, not one level down"
+        );
+        assert!(
+            !calls.iter().any(|call| matches!(
+                call,
+                Call::Bind(_, target) if target.contains("cang-share")
+            )),
+            "no graft repeats the share's own path: {calls:?}"
+        );
+        // The cleanup unmounts exactly what it grafted.
+        assert!(plan.unmount_targets().contains(&root.join("nix-upper")));
+    }
+
+    /// The share's own root cannot be a graft target: it is where the launch's root
+    /// export already is.
+    #[test]
+    fn prepared_root_rejects_the_share_root_as_a_bind_target() {
+        let root = PathBuf::from("/state/task/prepared-root");
+        let err = prepared_target(&root, cang_rootfs::guest::SHARE_PATH)
+            .expect_err("the share root is not a graft target");
+        assert!(
+            format!("{err:#}").contains("rendezvous share's own root"),
+            "{err:#}"
+        );
+        assert_eq!(
+            prepared_target(&root, "/cang-share/nix-upper").expect("share path"),
+            root.join("nix-upper")
+        );
+        assert_eq!(
+            prepared_target(&root, "/workspace").expect("ordinary path"),
+            root.join("workspace")
+        );
     }
 
     #[test]

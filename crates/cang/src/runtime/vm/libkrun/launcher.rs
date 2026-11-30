@@ -8,7 +8,9 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::runtime::launch::config::{BindMount, LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID};
+use crate::runtime::launch::config::{
+    BindMount, LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID, share_relative_target,
+};
 use crate::runtime::publish::tsi_port_forwards;
 use crate::runtime::seccomp::{self, SeccompMode};
 use crate::runtime::session::supervisor::rlimits::host_nofile_hard_limit;
@@ -1155,8 +1157,18 @@ fn c_path_launcher(path: &std::path::Path) -> std::ffi::CString {
 /// [`cang_rootfs::plan::root_bind_targets`], which the guest's own init and this
 /// adapter both have to agree with, so it is stated once, over mount targets,
 /// and this turns the launch's mounts into targets.
+///
+/// A mount whose target is *inside the rendezvous share* is dropped here first: it
+/// is a directory the guest reads through the share (the writable `/nix` upper, for
+/// the launches that reach it this way), not a path to bind into the composed root.
+/// Binding it would create a second mountpoint for a directory the guest already
+/// has, on the root overlay's tmpfs.
 pub(super) fn root_bind_targets(mounts: &[BindMount]) -> Vec<&str> {
-    let targets: Vec<&str> = mounts.iter().map(|mount| mount.target.as_str()).collect();
+    let targets: Vec<&str> = mounts
+        .iter()
+        .map(|mount| mount.target.as_str())
+        .filter(|target| share_relative_target(target).is_none())
+        .collect();
     cang_rootfs::plan::root_bind_targets(&targets)
 }
 fn setup<T>(name: &str, result: Result<T>) -> Result<T> {

@@ -90,6 +90,35 @@ pub(in crate::guest_init) fn guest_disk_mount_point(path: &Path) -> Option<&'sta
     path.starts_with(Path::new(mount)).then_some(mount)
 }
 
+/// Where an upper the host named lives, which is who prepares and seeds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::guest_init) enum UpperHome {
+    /// On the guest's own workspace disk, which the guest mounts before `/nix` is
+    /// prepared: the generation, its `upper` and its `work` are this step's to
+    /// create and seed ([`seed_block_upper`]).
+    GuestDisk(&'static str),
+    /// On the rendezvous share, i.e. the host's own `/nix` overlay generation
+    /// directory: the host created it and seeded it exactly as it does for its own
+    /// composed overlay, so nothing here may write to it. The guest only mounts the
+    /// pair - colour it, and it is the shape a launch without a workspace disk has.
+    HostShare,
+    /// Neither, which is a launch shape no current host produces. The two overlay
+    /// directories still have to exist for the mount to follow, so they are created.
+    Elsewhere,
+}
+
+/// Which of the three an upper path is: the choice decides whether the guest seeds
+/// (and creates) the generation or leaves it to the host.
+pub(in crate::guest_init) fn upper_home(upper: &Path) -> UpperHome {
+    if let Some(mount) = guest_disk_mount_point(upper) {
+        return UpperHome::GuestDisk(mount);
+    }
+    if upper.starts_with(cang_rootfs::guest::SHARE_PATH) {
+        return UpperHome::HostShare;
+    }
+    UpperHome::Elsewhere
+}
+
 /// What one seed did, for the profile log and the tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::guest_init) enum SeedOutcome {

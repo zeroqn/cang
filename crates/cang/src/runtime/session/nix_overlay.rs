@@ -54,9 +54,11 @@ pub(crate) struct NixOverlayPaths {
     pub(crate) upperdir: PathBuf,
     pub(crate) workdir: PathBuf,
     /// The work dir a *guest*-composed overlay over the same upper uses when the
-    /// lower comes from a block device: overlayfs insists on upper and work
-    /// sharing a filesystem, and two overlay instances may not share one work
-    /// dir, so the guest gets its own beside the host's.
+    /// lower comes from a block device and the upper is this generation directory -
+    /// which is the placement of every launch that has no workspace disk: overlayfs
+    /// insists on upper and work sharing a filesystem, and two overlay instances may
+    /// not share one work dir, so the guest gets its own beside the host's. The host
+    /// creates it (`prepare_upper_with`) and the guest only mounts it.
     pub(crate) guest_workdir: PathBuf,
     pub(crate) mergeddir: PathBuf,
     pub(crate) lease_lock: PathBuf,
@@ -320,22 +322,34 @@ fn prepare_upper_with(
     intent: &HostNixOverlay,
     commands: &impl UpperSeedCommands,
 ) -> Result<UpperSeedOutcome> {
-    if !paths.upperdir.is_dir() {
+    let outcome = if !paths.upperdir.is_dir() {
         commands.create_empty_upper(&paths.upperdir)?;
-        return Ok(UpperSeedOutcome::Fresh);
-    }
-    let prior = fs::read_to_string(&paths.lease_state)
-        .ok()
-        .map(|text| parse_state(&text));
-    let prior_generation = prior
-        .as_ref()
-        .and_then(|state| state.get(GENERATION_KEY))
-        .map(String::as_str);
-    if prior_generation == Some(generation_of(intent).as_str()) {
-        return Ok(UpperSeedOutcome::Reused);
-    }
-    seed_from_previous(paths, intent, commands)?;
-    Ok(UpperSeedOutcome::Seeded)
+        UpperSeedOutcome::Fresh
+    } else {
+        let prior = fs::read_to_string(&paths.lease_state)
+            .ok()
+            .map(|text| parse_state(&text));
+        let prior_generation = prior
+            .as_ref()
+            .and_then(|state| state.get(GENERATION_KEY))
+            .map(String::as_str);
+        if prior_generation == Some(generation_of(intent).as_str()) {
+            UpperSeedOutcome::Reused
+        } else {
+            seed_from_previous(paths, intent, commands)?;
+            UpperSeedOutcome::Seeded
+        }
+    };
+    // The guest composes its own overlay over this upper whenever the lower comes
+    // from a block image, and overlayfs refuses a work directory that is already in
+    // use by another instance: the guest's own work dir therefore lives here, beside
+    // the host's, and the *host* creates it - this is the host's state directory, and
+    // a guest that created directories here would be writing across the share for
+    // something it cannot own. It is created rather than emptied: a work dir left
+    // behind by an unclean shutdown is the guest's business to fail loudly on, and
+    // emptying it is the seed's job when a new generation replaces this one.
+    commands.ensure_guest_workdir(&paths.guest_workdir)?;
+    Ok(outcome)
 }
 
 fn generation_of(intent: &HostNixOverlay) -> String {
@@ -471,6 +485,9 @@ fn reclaim_stale_generations(
 trait UpperSeedCommands {
     fn create_generation_root(&self, path: &Path) -> Result<()>;
     fn create_empty_upper(&self, path: &Path) -> Result<()>;
+    /// Create the work dir the *guest's* overlay over this upper uses, without
+    /// touching what an earlier boot left in it.
+    fn ensure_guest_workdir(&self, path: &Path) -> Result<()>;
     fn clone_generation(&self, source: &Path, target: &Path) -> Result<()>;
     fn install_image_db(&self, lowerdir: &Path, dest_db: &Path) -> Result<()>;
     fn reset_work(&self, workdir: &Path) -> Result<()>;
@@ -505,6 +522,15 @@ impl UpperSeedCommands for HostUpperSeedCommands {
         fs::create_dir_all(path).with_context(|| {
             format!(
                 "failed to create cang /nix overlay upper '{}'",
+                path.display()
+            )
+        })
+    }
+
+    fn ensure_guest_workdir(&self, path: &Path) -> Result<()> {
+        fs::create_dir_all(path).with_context(|| {
+            format!(
+                "failed to create the guest's cang /nix overlay workdir '{}'",
                 path.display()
             )
         })
@@ -1260,10 +1286,54 @@ mod tests {
 
         assert_eq!(lease.seed(), UpperSeedOutcome::Fresh);
         assert!(paths.upperdir.is_dir());
+        // The guest composes the overlay over this upper when the launch's lower comes
+        // from a block image, and it may not share the host overlay's work dir. The
+        // host creates the guest's own beside it, because this directory is the host's
+        // state root and a guest creating directories here would be writing across the
+        // share for something it cannot own.
+        assert!(paths.guest_workdir.is_dir(), "work-guest is created");
+        assert!(
+            paths
+                .guest_workdir
+                .read_dir()
+                .expect("empty")
+                .next()
+                .is_none()
+        );
+        assert_eq!(paths.guest_workdir.parent(), Some(paths.root.as_path()));
         assert!(
             fs::read_to_string(&paths.lease_state)
                 .expect("state")
                 .contains("generation=")
+        );
+    }
+
+    /// Every generation, not only a fresh one: a generation an earlier cang made
+    /// before the guest's work dir existed still has to get one, and a work dir that
+    /// is already there is left alone (an unclean shutdown may have left overlayfs
+    /// state in it, which the guest fails loudly on rather than the host deleting).
+    #[test]
+    fn every_generation_gets_the_guests_own_work_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace_state = temp.path().join("state/workspace");
+        let paths = NixOverlayPaths::new(&workspace_state);
+        let cache_entry = temp.path().join("image-cache/sha256-new");
+        fs::create_dir_all(cache_entry.join("rootfs/nix/var/nix/db")).expect("cache");
+        let handle = task_handle(cache_entry.clone(), Some("sha256:new"), Some("sha256-new"));
+        NixOverlayLease::acquire(&workspace_state, &handle).expect("first lease");
+        fs::write(paths.guest_workdir.join("work"), "leftover").expect("work state");
+
+        let lease = NixOverlayLease::acquire(&workspace_state, &handle).expect("second lease");
+
+        assert_eq!(lease.seed(), UpperSeedOutcome::Reused);
+        assert!(
+            paths.guest_workdir.is_dir(),
+            "a reused generation keeps the guest's work dir"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.guest_workdir.join("work")).expect("leftover kept"),
+            "leftover",
+            "the host does not empty a work dir the guest owns"
         );
     }
 

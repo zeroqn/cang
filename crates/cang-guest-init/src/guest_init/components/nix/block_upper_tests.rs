@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::guest_init::components::nix::block_upper::{
-    CloneKind, IMAGE_DB_DIR, PREVIOUS_DB_DIR, SEEDED_SENTINEL, SeedOutcome, seed_block_upper_with,
+    CloneKind, IMAGE_DB_DIR, PREVIOUS_DB_DIR, SEEDED_SENTINEL, SeedOutcome, UpperHome,
+    seed_block_upper_with, upper_home,
 };
 
 /// One workspace generation on the guest-mounted workspace disk:
@@ -1194,5 +1195,37 @@ fn an_import_copies_the_store_and_db_only() {
     assert!(
         !harness.upper.join("var/nix/daemon-socket").exists(),
         "a live socket is never copied"
+    );
+}
+
+/// Who prepares and seeds an upper is decided by where it is, and only the guest's
+/// own disk is the guest's: the workspace tree is seeded here, the rendezvous
+/// share's generation directory is the host's (it created and seeded it before the
+/// guest booted), and an upper from neither shape is created here so the mount has
+/// its two directories.
+#[test]
+fn an_upper_is_only_the_guests_to_seed_on_its_own_disk() {
+    let workspace_disk = Path::new(crate::guest_init::components::disk::workspace::MOUNT_POINT);
+    let share = Path::new(cang_rootfs::guest::SHARE_PATH);
+
+    assert_eq!(
+        upper_home(&workspace_disk.join(".cang/nix/sha256-abc/upper")),
+        UpperHome::GuestDisk(crate::guest_init::components::disk::workspace::MOUNT_POINT),
+        "the workspace tree is the guest's: it mounts that disk and seeds the generation"
+    );
+    assert_eq!(
+        upper_home(&share.join("nix-upper/upper")),
+        UpperHome::HostShare,
+        "the share's generation directory is the host's own: it seeds it, the guest mounts it"
+    );
+    assert_eq!(
+        upper_home(&share.join("nix-upper/work-guest")),
+        UpperHome::HostShare,
+        "the guest's work dir is on the share too, and it is still not the guest's to create"
+    );
+    assert_eq!(
+        upper_home(Path::new("/run/cang/nix-overlay/upper")),
+        UpperHome::Elsewhere,
+        "a shape no current host produces: the mount still needs its directories"
     );
 }

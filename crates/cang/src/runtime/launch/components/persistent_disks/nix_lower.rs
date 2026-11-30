@@ -23,7 +23,17 @@
 //!
 //! Nothing here may fail a launch: an image that cannot be built (no space, mkfs
 //! failure, a store the host cannot list) leaves the launch on the host-composed
-//! overlay, which is what the guest keeps using when the flag is absent.
+//! overlay, which is what a guest whose half is missing keeps using.
+//!
+//! # Every launch builds it; only the upper moves
+//!
+//! The lower is always a block image, so a store read never crosses virtio-fs.
+//! What a launch decides is where the *writable* upper lives
+//! ([`UpperPlacement`]): inside the workspace disk's tree when the launch serves
+//! `/workspace` from its own disk, and otherwise the host's own generation
+//! directory from [`crate::runtime::session::nix_overlay`], published to the guest
+//! through the rendezvous share at [`SHARE_UPPER_ROOT`]. Either way the guest
+//! composes the overlay, so `/nix` has one mount and the host grafts no `/nix`.
 //!
 //! # Status: on by default, on both kernel lines
 //!
@@ -63,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::runtime::host_tools::{RuntimeTool, runtime_tool_program};
-use crate::runtime::launch::config::{DiskAttachment, HostNixOverlay};
+use crate::runtime::launch::config::{BindMount, DiskAttachment, HostNixOverlay};
 
 /// The block device's label, and the id (libkrun serial) the guest looks it up
 /// by. Both are guest-visible contract: a mismatch leaves the guest on the
@@ -83,6 +93,10 @@ const ROOTFS_DIR: &str = "rootfs";
 /// composes a second overlay over the same upper, and two overlay instances may
 /// not share one work directory, so the guest gets its own (empty) one.
 pub(crate) const GUEST_WORK_DIR_NAME: &str = "work-guest";
+/// The overlay's writable directory inside a generation directory, whether the
+/// generation is the workspace disk's or the host's: the host names it and the
+/// guest mounts it, so the spelling is contract.
+const UPPER_DIR_NAME: &str = "upper";
 /// Where the writable upper lives when the launch runs on the workspace's own
 /// disk instead of the share: inside that disk's tree, one directory per image
 /// generation.
@@ -98,6 +112,22 @@ pub(crate) const GUEST_WORK_DIR_NAME: &str = "work-guest";
 /// image generation, each a btrfs subvolume whose `upper`/`work` are plain
 /// children - the only shape overlayfs can copy up into.
 pub(crate) const WORKSPACE_UPPER_ROOT: &str = "/workspace/.cang/nix";
+/// The generation directory's place in the rendezvous share, for an upper that
+/// lives on the host (no workspace disk).
+///
+/// The share is what a launch exposes to the guest: a bind mount whose target is
+/// `/X` is grafted into the share at `X`, and the guest mounts the share at
+/// [`cang_rootfs::guest::SHARE_PATH`], so the guest reads it at
+/// [`SHARE_UPPER_ROOT`]. The generation root is grafted whole - `upper`,
+/// [`GUEST_WORK_DIR_NAME`] and the parked/staged DB directories come with it -
+/// because the guest composes the overlay over the host's own upper.
+pub(crate) const SHARE_UPPER_TARGET: &str = "/cang-share/nix-upper";
+/// The guest path of a share upper's generation directory: the share's own path
+/// for [`SHARE_UPPER_TARGET`].
+pub(crate) const SHARE_UPPER_ROOT: &str = "/cang-share/nix-upper";
+/// The bind mount's tag: unique among a launch's mounts, and `cang-` prefixed like
+/// every other built-in family.
+pub(crate) const SHARE_UPPER_TAG: &str = "cang-nix-upper";
 const BLOCK_MODE_ENV: &str = "CANG_NIX_LOWER_BLOCK";
 /// The guest half's switch, which is also the contract between the two halves.
 const GUEST_HALF_MARKER: &[u8] = b"CANG_NIX_LOWER_BLOCK";
@@ -205,8 +235,37 @@ pub(crate) struct NixLowerDisk {
     pub(crate) status: NixLowerDiskStatus,
 }
 
-/// The whole host contribution of block mode: the read-only disk, the share that
-/// carries `upper`/`work` to the guest, and the env that names them.
+/// Where this launch's writable `/nix` upper lives.
+///
+/// The lower is the block image either way; this is the only thing a launch
+/// chooses, and it chooses it by having (or not having) a workspace disk. The
+/// guest composes the overlay in both cases, so both placements end in one mount
+/// at `/nix` and the host grafts nothing there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpperPlacement {
+    /// Inside the workspace disk's tree ([`WORKSPACE_UPPER_ROOT`]), where only the
+    /// guest can go: the host cannot mount that raw image, so the guest creates
+    /// and seeds the generation itself.
+    WorkspaceDisk,
+    /// The host's own overlay generation directory, which the host seeds exactly
+    /// as it would for its own composed overlay, and which the guest reaches over
+    /// the rendezvous share ([`SHARE_UPPER_ROOT`]).
+    HostShare,
+}
+
+impl UpperPlacement {
+    /// The value the launch profile records: which filesystem the writable layer
+    /// went to, which is the only thing a launch decides about `/nix`.
+    pub(crate) fn as_profile_value(self) -> &'static str {
+        match self {
+            Self::WorkspaceDisk => "workspace-disk",
+            Self::HostShare => "host-share",
+        }
+    }
+}
+
+/// The whole host contribution of block mode: the read-only disk, where the guest
+/// finds the writable `upper`/`work`, and the env that names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NixLowerBlock {
     /// The image's own `/nix` store as a read-only block file, so a guest never
@@ -220,6 +279,14 @@ pub(crate) struct NixLowerBlock {
     /// let the old generation's sentinel say "already seeded" so an image move
     /// would silently keep the previous image's Nix DB.
     generation: String,
+    /// Where the writable upper lives, and therefore which pair of guest paths
+    /// [`NixLowerBlock::guest_upper_dirs`] publishes.
+    placement: UpperPlacement,
+    /// The host generation directory to graft into the rendezvous share, for an
+    /// upper on the host: the lease's generation root, which holds `upper`,
+    /// [`GUEST_WORK_DIR_NAME`] and the staged/parked DB directories. `None` for a
+    /// workspace-disk upper, which the guest reaches on its own disk.
+    share_upper_source: Option<PathBuf>,
     /// Kept for the whole launch: the image cannot be rebuilt underneath it.
     _lock: ImageLock,
 }
@@ -237,10 +304,46 @@ impl NixLowerBlock {
     ///
     /// Both are on one filesystem either way, which is overlayfs's rule; what
     /// changes is *which* filesystem. On the workspace disk they are a btrfs
-    /// subvolume inside that image's tree, under `/workspace/.cang/nix`.
+    /// subvolume inside that image's tree, under `/workspace/.cang/nix`; on the
+    /// host they are the generation directory's `upper` and its guest work dir,
+    /// reached over the rendezvous share.
+    ///
+    /// A share upper uses [`GUEST_WORK_DIR_NAME`], not the generation's `work`:
+    /// that one belongs to the host-composed overlay of the same upper, and two
+    /// overlay instances may not share a work directory.
     pub(crate) fn guest_upper_dirs(&self) -> (String, String) {
-        let root = format!("{WORKSPACE_UPPER_ROOT}/{}", self.generation);
-        (format!("{root}/upper"), format!("{root}/work"))
+        match self.placement {
+            UpperPlacement::WorkspaceDisk => {
+                let root = format!("{WORKSPACE_UPPER_ROOT}/{}", self.generation);
+                (format!("{root}/upper"), format!("{root}/work"))
+            }
+            UpperPlacement::HostShare => (
+                format!("{SHARE_UPPER_ROOT}/{UPPER_DIR_NAME}"),
+                format!("{SHARE_UPPER_ROOT}/{GUEST_WORK_DIR_NAME}"),
+            ),
+        }
+    }
+
+    /// Where the writable upper lives, which is also how it reaches the guest.
+    pub(crate) fn placement(&self) -> UpperPlacement {
+        self.placement
+    }
+
+    /// The bind mount that publishes a host generation directory into the
+    /// rendezvous share, or `None` when the upper is on the workspace disk.
+    ///
+    /// The target is the *guest's* path ([`SHARE_UPPER_ROOT`]): a mount whose
+    /// target is inside the share is grafted into the share's own root rather than
+    /// into the composed root (`prepared_root`), and the guest's init binds
+    /// nothing for it - the guest reads it where the share puts it and composes it
+    /// into the overlay.
+    pub(crate) fn share_upper_mount(&self) -> Option<BindMount> {
+        let source = self.share_upper_source.as_ref()?;
+        Some(BindMount::directory(
+            source.clone(),
+            SHARE_UPPER_TAG,
+            SHARE_UPPER_TARGET,
+        ))
     }
 
     /// The guest composes `/nix` itself from this pair: its overlay covers the
@@ -376,12 +479,13 @@ fn judge_mkfs_output(program: &OsStr, output: &std::process::Output) -> Result<(
     Ok(())
 }
 
-/// Entry point for a launch's `/nix` lower.
+/// Entry point for a launch's `/nix` lower, for every launch.
 ///
-/// `want_block_lower` is derived from the workspace disk, not from a flag: a launch
-/// that serves `/workspace` from its own btrfs tree serves `/nix` from the block
-/// lower built out of the image's store, and one without a workspace disk keeps the
-/// host-composed overlay. There is no third state to name.
+/// There is no "should the lower be block?" question left: the lower is the
+/// read-only image built out of the image's store, and `placement` says only where
+/// the writable upper goes (see [`UpperPlacement`]). A launch without a workspace
+/// disk therefore reaches the host's own generation directory through the
+/// rendezvous share instead of keeping a host-composed overlay.
 ///
 /// `guest_init` is the binary this launch will actually run (the image's, or the
 /// `--guest-init` override). Block mode has a guest half, and an image built before
@@ -392,12 +496,8 @@ fn judge_mkfs_output(program: &OsStr, output: &std::process::Output) -> Result<(
 pub(crate) fn prepare_block(
     intent: &HostNixOverlay,
     guest_init: &Path,
-    want_block_lower: bool,
+    placement: UpperPlacement,
 ) -> Result<Option<NixLowerBlock>> {
-    if !want_block_lower {
-        tracing::debug!("no workspace disk: keeping the host-composed /nix overlay over virtio-fs");
-        return Ok(None);
-    }
     if !guest_init_mounts_block_lower(guest_init) {
         return keep_host_overlay(
             intent,
@@ -407,11 +507,13 @@ pub(crate) fn prepare_block(
             ),
         );
     }
-    // The block lower is only half of the pairing: its upper lives in the workspace
-    // tree, and a guest that cannot seed one would mount an overlay over a directory
-    // the host never prepared. An image without the seeding step keeps the host
-    // overlay for both layers.
-    if !guest_init_seeds_upper(guest_init) {
+    // A workspace-disk upper is the guest's to create and seed: the host cannot see
+    // that filesystem at all, so an image without the seeding step would compose an
+    // overlay over a directory nothing prepared. Such an image keeps the host
+    // overlay for both layers. The host's own upper needs no such capability - the
+    // host seeds it, exactly as it does for its composed overlay - so this gate is
+    // the workspace-disk placement's alone.
+    if placement == UpperPlacement::WorkspaceDisk && !guest_init_seeds_upper(guest_init) {
         return keep_host_overlay(
             intent,
             format!(
@@ -420,7 +522,7 @@ pub(crate) fn prepare_block(
             ),
         );
     }
-    match prepare_block_with(intent, &HostNixLowerImageBuilder) {
+    match prepare_block_with(intent, placement, &HostNixLowerImageBuilder) {
         Ok(block) => Ok(block),
         Err(err) => keep_host_overlay(intent, format!("{err:#}")),
     }
@@ -481,9 +583,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn prepare_block_with(
     intent: &HostNixOverlay,
+    placement: UpperPlacement,
     builder: &impl NixLowerImageBuilder,
 ) -> Result<Option<NixLowerBlock>> {
-    match ensure_with_builder(intent, builder) {
+    match ensure_with_builder(intent, placement, builder) {
         Ok(block) => Ok(block),
         Err(err) => {
             tracing::warn!(
@@ -498,9 +601,10 @@ fn prepare_block_with(
 
 /// Keep the host-composed overlay and name the reason once, on stderr.
 ///
-/// A workspace-disk launch cannot be refused for this: the flag that would have
-/// said "fail instead" is gone, and a launch the host cannot build an image for
-/// (out of space, or an image whose guest half is too old) still has to boot.
+/// No launch can be refused for this: there is no flag left that could say "fail
+/// instead", and a launch the host cannot build an image for (out of space, or an
+/// image whose guest half is too old) still has to boot - it just boots with the
+/// virtio-fs `/nix` this module exists to replace.
 fn keep_host_overlay(intent: &HostNixOverlay, reason: String) -> Result<Option<NixLowerBlock>> {
     tracing::warn!(
         selected_image = %intent.selected_reference,
@@ -513,6 +617,7 @@ fn keep_host_overlay(intent: &HostNixOverlay, reason: String) -> Result<Option<N
 
 pub(super) fn ensure_with_builder(
     intent: &HostNixOverlay,
+    placement: UpperPlacement,
     builder: &impl NixLowerImageBuilder,
 ) -> Result<Option<NixLowerBlock>> {
     let store_dir = intent.lowerdir.join(STORE_DIR);
@@ -533,10 +638,30 @@ pub(super) fn ensure_with_builder(
     }
     let identity = identity_of(&names);
     let (disk, lock) = ensure_image_with_builder(&store_dir, &identity, names.len(), builder)?;
+    // The generation directory is the upper's parent, and it is what the guest
+    // needs whole: `upper`, `work-guest`, and the DB staging directories the host's
+    // seed leaves at the upper's root.
+    let share_upper_source = match placement {
+        UpperPlacement::HostShare => Some(
+            intent
+                .upperdir
+                .parent()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "the /nix upper '{}' has no generation directory to publish over the share",
+                        intent.upperdir.display()
+                    )
+                })?
+                .to_path_buf(),
+        ),
+        UpperPlacement::WorkspaceDisk => None,
+    };
 
     Ok(Some(NixLowerBlock {
         disk,
         generation: generation_dir_name(&intent.digest_key),
+        placement,
+        share_upper_source,
         _lock: lock,
     }))
 }
@@ -1119,7 +1244,10 @@ mod tests {
             ensure_image_with_builder(&store, &identity, 2, &builder).expect("reuse");
         assert_eq!(second.status, NixLowerDiskStatus::Reused);
         assert_eq!(builder.build_count(), 1, "a complete pair is never rebuilt");
-        assert_eq!(second_lock, second_lock);
+        // The reuse hold is a shared one on the same file, and the image is the
+        // same file the first launch attached.
+        assert_eq!(second.path, first.path);
+        drop(second_lock);
     }
 
     #[test]
@@ -1228,13 +1356,14 @@ mod tests {
         let guest_init = temp.path().join("cang-guest-init");
         fs::write(&guest_init, b"\x7fELF an image built before the guest half")
             .expect("write the stale guest-init stand-in");
-        let block = prepare_block(&overlay, &guest_init, true).expect("the launch keeps booting");
+        let block = prepare_block(&overlay, &guest_init, UpperPlacement::WorkspaceDisk)
+            .expect("the launch keeps booting");
         assert!(
             block.is_none(),
             "a stale guest-init keeps the host-composed overlay"
         );
         assert!(
-            prepare_block(&overlay, &guest_init, false)
+            prepare_block(&overlay, &guest_init, UpperPlacement::HostShare)
                 .expect("no workspace disk keeps the overlay")
                 .is_none()
         );
@@ -1252,36 +1381,57 @@ mod tests {
         fs::remove_dir(nix_dir.join("store")).expect("remove store");
         let builder = FakeBuilder::default();
 
-        let block = ensure_with_builder(&intent(&nix_dir, &generation_root(&temp)), &builder)
-            .expect("no store is not fatal");
+        let block = ensure_with_builder(
+            &intent(&nix_dir, &generation_root(&temp)),
+            UpperPlacement::HostShare,
+            &builder,
+        )
+        .expect("no store is not fatal");
 
         assert!(block.is_none());
         assert_eq!(builder.build_count(), 0);
     }
 
-    /// A block pair is the guest's `/nix` and nothing else: the launch grafts no
-    /// host-composed overlay at `/nix`, which is what `serves_guest_overlay`
+    /// A block lower is the guest's `/nix` and nothing else: the launch grafts no
+    /// host-composed overlay at `/nix`, which is what `serves_guest_overlay` says -
+    /// with either upper, because the overlay is the guest's in both placements.
     #[test]
     fn a_block_launch_always_composes_nix_in_the_guest() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let lock_path = temp.path().join("nix-lower.raw.lock");
-        let block = NixLowerBlock {
-            disk: NixLowerDisk {
-                path: temp.path().join("image.raw"),
-                id: ID.to_owned(),
-                label: LABEL.to_owned(),
-                identity: "sha256-feedface".to_owned(),
-                store_paths: 1,
-                status: NixLowerDiskStatus::Reused,
-            },
-            generation: "sha256-feedface".to_owned(),
-            _lock: ImageLock::acquire(&lock_path, false).expect("shared lock"),
-        };
+        for (placement, share_upper_source) in [
+            (UpperPlacement::WorkspaceDisk, None),
+            (
+                UpperPlacement::HostShare,
+                Some(PathBuf::from("/state/nix-overlay")),
+            ),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let lock_path = temp.path().join("nix-lower.raw.lock");
+            let block = NixLowerBlock {
+                disk: NixLowerDisk {
+                    path: temp.path().join("image.raw"),
+                    id: ID.to_owned(),
+                    label: LABEL.to_owned(),
+                    identity: "sha256-feedface".to_owned(),
+                    store_paths: 1,
+                    status: NixLowerDiskStatus::Reused,
+                },
+                generation: "sha256-feedface".to_owned(),
+                placement,
+                share_upper_source,
+                _lock: ImageLock::acquire(&lock_path, false).expect("shared lock"),
+            };
 
-        assert!(
-            block.serves_guest_overlay(),
-            "the upper is in the workspace tree, so the host grafts no /nix"
-        );
+            assert!(
+                block.serves_guest_overlay(),
+                "{placement:?}: the guest composes /nix, so the host grafts no /nix"
+            );
+            // `/nix` never has two mounts: the upper is published somewhere else
+            // (the workspace tree, or the share), never at `/nix` itself.
+            assert!(
+                !block.guest_upper_dirs().0.starts_with("/nix/"),
+                "{placement:?}: the upper is not inside the guest's /nix"
+            );
+        }
     }
 
     #[test]
@@ -1290,8 +1440,12 @@ mod tests {
         let nix_dir = cache_entry(&temp, &["aaaa-one"]);
         let builder = FakeBuilder::failing();
 
-        let err = prepare_block_with(&intent(&nix_dir, &generation_root(&temp)), &builder)
-            .expect_err("a failed build is reported, not swallowed");
+        let err = prepare_block_with(
+            &intent(&nix_dir, &generation_root(&temp)),
+            UpperPlacement::HostShare,
+            &builder,
+        )
+        .expect_err("a failed build is reported, not swallowed");
         assert!(format!("{err:#}").contains("failed"), "{err:#}");
         assert_eq!(builder.build_count(), 1);
         let dir = temp.path().join("btrfs-snapshots").join(DIR_NAME);
@@ -1314,7 +1468,7 @@ mod tests {
         let builder = FakeBuilder::default();
         let overlay = intent(&nix_dir, &generation_root(&temp));
 
-        let block = prepare_block_with(&overlay, &builder)
+        let block = prepare_block_with(&overlay, UpperPlacement::WorkspaceDisk, &builder)
             .expect("block mode")
             .expect("an image is built");
 
@@ -1363,17 +1517,13 @@ mod tests {
         );
     }
 
-    /// `/nix` follows the workspace disk and nothing else: no flag, no mode, no
-    /// environment variable. This asserts the decision only - a launch without a
-    /// workspace disk builds nothing, and a capable one asks the builder (whose
-    /// real `mkfs.btrfs` path no unit test can run, which is why the build itself is
-    /// covered by `prepare_block_with`).
+    /// The lower is no longer a policy question: every launch builds it, with and
+    /// without a workspace disk, and what the placement decides is only where the
+    /// writable upper is published. The flag that used to answer it is gone, so a
+    /// launch without a workspace disk must not silently keep the virtio-fs `/nix`.
     #[test]
-    fn the_block_lower_is_requested_by_the_workspace_disk_alone() {
-        let _guard = ENV_LOCK.lock().expect("env test lock");
+    fn every_launch_builds_the_block_lower() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let nix_dir = cache_entry(&temp, &["aaaa-one"]);
-        let overlay = intent(&nix_dir, &generation_root(&temp));
         let guest_init = temp.path().join("cang-guest-init");
         fs::write(
             &guest_init,
@@ -1381,20 +1531,105 @@ mod tests {
         )
         .expect("write the capable guest-init stand-in");
 
-        assert!(
-            prepare_block(&overlay, &guest_init, false)
-                .expect("no workspace disk")
-                .is_none(),
-            "a launch without a workspace disk keeps the host-composed overlay"
+        for placement in [UpperPlacement::WorkspaceDisk, UpperPlacement::HostShare] {
+            // One state root per arm: both arms would share one digest-keyed image
+            // otherwise, and this test is about the decision, not the cache.
+            let temp = tempfile::tempdir().expect("tempdir");
+            let nix_dir = cache_entry(&temp, &["aaaa-one"]);
+            let overlay = intent(&nix_dir, &generation_root(&temp));
+
+            // The fake builder, not the host one: a unit test must never need
+            // `mkfs.btrfs` or `buildah` on PATH (the Nix check phase has neither),
+            // and the decision under test is the placement, not the recipe.
+            let block = prepare_block_with(&overlay, placement, &FakeBuilder::default())
+                .expect("the lower is built")
+                .expect("a capable guest-init gets the block lower");
+
+            assert_eq!(block.placement(), placement);
+            assert_eq!(block.disk().status, NixLowerDiskStatus::Built);
+            assert_eq!(
+                block.disk().path,
+                temp.path()
+                    .join("btrfs-snapshots")
+                    .join(DIR_NAME)
+                    .join(format!("{}.raw", block.disk().identity)),
+                "the image is the digest-identity-keyed file"
+            );
+        }
+    }
+
+    /// An upper on the host is the generation directory itself, published inside the
+    /// rendezvous share: the guest composes the overlay over the host's `upper` and a
+    /// `work-guest` beside it (never the host overlay's own `work`), and the mount
+    /// the session grafts points at the generation root, read-write.
+    #[test]
+    fn a_share_upper_is_the_host_generation_directory_over_the_share() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let nix_dir = cache_entry(&temp, &["aaaa-one"]);
+        let root = generation_root(&temp);
+        let overlay = intent(&nix_dir, &root);
+        let builder = FakeBuilder::default();
+
+        let block = ensure_with_builder(&overlay, UpperPlacement::HostShare, &builder)
+            .expect("ensure")
+            .expect("the block pair");
+
+        assert_eq!(block.placement(), UpperPlacement::HostShare);
+        let (upper, work) = block.guest_upper_dirs();
+        assert_eq!(
+            upper,
+            format!("{SHARE_UPPER_ROOT}/upper"),
+            "the share upper is the host generation's own upper directory"
+        );
+        assert_eq!(
+            work,
+            format!("{SHARE_UPPER_ROOT}/{GUEST_WORK_DIR_NAME}"),
+            "the guest gets its own work dir, not the host overlay's"
+        );
+        assert_ne!(
+            work,
+            format!("{SHARE_UPPER_ROOT}/work"),
+            "two overlay instances may not share a work directory"
+        );
+        let env: std::collections::HashMap<_, _> = block.env_pairs().into_iter().collect();
+        assert_eq!(env["CANG_NIX_LOWER_UPPERDIR"], upper);
+        assert_eq!(env["CANG_NIX_LOWER_WORKDIR"], work);
+
+        let mount = block
+            .share_upper_mount()
+            .expect("an upper on the host is published over the share");
+        assert_eq!(mount.source, root, "the generation root, whole");
+        assert_eq!(mount.target, SHARE_UPPER_TARGET);
+        assert_eq!(mount.tag, SHARE_UPPER_TAG);
+        assert_eq!(
+            mount.source_kind,
+            crate::runtime::launch::config::BindMountSourceKind::Directory
         );
         assert!(
-            !temp.path().join("btrfs-snapshots").join(DIR_NAME).exists(),
-            "and it builds no image at all"
+            !mount.read_only,
+            "the guest writes its upper: the copy-up and the store objects land here"
         );
     }
 
-    /// A launch that asks for the block lower keeps the upper in the workspace
-    /// tree: both layers land on one filesystem, and the guest is told the paths.
+    /// Where the share upper is, in the two halves' terms: the target names the
+    /// guest's own path (the share's root is the export, so `<share>/nix-upper` is
+    /// grafted at the export's `nix-upper`), and `cang-rootfs` owns the share path.
+    #[test]
+    fn the_share_upper_paths_agree_with_the_rendezvous_share() {
+        let share = cang_rootfs::guest::SHARE_PATH;
+        assert!(
+            SHARE_UPPER_ROOT.starts_with(&format!("{share}/")),
+            "{SHARE_UPPER_ROOT} is not inside the share {share}"
+        );
+        assert_eq!(SHARE_UPPER_TARGET, SHARE_UPPER_ROOT);
+        assert_ne!(
+            SHARE_UPPER_TARGET,
+            crate::runtime::launch::config::NIX_TARGET
+        );
+    }
+
+    /// A workspace-disk launch keeps the upper in the workspace tree: both layers
+    /// land on one filesystem, and the guest is told the paths.
     #[test]
     fn the_block_pair_puts_both_layers_on_the_guest_disk() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1403,7 +1638,7 @@ mod tests {
         let overlay = intent(&nix_dir, &root);
         let builder = FakeBuilder::default();
 
-        let block = ensure_with_builder(&overlay, &builder)
+        let block = ensure_with_builder(&overlay, UpperPlacement::WorkspaceDisk, &builder)
             .expect("ensure")
             .expect("the block pair");
         let (upper, work) = block.guest_upper_dirs();
@@ -1444,14 +1679,14 @@ mod tests {
         // launch lock is exclusive per image, and one test must not depend on two
         // of them overlapping.
         let one = {
-            let block = ensure_with_builder(&first, &builder)
+            let block = ensure_with_builder(&first, UpperPlacement::WorkspaceDisk, &builder)
                 .expect("ensure")
                 .expect("the block pair");
             block.guest_upper_dirs().0
         };
         first.digest_key = "sha256-otherimage".to_owned();
         let two = {
-            let block = ensure_with_builder(&first, &builder)
+            let block = ensure_with_builder(&first, UpperPlacement::WorkspaceDisk, &builder)
                 .expect("ensure")
                 .expect("the block pair");
             block.guest_upper_dirs().0
@@ -1496,7 +1731,8 @@ mod tests {
         let guest_init = temp.path().join("cang-guest-init");
         fs::write(&guest_init, b"\x7fELF CANG_NIX_LOWER_BLOCK only").expect("write");
 
-        let block = prepare_block(&overlay, &guest_init, true).expect("the launch keeps booting");
+        let block = prepare_block(&overlay, &guest_init, UpperPlacement::WorkspaceDisk)
+            .expect("the launch keeps booting");
         assert!(
             block.is_none(),
             "a guest that cannot seed the upper keeps the host overlay for both layers"
@@ -1505,6 +1741,15 @@ mod tests {
             !temp.path().join("btrfs-snapshots").join(DIR_NAME).exists(),
             "no lower image is built for a guest that cannot pair with it"
         );
+
+        // The host's own upper needs no seeding step in the guest - the host seeds
+        // it - so the same image does get the block lower there, and keeps the
+        // faster `/nix` a workspace-disk launch would have to give up.
+        let block =
+            prepare_block_with(&overlay, UpperPlacement::HostShare, &FakeBuilder::default())
+                .expect("the launch keeps booting")
+                .expect("a host-seeded upper needs no guest-side seeding step");
+        assert_eq!(block.placement(), UpperPlacement::HostShare);
     }
 
     #[test]

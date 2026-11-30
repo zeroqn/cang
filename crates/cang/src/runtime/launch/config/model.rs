@@ -276,6 +276,30 @@ impl BindMountSourceKind {
     }
 }
 
+/// The part of a bind mount target that lives *inside the rendezvous share*, when
+/// the whole target does.
+///
+/// A mount target is normally a path in the composed guest root, grafted at that
+/// path under the launch's root export. A target under
+/// [`cang_rootfs::guest::SHARE_PATH`] names a path in the *share* instead: it is
+/// grafted at that path inside the share's own root, which the guest mounts at the
+/// share path, so the guest reads it at exactly the target it was given. Nothing is
+/// grafted at that path in the composed root, and nothing is bound for it either -
+/// such a mount is a directory the guest reads (and, for `/nix`'s upper, composes)
+/// where the share puts it.
+///
+/// `Some("")` means the target was the share's own root, which cannot be a graft
+/// target: it is where the launch's root export already is.
+pub(crate) fn share_relative_target(target: &str) -> Option<&str> {
+    let share = cang_rootfs::guest::SHARE_PATH;
+    if target == share {
+        return Some("");
+    }
+    target
+        .strip_prefix(share)
+        .and_then(|rest| rest.strip_prefix('/'))
+}
+
 pub(crate) fn canonical_mount_target(target: &str) -> Result<String> {
     let path = Path::new(target);
     if !path.is_absolute() {

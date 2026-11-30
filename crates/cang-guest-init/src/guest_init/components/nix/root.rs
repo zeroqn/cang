@@ -441,7 +441,9 @@ pub(in crate::guest_init) enum BlockLowerFailure {
 /// the guest's to seed.
 ///
 /// The later placement is read off the upperdir, because that is what tells the
-/// guest whether it is the one that has to seed it.
+/// guest whether it is the one that has to seed it: an upper on its own disk has
+/// nothing standing in for `/nix`, while one on the rendezvous share is the host's
+/// own generation directory with the host's overlay over it.
 pub(in crate::guest_init) fn block_lower_failure_policy(
     upperdir: &Path,
     host_overlay: bool,
@@ -491,19 +493,22 @@ fn mount_block_lower(
     // with the host-composed overlay that already holds the same upper: the host
     // therefore writes a second work dir beside it for this mount.
     //
-    // Both directories must exist before the mount, and for an upper on the
-    // guest's own disk neither does: that generation, `upper` and `work` are all
-    // the seed's to create, as one unit (a subvolume cannot be made over an
-    // existing directory), so this step only prepares the host-share pair.
-    let guest_disk = block_upper::guest_disk_mount_point(&contract.upperdir);
+    // Who prepares the pair is decided by where the upper is, and it is not the
+    // guest for two of the three placements: a generation on the guest's own disk
+    // is created by the seed as one unit (a subvolume cannot be made over an
+    // existing directory), and an upper on the rendezvous share is the *host's*
+    // generation directory, which the host created and seeded before the guest
+    // booted - writing to it here would be a guest creating directories in the
+    // host's state root. Only an upper from neither placement is prepared here.
+    let upper_home = block_upper::upper_home(&contract.upperdir);
     profiler.measure_result(PROFILE_PREPARE_BLOCK_DIRS, || {
-        if guest_disk.is_none() {
+        if upper_home == block_upper::UpperHome::Elsewhere {
             fs::create_dir_all(&contract.workdir)?;
             fs::create_dir_all(&contract.upperdir)?;
         }
         Ok(())
     })?;
-    if let Some(guest_disk) = guest_disk {
+    if let block_upper::UpperHome::GuestDisk(guest_disk) = upper_home {
         let outcome = profiler.measure_result(PROFILE_SEED_BLOCK_UPPER, || {
             block_upper::seed_block_upper(
                 &contract.upperdir,

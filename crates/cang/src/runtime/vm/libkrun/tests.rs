@@ -1798,3 +1798,41 @@ fn root_bind_targets_follow_the_launchs_own_mounts() {
     assert!(!targets.contains(&"/home/dev/.cargo"), "{targets:?}");
     assert!(targets.contains(&"/home/dev/.pi"), "{targets:?}");
 }
+
+/// A mount whose target is a path *inside* the rendezvous share is not bound into
+/// the composed root: `/nix`'s writable upper, for a launch with no workspace disk,
+/// is grafted into the share and composed by the guest, not mounted at `/nix-upper`
+/// (or at `/cang-share/...`) on the root overlay's tmpfs. Every ordinary graft of
+/// the same launch is still bound.
+#[test]
+fn root_bind_targets_skips_share_only_grafts() {
+    let mount = |tag: &str, target: &str| BindMount::directory(Path::new(target), tag, target);
+    let share_upper =
+        crate::runtime::launch::components::persistent_disks::nix_lower::SHARE_UPPER_TARGET;
+    let launch = vec![
+        mount(PI_TAG, PI_TARGET),
+        mount("/cang-nix-upper", share_upper),
+        mount("/extra-tag", "/etc/pki"),
+        mount("/share-tag", "/cang-share/anything"),
+    ];
+
+    let targets = root_bind_targets(&launch);
+
+    assert!(
+        !targets.contains(&share_upper),
+        "the /nix upper is read inside the share, not bound: {targets:?}"
+    );
+    assert!(
+        !targets
+            .iter()
+            .any(|target| target.starts_with("/cang-share")),
+        "no share path is bound into the composed root: {targets:?}"
+    );
+    assert!(targets.contains(&"/home/dev/.pi"), "{targets:?}");
+    assert!(targets.contains(&"/etc/pki"), "{targets:?}");
+    assert_eq!(
+        targets.len(),
+        2,
+        "only the ordinary grafts survive: {targets:?}"
+    );
+}

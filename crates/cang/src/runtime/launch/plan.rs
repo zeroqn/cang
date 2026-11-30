@@ -82,9 +82,6 @@ pub(crate) struct LaunchPlan {
     pub(crate) landlock: LandlockMode,
     pub(crate) allocator: AllocatorMode,
     pub(crate) preserve_debug: bool,
-    /// Whether `/nix` is composed in the guest from a block lower (with its upper
-    /// inside the workspace tree). Derived from the workspace disk alone.
-    pub(crate) nix_block_lower: bool,
     /// Whether the guest's `/` is composed over a read-only btrfs image of the
     /// image's farm. On by default; `--no-block-root` or `[root] block = false`
     /// turns it off, and the flag wins over the config.
@@ -217,11 +214,6 @@ impl LaunchPlan {
             landlock,
             allocator: options.allocator,
             preserve_debug: options.preserve_debug,
-            // `/nix` follows the disk: a workspace-disk launch composes the overlay in
-            // the guest over a block lower with its upper inside the workspace tree; a
-            // launch without one keeps the host-composed overlay on the share. There is
-            // no flag for this any more.
-            nix_block_lower: workspace_disk.is_some(),
             // The guest root's block image is the default composition. The only
             // flag is the opt-out, so it wins over the config key, which can only
             // say the same thing more permanently.

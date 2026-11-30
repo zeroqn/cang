@@ -46,17 +46,19 @@ pub(crate) fn container_store_default_size_bytes() -> u64 {
     containers::default_size_bytes()
 }
 
-/// The read-only block lower for the guest's `/nix` overlay.
+/// The read-only block lower for the guest's `/nix` overlay, for every launch.
 ///
-/// `Ok(None)` means the launch kept the host-composed overlay: either it asked for
-/// it (`--nix-lower=virtiofs`) or the block lower could not be served under
-/// `--nix-lower=auto`. `--nix-lower=blk` is strict and turns that into an error.
+/// `placement` is where the writable upper goes, which is the only thing a launch
+/// chooses about `/nix` any more. `Ok(None)` means the launch kept the
+/// host-composed overlay because the lower could not be served - the image store
+/// is unreadable, the build failed, or the guest's own binary predates the half
+/// that mounts what this builds.
 pub(crate) fn prepare_nix_lower_block(
     intent: &crate::runtime::launch::config::HostNixOverlay,
     guest_init: &Path,
-    want_block_lower: bool,
+    placement: nix_lower::UpperPlacement,
 ) -> Result<Option<nix_lower::NixLowerBlock>> {
-    nix_lower::prepare_block(intent, guest_init, want_block_lower)
+    nix_lower::prepare_block(intent, guest_init, placement)
 }
 
 /// Reclaim a retired build disk a previous cang left in this workspace.

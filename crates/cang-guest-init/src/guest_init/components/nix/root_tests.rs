@@ -480,6 +480,7 @@ fn block_overlay_options_put_the_block_lower_first() {
 fn block_upper_failures_are_fatal_without_a_host_overlay_or_a_host_share_upper() {
     let guest_disk_upper = PathBuf::from("/workspace/.cang/nix/sha256-abc/upper");
     let host_share_upper = PathBuf::from("/run/cang/nix-overlay/upper");
+    let shared_upper = PathBuf::from("/cang-share/nix-upper/upper");
 
     assert_eq!(
         block_lower_failure_policy(guest_disk_upper.as_path(), true),
@@ -495,6 +496,20 @@ fn block_upper_failures_are_fatal_without_a_host_overlay_or_a_host_share_upper()
         block_lower_failure_policy(host_share_upper.as_path(), true),
         BlockLowerFailure::KeepHostOverlay,
         "a host-share upper still has the host-composed overlay at /nix to keep"
+    );
+    // The share placement a launch without a workspace disk uses: the host's own
+    // generation directory, reached over the rendezvous share. With the block lower
+    // serving `/nix` the host grafts no overlay, so a failure is fatal there too -
+    // and when a host overlay *is* grafted, it is the one to keep.
+    assert_eq!(
+        block_lower_failure_policy(shared_upper.as_path(), false),
+        BlockLowerFailure::Fatal,
+        "the share upper stands in for /nix exactly like a guest-disk one"
+    );
+    assert_eq!(
+        block_lower_failure_policy(shared_upper.as_path(), true),
+        BlockLowerFailure::KeepHostOverlay,
+        "with a host overlay grafted, a share upper keeps it"
     );
 }
 
