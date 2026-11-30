@@ -36,6 +36,25 @@ pub trait LibkrunApi {
     fn init_builder_workdir(&mut self, builder: Handle, workdir: &str) -> Result<Handle>;
     fn init_builder_rlimits(&mut self, builder: Handle, rlimits: &[String]) -> Result<Handle>;
     fn init_builder_dhcp(&mut self, builder: Handle, enable: bool) -> Result<Handle>;
+    /// `krun_init_builder_set_root_disk_remount`: the guest mounts `device` and
+    /// pivots its root into it after the init config is read.
+    fn init_builder_root_disk(
+        &mut self,
+        builder: Handle,
+        device: &str,
+        fstype: Option<&str>,
+        options: Option<&str>,
+    ) -> Result<Handle>;
+    /// Compose the block root as an overlay: the device set by
+    /// `krun_init_builder_set_root_disk_remount` becomes a read-only lower and a
+    /// tmpfs of `upper_mib` mebibytes carries the writable upper and work
+    /// directories. Must follow the root-disk call, which clears the same prefix.
+    fn init_builder_root_overlay(
+        &mut self,
+        builder: Handle,
+        upper_mib: u64,
+        bind_targets: &[&str],
+    ) -> Result<Handle>;
     fn init_builder_build(&mut self, builder: Handle) -> Result<Handle>;
     fn init_config_apply_in(
         &mut self,

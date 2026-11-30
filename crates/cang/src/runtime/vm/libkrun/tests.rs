@@ -10,7 +10,7 @@ use crate::runtime::vm::gpu::GpuMode;
 use crate::runtime::vm::libkrun::DirectLibkrunLauncher;
 use crate::runtime::vm::libkrun::launcher::{
     GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND, PROFILE_KERNEL_CMDLINE_APPEND,
-    guest_nofile_rlimit_entry, with_audit_start_marker_hook_for_test,
+    guest_nofile_rlimit_entry, root_bind_targets, with_audit_start_marker_hook_for_test,
 };
 use anyhow::{Result, anyhow, bail};
 use cang_libkrun::{CANG_LIBKRUN_COMPAT_NET_FEATURES, LibkrunApi};
@@ -51,6 +51,8 @@ enum Call {
     InitBuilderWorkdir(usize, String),
     InitBuilderRlimits(usize, Vec<String>),
     InitBuilderDhcp(usize, bool),
+    InitBuilderRootDisk(usize, String, Option<String>, Option<String>),
+    InitBuilderRootOverlay(usize, u64, Vec<String>),
     InitBuilderBuild(usize),
     InitConfigApplyIn(usize, usize, usize),
     MmioDeviceManagerNew,
@@ -229,6 +231,41 @@ impl LibkrunApi for FakeLibkrunApi {
     fn init_builder_dhcp(&mut self, builder: usize, enable: bool) -> Result<usize> {
         self.record(Call::InitBuilderDhcp(builder, enable));
         self.checked("krun_init_builder_dhcp")?;
+        Ok(builder)
+    }
+
+    fn init_builder_root_disk(
+        &mut self,
+        builder: usize,
+        device: &str,
+        fstype: Option<&str>,
+        options: Option<&str>,
+    ) -> Result<usize> {
+        self.record(Call::InitBuilderRootDisk(
+            builder,
+            device.to_owned(),
+            fstype.map(str::to_owned),
+            options.map(str::to_owned),
+        ));
+        self.checked("krun_init_builder_set_root_disk_remount")?;
+        Ok(builder)
+    }
+
+    fn init_builder_root_overlay(
+        &mut self,
+        builder: usize,
+        upper_mib: u64,
+        bind_targets: &[&str],
+    ) -> Result<usize> {
+        self.record(Call::InitBuilderRootOverlay(
+            builder,
+            upper_mib,
+            bind_targets
+                .iter()
+                .map(|target| (*target).to_owned())
+                .collect(),
+        ));
+        self.checked("krun_init_builder_set_root_overlay")?;
         Ok(builder)
     }
 
@@ -1723,4 +1760,41 @@ fn audit_start_marker_runs_before_a_returning_vmm_run_is_classified() {
         .position(|call| matches!(call, Call::VmmRun(..)))
         .expect("launch should start");
     assert!(marker_index < start_index);
+}
+
+/// The init binds what this launch serves, and `/workspace` is the one that
+/// differs: a `--workspace-disk` launch carries no `/workspace` graft, so binding
+/// the share's empty `workspace/` over it made the guest skip mounting its disk.
+#[test]
+fn root_bind_targets_follow_the_launchs_own_mounts() {
+    let mount = |tag: &str, target: &str| BindMount::directory(Path::new(target), tag, target);
+    let share_launch = vec![
+        mount(WORKSPACE_TAG, WORKSPACE_TARGET),
+        mount(PI_TAG, PI_TARGET),
+        mount(CARGO_TAG, CARGO_TARGET),
+        mount("/extra-tag", "/etc/pki"),
+    ];
+    let targets = root_bind_targets(&share_launch);
+    assert!(targets.contains(&"/workspace"), "{targets:?}");
+    assert!(targets.contains(&"/home/dev/.cargo"), "{targets:?}");
+    assert!(targets.contains(&"/etc/pki"), "{targets:?}");
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|target| **target == "/workspace")
+            .count(),
+        1
+    );
+
+    // A workspace-disk launch: the host grafts no /workspace and no host cargo
+    // home, so the init must bind neither - the guest mounts its disk, then
+    // creates the cargo home inside it.
+    let disk_launch = vec![
+        mount(PI_TAG, PI_TARGET),
+        mount(CORTEXKIT_TAG, CORTEXKIT_TARGET),
+    ];
+    let targets = root_bind_targets(&disk_launch);
+    assert!(!targets.contains(&"/workspace"), "{targets:?}");
+    assert!(!targets.contains(&"/home/dev/.cargo"), "{targets:?}");
+    assert!(targets.contains(&"/home/dev/.pi"), "{targets:?}");
 }

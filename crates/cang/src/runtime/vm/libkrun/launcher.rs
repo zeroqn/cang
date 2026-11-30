@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::runtime::launch::config::{LaunchConfig, NetworkMode};
+use crate::runtime::launch::config::{BindMount, LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID};
 use crate::runtime::publish::tsi_port_forwards;
 use crate::runtime::seccomp::{self, SeccompMode};
 use crate::runtime::session::supervisor::rlimits::host_nofile_hard_limit;
@@ -737,6 +737,16 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         exec_args.extend(config.argv.iter().cloned());
         let mut env = config.env.clone();
         env.extend(config.guest_config_env.iter().cloned());
+        // A block-root launch's `/etc` is the image's, so the guest writes the two
+        // files that depend on this launch (`/etc/hostname`, `/etc/hosts`) from
+        // this value. The fork already reads HOSTNAME to set the kernel hostname.
+        let block_root = config
+            .disks
+            .iter()
+            .any(|disk| disk.id == ROOT_IMAGE_DISK_ID);
+        if block_root && !config.hostname.is_empty() {
+            env.push(("HOSTNAME".to_owned(), config.hostname.clone()));
+        }
         tracing::debug!(
             exec_path = %config.exec_path,
             argv_len = config.argv.len(),
@@ -752,9 +762,23 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             "krun_init_builder_env",
             self.api.init_builder_env(init, &env),
         )?;
+        // A block-root launch's `/workspace` arrives as a bind from the rendezvous
+        // share after the pivot, not as a directory inside the farm, so the workdir
+        // the init config carries is the root. Chdir'ing into a directory that only
+        // exists later kills the guest before the payload runs, and creating an
+        // empty one would silently look like a workspace with no files in it.
+        let root_image = config
+            .disks
+            .iter()
+            .position(|disk| disk.id == ROOT_IMAGE_DISK_ID);
+        let workdir = if root_image.is_some() {
+            "/"
+        } else {
+            config.workdir.as_str()
+        };
         init = setup(
             "krun_init_builder_workdir",
-            self.api.init_builder_workdir(init, &config.workdir),
+            self.api.init_builder_workdir(init, workdir),
         )?;
         let guest_nofile_rlimit = guest_nofile_rlimit_entry(host_nofile_hard_limit);
         tracing::debug!(
@@ -775,6 +799,48 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
                 self.api.init_builder_dhcp(init, true),
             )?;
             tracing::debug!("krun_init_builder_dhcp: complete");
+        }
+        // A root image attached as a disk becomes the guest's root: the init
+        // mounts it read-only as an overlay lower and pivots. The device name is
+        // positional (virtio-blk letters follow attachment order), so it is
+        // derived from this disk's index rather than probed, and the overlay's
+        // tmpfs is a quarter of the guest's RAM, the cap the composition
+        // contract fixed.
+        if let Some(index) = root_image {
+            let device = format!("/dev/vd{}", (b'a' + index as u8) as char);
+            let upper_mib = u64::from(config.ram_mib) / 4;
+            tracing::debug!(
+                device = %device,
+                upper_mib,
+                "krun_init_builder_set_root_disk_remount: begin"
+            );
+            init = setup(
+                "krun_init_builder_set_root_disk_remount",
+                self.api
+                    .init_builder_root_disk(init, &device, Some("btrfs"), None),
+            )?;
+            // Every path the guest's own init validates, plus every mount this
+            // launch still serves from the host: the overlay carries the launch's
+            // contract, and the init binds each one from the rendezvous. The list
+            // is the same one cang-guest-init checks
+            // (`crates/cang-guest-init/src/guest_init/runtime/cang.rs:24-30`); a
+            // target with no directory in the share fails the boot by name rather
+            // than leaving an empty mountpoint behind.
+            // Only paths this launch actually serves from the host are bound: a
+            // `--workspace-disk` launch carries no `/workspace` graft (its tree is
+            // the disk, mounted by cang-guest-init), and binding the share's empty
+            // `workspace/` over it made the guest see a mounted `/workspace`, so the
+            // disk mount was skipped and the task ran on a directory that is deleted
+            // with it. The list is therefore a filter over the launch's own mounts,
+            // not a fixed set: one entry per graft, and `/workspace` drops out
+            // exactly when the launch serves it from a disk.
+            let bind_targets = root_bind_targets(&config.mounts);
+            init = setup(
+                "krun_init_builder_set_root_overlay",
+                self.api
+                    .init_builder_root_overlay(init, upper_mib, &bind_targets),
+            )?;
+            tracing::debug!("krun_init_builder_set_root_overlay: complete");
         }
         let init_config = setup("krun_init_builder_build", self.api.init_builder_build(init))?;
         tracing::debug!(init_config, "krun_init_config_apply_in: begin");
@@ -1076,6 +1142,37 @@ fn c_path_launcher(path: &std::path::Path) -> std::ffi::CString {
     std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
 }
 
+/// The paths libkrun's init binds from the rendezvous share when it composes the
+/// root overlay: this launch's own grafts, filtered to the ones cang's guest init
+/// validates, and nothing it does not serve.
+///
+/// `/workspace` is the entry that matters. A `--workspace-disk` launch carries no
+/// `/workspace` graft - the tree is the disk, mounted by cang-guest-init - and
+/// binding the share's empty `workspace/` over it made the guest see a mounted
+/// `/workspace`, so `ensure_ready` skipped the disk mount and the task ran in a
+/// directory that is deleted with it. The list is therefore a filter over the
+/// launch's mounts rather than a fixed set.
+pub(super) fn root_bind_targets(mounts: &[BindMount]) -> Vec<&str> {
+    const KNOWN_TARGETS: [&str; 5] = [
+        "/workspace",
+        "/home/dev/.pi",
+        "/home/dev/.zvec-grep",
+        "/home/dev/.local/share/cortexkit",
+        "/home/dev/.cargo",
+    ];
+    let served = |target: &str| mounts.iter().any(|mount| mount.target == target);
+    let mut targets: Vec<&str> = KNOWN_TARGETS
+        .iter()
+        .copied()
+        .filter(|target| served(target))
+        .collect();
+    for mount in mounts {
+        if !targets.iter().any(|known| *known == mount.target) {
+            targets.push(mount.target.as_str());
+        }
+    }
+    targets
+}
 fn setup<T>(name: &str, result: Result<T>) -> Result<T> {
     result.with_context(|| format!("libkrun setup failed: {name}"))
 }

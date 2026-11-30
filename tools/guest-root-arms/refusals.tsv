@@ -1,0 +1,22 @@
+# The refusal lexicon: for each refusal arm, the text a launch must print when it
+# refuses. One line per case, TAB separated, case name then an extended regexp
+# matched against the launch's console (script(1) output, ANSI stripped).
+#
+# These names are the contract the arm holds cang to. `corrupt` and `missing` are
+# printed by the root image's own build/validation refusal (which also names
+# `--no-block-root`); `degenerate` and `nonbtrfs` are still unimplemented-or-
+# inherited shapes, so their rows fail until the launch prints their name. That is
+# deliberate: a refusal arm that passed on any non-zero exit would pass on a typo
+# in the image path.
+#
+# A row only passes when the launch exited non-zero, the pattern matched, the
+# guest probe never ran, and the tool's own preflight had already passed
+# (stats: local_preflight=passed) so the refusal came from cang and not here.
+#
+# `missing` is "the image is not there and cannot be built": after the block root
+# became the default there is no flag that hands cang a caller's image, so the case
+# makes the launch's own cache directory unwritable instead.
+missing	(?i)root image[^\n]*(failed|could not)[^\n]*(build|create)|root[- ]image[^\n]*(not found|missing|does not exist)
+corrupt	(?i)root[- ]image[^\n]*(corrupt|not a btrfs|superblock|bad magic|failed to mount)
+nonbtrfs	(?i)(state root|state-root|state location)[^\n]*(not btrfs|non-btrfs|requires btrfs)
+degenerate	(?i)(root[- ]image|image tree)[^\n]*(has no|missing|lacks) ?(/nix|/bin|bin|nix)|(guest init|guest-init) (path|executable)[^\n]*(not found|missing)|exec[^\n]*/nix/store[^\n]*(not found|missing)

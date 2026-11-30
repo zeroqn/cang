@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::env;
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use crate::cli::{DiskMaintenanceOptions, RuntimeOptions};
@@ -54,6 +54,54 @@ use cang_exec_protocol::{DEFAULT_EXEC_PORT, PROTOCOL_VERSION as EXEC_PROTOCOL_VE
 use profile::CangHostProfiler;
 use rootfs::task::{HostBtrfsRootfsCommands, TaskRootfsLease, TaskRootfsManager};
 use supervisor::{HostSupervisor, Supervisor};
+
+// ---------------------------------------------------------------------------
+// PROTOTYPE: one extra block disk (`CANG_PROTO_EXTRA_DISK`)
+// ---------------------------------------------------------------------------
+
+/// One extra read-write block disk for the root-on-blk measurement arms
+/// (`tools/root-on-blk`). Those arms compare the same root tree over virtio-fs
+/// and over btrfs on virtio-blk inside a single guest, which needs a second disk;
+/// cang has no CLI surface for one, and this is deliberately the only place that
+/// reads the variable. A launch without it is unchanged.
+fn proto_extra_disk() -> Option<PathBuf> {
+    proto_extra_disk_from(env::var_os(PROTO_EXTRA_DISK_ENV))
+}
+
+fn proto_extra_disk_from(value: Option<OsString>) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// The serial the guest sees for that disk. No arm finds the device by it -
+/// device letters depend on attachment order - so the probe looks the image up
+/// by its own btrfs label.
+const PROTO_EXTRA_DISK_ID: &str = "cang-proto-extra";
+const PROTO_EXTRA_DISK_ENV: &str = "CANG_PROTO_EXTRA_DISK";
+
+#[cfg(test)]
+mod proto_extra_disk_tests {
+    use super::proto_extra_disk_from;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    #[test]
+    fn an_unset_or_empty_variable_attaches_nothing() {
+        assert_eq!(proto_extra_disk_from(None), None);
+        assert_eq!(proto_extra_disk_from(Some(OsString::from(""))), None);
+    }
+
+    #[test]
+    fn a_path_attaches_that_disk() {
+        assert_eq!(
+            proto_extra_disk_from(Some(OsString::from("/tmp/tree.raw"))),
+            Some(PathBuf::from("/tmp/tree.raw"))
+        );
+    }
+}
 
 pub(crate) fn run_image_command(command: ImageCacheCommand) -> Result<String> {
     let cwd = env::current_dir()?
@@ -122,6 +170,36 @@ pub(crate) fn run_exec_command(
         command,
         waypipe.as_ref().map(|target| target.as_deref()),
     )
+}
+
+/// The btrfs-snapshot task rootfs snapshots the image rootfs into task state, so
+/// that state has to live on btrfs. Refused here, naming the path and the
+/// backend, rather than failing inside `buildah unshare` a materialisation later
+/// with a message about a subvolume.
+const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683E;
+
+fn require_btrfs_state_root(path: &Path) -> Result<()> {
+    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    bytes.push(0);
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a NUL-terminated byte string that outlives the call,
+    // and `stat` is a valid, writable `statfs` buffer.
+    let rc = unsafe { libc::statfs(bytes.as_ptr() as *const libc::c_char, &mut stat) };
+    if rc != 0 {
+        anyhow::bail!(
+            "state location '{}' cannot be inspected ({}): the btrfs-snapshot task rootfs backend requires a btrfs state root",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    if stat.f_type as libc::c_long != BTRFS_SUPER_MAGIC {
+        anyhow::bail!(
+            "state location '{}' is not btrfs (filesystem type 0x{:x}): the btrfs-snapshot task rootfs backend requires btrfs",
+            path.display(),
+            stat.f_type as libc::c_long
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -> Result<ExitCode> {
@@ -247,6 +325,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
 
     match plan.task_rootfs_backend {
         TaskRootfsBackend::BtrfsSnapshot => {
+            require_btrfs_state_root(plan.state_layout.root_dir())?;
             let task_id = rootfs::task::new_task_id(&plan.workspace_slug);
             let manager = TaskRootfsManager::new(
                 plan.state_layout.root_dir().to_path_buf(),
@@ -408,6 +487,33 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                 None => profiler.record_metadata("nix_lower_block_status", "disabled"),
             }
 
+            // The guest's root: the image's own farm (every top-level entry
+            // except the two that stay mounts) as a read-only btrfs image, which
+            // libkrun's init mounts as an overlay lower over a tmpfs upper and
+            // pivots into. This is the default for every launch; `None` means the
+            // plan said `--no-block-root` (or `[root] block = false`), and a farm
+            // that cannot be built or validated is a refusal that names that
+            // flag - never a quiet boot on the other shape.
+            let root_image = profiler.measure_result("root_image_preparation", || {
+                rootfs::root_image::prepare_block_root(nix_overlay_lease.intent(), plan.block_root)
+            })?;
+            match &root_image {
+                Some(image) => {
+                    profiler.record_metadata(
+                        "root_image_status",
+                        image.disk().status.as_profile_value(),
+                    );
+                    profiler.record_metadata(
+                        "root_image_path",
+                        image.disk().path.display().to_string(),
+                    );
+                    profiler.record_metadata("root_image_identity", image.disk().identity.clone());
+                    profiler
+                        .record_metadata("root_image_entries", image.disk().entries.to_string());
+                }
+                None => profiler.record_metadata("root_image_status", "disabled"),
+            }
+
             // A workspace server's own bookkeeping: the state file `cang
             // workspace stop`/`status` read (removed when this scope ends) and
             // the monitor's report, which decides the exit code below.
@@ -530,6 +636,22 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     // share for it.
                     let launch_mounts = plan.bind_mounts.clone();
                     let mut launch_disks = disks.attachments();
+                    // PROTOTYPE ARM ONLY: one extra block disk named by the environment, so
+                    // an experiment can compare the same bytes over virtio-blk and virtio-fs
+                    // inside one guest. Not a CLI surface; nothing else may depend on it.
+                    if let Some(path) = proto_extra_disk() {
+                        launch_disks.push(config::DiskAttachment {
+                            id: PROTO_EXTRA_DISK_ID.to_owned(),
+                            path,
+                            read_only: false,
+                        });
+                    }
+                    // The guest's root disk, read-only, already validated by the
+                    // preparation above. Its id is the constant the launcher looks
+                    // the disk up by to derive the device name from its position.
+                    if let Some(image) = &root_image {
+                        launch_disks.push(image.attachment());
+                    }
                     let mut extra_env = disks.env_pairs();
                     if let Some(disk) = &workspace_disk {
                         launch_disks.push(workspace::attachment(disk));
@@ -1024,6 +1146,7 @@ mod tests {
             workspace_size: None,
             workspace_format: false,
             workspace_serve: false,
+            no_block_root: false,
             mem_gib: None,
             network_mode: config::NetworkMode::Tsi,
             pulse: None,
