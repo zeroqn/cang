@@ -131,6 +131,14 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
     })?;
     debug_breadcrumb("validate-prepared-root complete");
     profiler.measure_result("ensure-run-tmpfs", ensure_run_tmpfs_mounted)?;
+
+    // `/run/cang` is the diagnostics channel: the status files, the prep logs
+    // and the fd-pressure report. On this composition the root is an overlay
+    // over a volatile tmpfs upper, so a `/run/cang` left on the root would die
+    // with the guest and take every status file with it. Binding it to the
+    // rendezvous share keeps every writer unchanged while the bytes land on the
+    // host (ticket 04).
+    profiler.measure_result("ensure-status-channel", ensure_status_channel_mounted)?;
     profiler.measure_result("ensure-launch-etc", ensure_launch_etc_files)?;
     profiler.measure_result("ensure-tmp-tmpfs", ensure_tmp_tmpfs_mounted)?;
     // Before anything long-lived is started, and not merely before the shell:
@@ -656,6 +664,48 @@ fn validate_prepared_root_path(path: &Path) -> Result<()> {
     );
 }
 
+/// Point `/run/cang` at the rendezvous share so a status file outlives the guest.
+///
+/// The writers are unchanged: they still open `/run/cang/<name>.status`, and the
+/// bind makes that path the host's `<task>/prepared-root/status/<name>.status`,
+/// which `--preserve-debug` keeps and a dead guest leaves behind. A launch whose
+/// share cannot carry it keeps the local directory: losing a boot over a
+/// diagnostics channel would be the wrong trade, so the guest says so on the
+/// console instead of failing.
+fn ensure_status_channel_mounted() -> Result<()> {
+    let run_cang = Path::new(crate::guest_init::components::env::RUN_DIR);
+    fs::create_dir_all(run_cang)
+        .with_context(|| format!("failed to create '{}'", run_cang.display()))?;
+    let share_status = Path::new(SHARE_STATUS_DIR);
+    if let Err(err) = fs::create_dir_all(share_status) {
+        eprintln!(
+            "cang-guest-init: status channel stays on the guest's own /run: '{}' cannot be created ({err}); status files will not survive this task",
+            share_status.display()
+        );
+        return Ok(());
+    }
+    match command::run(
+        "mount",
+        &[
+            "--bind",
+            &share_status.display().to_string(),
+            &run_cang.display().to_string(),
+        ],
+    ) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            eprintln!(
+                "cang-guest-init: status channel stays on the guest's own /run: binding '{}' failed ({err:#}); status files will not survive this task",
+                share_status.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Where the host sees the same bytes: `<prepared-root>/status` on the task's own
+/// root, reachable in the guest as `/cang-share/status`.
+const SHARE_STATUS_DIR: &str = "/cang-share/status";
 /// `/run` gets its own tmpfs before any status file is written: on a block-root
 /// launch the root is an overlay whose writable layer is a tmpfs, so a `/run`
 /// left on the root would put per-boot state inside the task's writable root and
