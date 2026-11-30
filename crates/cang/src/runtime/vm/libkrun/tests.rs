@@ -3,13 +3,14 @@ use crate::runtime::launch::config::{
     BindMount, CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DIRGE_CONFIG_TAG,
     DIRGE_CONFIG_TARGET, DIRGE_DATA_TAG, DIRGE_DATA_TARGET, DIRGE_HOME_TAG, DIRGE_HOME_TARGET,
     DiskAttachment, LaunchConfig, LaunchSpec, ManagedSessionConfig, NetworkMode, PI_TAG, PI_TARGET,
-    PulseBridgeConfig, WORKSPACE_TAG, WORKSPACE_TARGET, WaypipeConfig,
+    PulseBridgeConfig, ROOT_IMAGE_DISK_ID, WORKSPACE_DISK_ID, WORKSPACE_TAG, WORKSPACE_TARGET,
+    WaypipeConfig,
 };
 use crate::runtime::seccomp::{AuditMode, SeccompMode};
 use crate::runtime::vm::gpu::GpuMode;
 use crate::runtime::vm::libkrun::DirectLibkrunLauncher;
 use crate::runtime::vm::libkrun::launcher::{
-    GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND, PROFILE_KERNEL_CMDLINE_APPEND,
+    GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND, PROFILE_KERNEL_CMDLINE_APPEND, disk_direct_io,
     guest_nofile_rlimit_entry, root_bind_targets, with_audit_start_marker_hook_for_test,
 };
 use anyhow::{Result, anyhow, bail};
@@ -66,6 +67,7 @@ enum Call {
     FsDeviceSetNegativeEntry(usize, bool, u64),
     FsDeviceSetOpcodeStats(usize, bool),
     BlockDeviceNew(usize, String, String, bool),
+    BlockDeviceSetDirectIo(usize, bool),
     NetDeviceNewUnixstreamFd(i32, u32, u32),
     BalloonDeviceNew,
     RtcDeviceNew,
@@ -360,6 +362,11 @@ impl LibkrunApi for FakeLibkrunApi {
             read_only,
         ));
         Ok(handle)
+    }
+
+    fn block_device_set_direct_io(&mut self, device: usize, direct_io: bool) -> Result<()> {
+        self.record(Call::BlockDeviceSetDirectIo(device, direct_io));
+        self.checked("krun_block_device_set_direct_io")
     }
 
     fn net_device_new_unixstream_fd(
@@ -1834,5 +1841,32 @@ fn root_bind_targets_skips_share_only_grafts() {
         targets.len(),
         2,
         "only the ordinary grafts survive: {targets:?}"
+    );
+}
+
+/// Direct I/O is for the disk a task writes to. The root image and the `/nix` lower
+/// are read-only and read-heavy, so a read regression there would confound the very
+/// measurement this switch exists for.
+#[test]
+fn direct_io_applies_to_the_writable_workspace_disk_only() {
+    assert!(
+        disk_direct_io(WORKSPACE_DISK_ID, false, true),
+        "the workspace disk is the one a task writes to"
+    );
+    assert!(
+        !disk_direct_io(WORKSPACE_DISK_ID, false, false),
+        "the switch is off unless the environment asks for it"
+    );
+    assert!(
+        !disk_direct_io(WORKSPACE_DISK_ID, true, true),
+        "a read-only workspace disk has no writes to stabilise"
+    );
+    assert!(
+        !disk_direct_io(ROOT_IMAGE_DISK_ID, true, true),
+        "the root image is read-only and read-heavy"
+    );
+    assert!(
+        !disk_direct_io("cang-containers", false, true),
+        "other writable disks keep the cached path"
     );
 }

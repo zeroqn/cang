@@ -9,7 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::runtime::launch::config::{
-    BindMount, LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID, share_relative_target,
+    BindMount, LaunchConfig, NetworkMode, ROOT_IMAGE_DISK_ID, WORKSPACE_DISK_ID,
+    share_relative_target,
 };
 use crate::runtime::publish::tsi_port_forwards;
 use crate::runtime::seccomp::{self, SeccompMode};
@@ -232,6 +233,34 @@ fn resolve_negative_entry_millis(cli_choice: Option<u64>, env_value: Option<&str
 }
 
 /// Whether this launch asks the fork to log the fuse opcode histogram.
+/// Prototype switch: open writable disks with `O_DIRECT`, so the host page cache
+/// leaves the guest's write path. `CANG_BLOCK_DIRECT_IO=1` turns it on for a run.
+///
+/// The measurement that motivates it is the bimodality in
+/// `docs/wayfinder/guest-root-on-blk/notes/26`: the same 512 MB `fsync` write into
+/// the workspace disk runs between 35 and 374 MB/s inside one guest, while a
+/// RAM-backed image had none of those slumps - so the host page cache is the suspect.
+/// This is an experiment seam, not a shipped flag: it becomes one only if the write
+/// cost becomes stable with it.
+const BLOCK_DIRECT_IO_ENV: &str = "CANG_BLOCK_DIRECT_IO";
+
+fn block_direct_io_enabled() -> bool {
+    std::env::var(BLOCK_DIRECT_IO_ENV)
+        .ok()
+        .and_then(|value| parse_env_flag(&value))
+        .unwrap_or(false)
+}
+
+/// Which disks take the prototype direct-I/O path.
+///
+/// Only the writable ones: the workspace disk is the only disk a task writes to, and
+/// it is where the measured variance lives. The root image and the `/nix` lower are
+/// read-only and served by pooled parallel reads, which direct I/O would bypass the
+/// page cache for - a read regression there would confound the write measurement.
+pub(super) fn disk_direct_io(disk_id: &str, read_only: bool, enabled: bool) -> bool {
+    enabled && !read_only && disk_id == WORKSPACE_DISK_ID
+}
+
 fn opcode_stats_enabled() -> bool {
     std::env::var(CANG_VIRTIOFS_STATS_ENV)
         .ok()
@@ -528,8 +557,17 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
                 self.api
                     .block_device_new(&disk.id, &disk.path, disk.read_only),
             )?;
+            let direct_io = disk_direct_io(&disk.id, disk.read_only, block_direct_io_enabled());
+            if direct_io {
+                tracing::debug!(disk_id = %disk.id, "krun_block_device_set_direct_io: begin");
+                setup(
+                    "krun_block_device_set_direct_io",
+                    self.api.block_device_set_direct_io(device, true),
+                )?;
+                tracing::debug!(disk_id = %disk.id, "krun_block_device_set_direct_io: complete");
+            }
             add_device(&mut self.api, devices, device)?;
-            tracing::debug!(disk_id = %disk.id, "krun_block_device_new: complete");
+            tracing::debug!(disk_id = %disk.id, direct_io, "krun_block_device_new: complete");
         }
 
         self.configure_vsock(devices, config)?;

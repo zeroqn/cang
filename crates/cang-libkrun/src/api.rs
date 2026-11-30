@@ -80,6 +80,7 @@ pub trait LibkrunApi {
     ) -> Result<()>;
     fn fs_device_set_opcode_stats(&mut self, device: Handle, enabled: bool) -> Result<()>;
     fn block_device_new(&mut self, id: &str, path: &Path, read_only: bool) -> Result<Handle>;
+    fn block_device_set_direct_io(&mut self, device: Handle, direct_io: bool) -> Result<()>;
     fn net_device_new_unixstream_fd(
         &mut self,
         id: &str,

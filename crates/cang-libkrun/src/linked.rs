@@ -441,6 +441,17 @@ impl LibkrunApi for LinkedLibkrunApi {
         }
     }
 
+    fn block_device_set_direct_io(&mut self, handle: Handle, direct_io: bool) -> Result<()> {
+        match self.slots.get_mut(handle) {
+            Some(Slot::BlockDevice(device)) => {
+                device.set_direct_io(direct_io);
+                Ok(())
+            }
+            Some(_) => bail!("libkrun block device handle {handle} holds a different object kind"),
+            None => bail!("libkrun block device handle {handle} is not live"),
+        }
+    }
+
     fn block_device_new(&mut self, id: &str, path: &Path, read_only: bool) -> Result<Handle> {
         let path = path_str(path, "disk image path")?;
         let mut device = BlockDevice::new(id, path, DiskFormat::Raw)?;
