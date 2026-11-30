@@ -493,6 +493,38 @@ inside the guest when the files belong in the tree. Cang intentionally does not 
 suffixes (`:z`, `:Z`), ownership mutation (`:U`), propagation flags, named
 volumes, or anonymous volumes.
 
+## The guest root
+
+Every launch boots the guest's `/` from a **read-only btrfs image**, composed by
+libkrun's init as overlayfs over a **tmpfs upper** of a quarter of `--mem`. The
+image carries the container image's own root entries (its binaries, `/bin`'s
+symlink farm and `/etc`), is keyed by the image digest, and is built once beside
+the task state - so concurrent guests share one artifact and a launch on a warm
+cache attaches it directly.
+
+What this means when you use it:
+
+- **writes to `/` are RAM.** They die with the task, and `df /` reports the upper's
+  cap, not a disk. A write past the cap fails with a plain `ENOSPC` naming no
+  device, and a memory-mapped write past it is a `SIGBUS` in the writing process.
+  Build output belongs on `/workspace`, which is a real filesystem either way.
+- **the first write to a file that lives in the image copies the whole file** into
+  the upper, because overlayfs copies up data, not blocks. Editing a 100 MiB file
+  from the image spends 100 MiB of guest RAM.
+- **`/nix`, `/workspace` and your agent's home directories are mounts**, exactly as
+  before: they are bound from the share, so a guest write there still reaches the
+  host.
+- **status files survive the guest.** `/run/cang/*.status` (nix prep, Podman prep,
+  the scheduler, fd pressure, swap, the responsiveness policy) are written through
+  the share into the task's own root, so they can be read after the task exits -
+  with `--preserve-debug`, which keeps that directory.
+
+To boot the older shape - one virtio-fs export as `/` - pass `--no-block-root`, or
+set `[root] block = false` in `cang.toml`. The two are not interchangeable at
+runtime (a root write is a file on that share instead of RAM), and a launch that
+cannot build its root image **fails** with a refusal naming both the cause and the
+flag rather than falling back quietly.
+
 ## Root shell handoff
 
 ```bash

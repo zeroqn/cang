@@ -40,6 +40,16 @@ rootless Podman tooling for development.
   host-composed overlay over virtio-fs. There is no `/nix` flag to set, and
   `tools/nix-lower-cang-smoke` is the gate (see
   [images and storage](docs/images-and-storage.md)).
+- **the guest's root is a read-only btrfs image on virtio-blk**, not a share:
+  libkrun's init mounts it, composes overlayfs over a tmpfs upper of a quarter of
+  `--mem` and pivots, so `/` costs no FUSE round trip per lookup (2-8x on a cold
+  metadata walk) and a task's root writes are RAM. The image is keyed by the
+  image digest, built once beside the task state, and shared by concurrent
+  guests. `--no-block-root` (or `[root] block = false`) boots the older
+  single-virtio-fs-export root; a root image that cannot be built fails the
+  launch rather than falling back (see
+  [usage](docs/usage.md#the-guest-root) and
+  [images and storage](docs/images-and-storage.md)).
 - `libkrun` at build time, not at runtime. `cang` links libkrun's Rust API
   (`crates/cang-libkrun`, compiled from the `libkrun-src` flake input grafted
   into `deps/libkrun` by cang's own toolchain), so libkrun is part of the binary

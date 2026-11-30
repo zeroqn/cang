@@ -242,7 +242,7 @@ _Avoid_: oom killer, early oom daemon
 
 
 **guest root**:
-The filesystem a task VM mounts as `/`. Today one host-composed directory exported over virtio-fs; the decided shape is a read-only block image plus a per-guest tmpfs upper (see [ADR 0010](docs/adr/0010-guest-root-on-readonly-block-image.md)).
+The filesystem a task VM mounts as `/`. As of 2026-11-30 it is the root image composed as overlayfs over the upper (see [ADR 0010](docs/adr/0010-guest-root-on-readonly-block-image.md)); `--no-block-root` boots the previous shape, one host-composed directory exported over virtio-fs.
 _Avoid_: rootfs (that is the task rootfs material, which is not the same object), container root
 
 **root image**:
