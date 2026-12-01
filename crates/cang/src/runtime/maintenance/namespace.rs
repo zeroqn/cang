@@ -8,9 +8,15 @@
 //! subordinate ID ranges mapped too, because the rootfs snapshot the guest boots from
 //! is owned by IDs from those ranges.
 //!
-//! Only the VM step is wrapped. The rootfs materialization in front of it is a
-//! rootless Buildah snapshot, which sets up a namespace of its own and cannot run
-//! inside cang's (Buildah would look for *root*'s subordinate ranges and find none).
+//! Two things are wrapped: the VM step, and the workspace disk's mutating
+//! operations (`persistent_disks::workspace`, which re-execs
+//! `internal workspace-disk-op`), because the directory a workspace image lives in
+//! has to be owned by the id this namespace maps - otherwise the image is as
+//! deletable as any file in the caller's home.
+//!
+//! The rootfs materialization in front of a VM is *not* wrapped: it is a rootless
+//! Buildah snapshot, which sets up a namespace of its own and cannot run inside
+//! cang's (Buildah would look for *root*'s subordinate ranges and find none).
 
 use anyhow::Result;
 use std::process::Command;
@@ -19,7 +25,7 @@ use crate::runtime::session::supervisor::identity::{KeepIdLauncher, UNSHARE_PROG
 
 /// Wrap `command` so it runs inside the keep-id user namespace, unless this process
 /// is already root or already in a namespace of its own.
-pub(super) fn wrap(command: &mut Command) -> Result<()> {
+pub(crate) fn wrap(command: &mut Command) -> Result<()> {
     if current_uid() == 0 || in_user_namespace() {
         return Ok(());
     }

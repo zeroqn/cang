@@ -31,9 +31,7 @@ mod workspace_relay;
 pub(crate) mod workspace_server;
 
 use crate::runtime::RuntimeProfileScope;
-use crate::runtime::launch::components::persistent_disks::{
-    self, raw_btrfs::HostRawImageCommandRunner, workspace,
-};
+use crate::runtime::launch::components::persistent_disks::{self, workspace};
 use crate::runtime::launch::config::{
     self, DEFAULT_PULSE_BRIDGE_PORT, DEFAULT_WAYPIPE_PORT, ExecConfig, LaunchConfig, LaunchSpec,
     ManagedSessionConfig, PulseBridgeConfig, WaypipeConfig, WorkspaceRelayConfig,
@@ -455,13 +453,12 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
             let workspace_disk = profiler
                 .measure_result("workspace_disk_preparation", || {
                     plan.workspace_disk.as_ref().map_or(Ok(None), |path| {
-                        workspace::prepare_with_runner(
+                        workspace::prepare(
                             path,
                             workspace::WorkspaceRequest {
                                 size_bytes: plan.workspace_disk_size_bytes,
                                 format: plan.workspace_disk_format,
                             },
-                            &HostRawImageCommandRunner,
                         )
                         .map(Some)
                     })
@@ -1154,6 +1151,16 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
         .is_some_and(supervisor::is_supervisor_internal_arg)
     {
         return supervisor::run_internal(args);
+    }
+    // The workspace disk's operations: a child this CLI started inside the keep-id
+    // user namespace, so the disk's directory lands on the host owned by the
+    // subordinate id that the guest's own worker runs as.
+    if args.first().and_then(|arg| arg.to_str())
+        == Some(crate::runtime::launch::components::persistent_disks::workspace::INTERNAL_ARG)
+    {
+        return crate::runtime::launch::components::persistent_disks::workspace::run_internal(
+            args.into_iter().skip(1).collect(),
+        );
     }
     rootfs::image_source::run_internal(args)
 }

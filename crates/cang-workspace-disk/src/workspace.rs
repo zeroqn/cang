@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::raw_btrfs::{
@@ -24,6 +24,17 @@ pub const LABEL_ENV: &str = "CANG_WORKSPACE_DISK_LABEL";
 /// beside an unpacked registry, and grown by the same paths a resize uses.
 pub const DEFAULT_SIZE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const DEFAULT_SIZE_HINT: &str = "64G";
+/// The image file cang keeps inside the directory a workspace disk lives in.
+///
+/// The directory is the unit every entry point names, and cang creates and owns it
+/// from its keep-id user namespace: the caller cannot unlink inside it, so a
+/// `rm -rf` of the tree above it stops at that directory and the image survives
+/// (`docs/wayfinder/workspace-disk-protection`).
+pub const IMAGE_FILE_NAME: &str = "workspace.raw";
+/// The mode the directory is created with. Readable and traversable by its owner
+/// only for writing: `rm` of an entry inside needs the write bit, which the caller
+/// no longer has, while `stat` and `ls` keep working for diagnostics.
+const UNIT_DIR_MODE: u32 = 0o755;
 /// A `RawDiskSpec` for the diagnostics only: the workspace disk has no state-root
 /// file name (its path is user-supplied), and its size comes from the flag.
 const SPEC: RawDiskSpec = RawDiskSpec {
@@ -48,6 +59,11 @@ const SPEC: RawDiskSpec = RawDiskSpec {
 /// must still be refused as a symlink, and a missing image is still created at
 /// the spelling given. A missing image does have an identity - its parent
 /// directory decides it - and both sides agree before and after creation.
+/// The image inside the directory a workspace disk is anchored at.
+pub fn image_path(unit: &Path) -> PathBuf {
+    unit.join(IMAGE_FILE_NAME)
+}
+
 pub fn canonical_disk_path(disk: &Path) -> PathBuf {
     if let Ok(canonical) = fs::canonicalize(disk) {
         return canonical;
@@ -160,32 +176,39 @@ pub fn plan_auto_grow(size_bytes: u64, free_bytes: u64, host_free_bytes: u64) ->
 /// the btrfs filesystem to the new device size when it next mounts the disk. A
 /// missing image is refused - the launch creates images, a resize never does.
 pub fn grow_existing_at_least_with_runner(
-    path: &Path,
+    unit: &Path,
     target_size_bytes: u64,
     runner: &impl RawImageCommandRunner,
 ) -> Result<WorkspaceDisk> {
-    let Some(current_len) = inspect_existing_regular_file(path, &SPEC)? else {
+    let image = image_path(unit);
+    unit_dir(unit, false)?;
+    let Some(current_len) = inspect_existing_regular_file(&image, &SPEC)? else {
         bail!(
-            "no cang workspace disk at '{}': a launch creates the image, and `cang disk resize --workspace-disk` only grows one that exists - launch cang with that --workspace-disk path first",
-            path.display()
+            "no cang workspace disk at '{}': a launch creates '{}', and `cang disk resize \
+             --workspace-disk` only grows one that exists - launch cang with that \
+             --workspace-disk path first",
+            unit.display(),
+            image.display()
         );
     };
     if target_size_bytes < current_len {
         bail!(
-            "requested workspace disk size {} bytes must not be smaller than its current size {} bytes for '{}'; cang workspace images only grow",
+            "requested workspace disk size {} bytes must not be smaller than its current size \
+             {} bytes for '{}'; cang workspace images only grow",
             target_size_bytes,
             current_len,
-            path.display()
+            unit.display()
         );
     }
     // The workspace's own validation, not the state-root disks': there is no
     // creation-size floor to enforce here.
-    validate_existing(path, current_len, None, runner)?;
+    validate_existing(unit, &image, current_len, None, runner)?;
     if target_size_bytes > current_len {
-        extend_file(path, target_size_bytes, &SPEC)?;
+        extend_file(&image, target_size_bytes, &SPEC)?;
     }
     Ok(WorkspaceDisk {
-        path: path.to_path_buf(),
+        unit: unit.to_path_buf(),
+        path: image,
         size_bytes: target_size_bytes.max(current_len),
         status: WorkspaceDiskStatus::Reused,
         backing: Backing::Image,
@@ -202,6 +225,10 @@ pub enum Backing {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDisk {
+    /// The path the caller named: a directory holding the image, or a block device.
+    pub unit: PathBuf,
+    /// The btrfs image inside `unit` - the only path the guest is given. Equal to
+    /// `unit` when the workspace disk is a block device.
     pub path: PathBuf,
     pub size_bytes: u64,
     pub status: WorkspaceDiskStatus,
@@ -231,7 +258,7 @@ pub struct WorkspaceRequest {
 /// when the caller asked for one explicitly: an image first created at 32 GiB
 /// stays usable without having to pass the flag again every launch.
 pub fn prepare_with_runner(
-    path: &Path,
+    unit: &Path,
     request: WorkspaceRequest,
     runner: &impl RawImageCommandRunner,
 ) -> Result<WorkspaceDisk> {
@@ -243,53 +270,137 @@ pub fn prepare_with_runner(
         bail!("cang workspace disk size must be greater than zero");
     }
 
-    if let Some(device_bytes) = block_device_size(path)? {
-        return prepare_device(path, device_bytes, request, runner);
+    if let Some(device_bytes) = block_device_size(unit)? {
+        return prepare_device(unit, device_bytes, request, runner);
     }
     if format {
         bail!(
-            "--workspace-format applies only to a block device, and '{}' is not one; a file \
-             --workspace-disk creates is formatted as btrfs on creation",
-            path.display()
+            "--workspace-format applies only to a block device, and '{}' is not one; the \
+             directory --workspace-disk names holds a file cang formats as btrfs on creation",
+            unit.display()
         );
     }
     let size_bytes = requested_size_bytes.unwrap_or(DEFAULT_SIZE_BYTES);
+    let image = image_path(unit);
 
-    if let Some(existing_len) = inspect_existing_regular_file(path, &SPEC)? {
-        return validate_existing(path, existing_len, requested_size_bytes, runner);
+    // The directory first: a regular file or a symlink at this path is refused with
+    // a reason, and probing `<path>/workspace.raw` before that would answer
+    // "Not a directory" instead.
+    prepare_unit_dir(unit)?;
+    if let Some(existing_len) = inspect_existing_regular_file(&image, &SPEC)? {
+        return validate_existing(unit, &image, existing_len, requested_size_bytes, runner);
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create '{}'", parent.display()))?;
-    }
-    let file = File::create_new(path)
-        .with_context(|| format!("failed to create cang workspace disk '{}'", path.display()))?;
+    let file = File::create_new(&image)
+        .with_context(|| format!("failed to create cang workspace disk '{}'", image.display()))?;
     file.set_len(size_bytes).with_context(|| {
         format!(
             "failed to set cang workspace disk '{}' to {} bytes",
-            path.display(),
+            image.display(),
             size_bytes
         )
     })?;
     drop(file);
 
-    if let Err(err) = runner.mkfs_btrfs(path, LABEL, &SPEC) {
-        let _ = fs::remove_file(path);
+    if let Err(err) = runner.mkfs_btrfs(&image, LABEL, &SPEC) {
+        let _ = fs::remove_file(&image);
         return Err(err).with_context(|| {
             format!(
                 "failed to format new cang workspace disk '{}' as btrfs",
-                path.display()
+                image.display()
             )
         });
     }
 
     Ok(WorkspaceDisk {
-        path: path.to_path_buf(),
+        unit: unit.to_path_buf(),
+        path: image,
         size_bytes,
         status: WorkspaceDiskStatus::Created,
         backing: Backing::Image,
     })
+}
+
+/// Create the directory the image lives in, or accept the one that is there.
+///
+/// Three things are refused, and each for a reason the caller can act on: a symlink
+/// (it would put the image wherever the link points), a regular file (the old,
+/// unprotected spelling - the refusal prints the move), and a directory owned by an
+/// id other than the one this process writes as (the image inside it would be no
+/// safer than a file in the caller's home directory).
+fn prepare_unit_dir(unit: &Path) -> Result<()> {
+    unit_dir(unit, true)
+}
+
+/// `create` is what a launch may do and what a resize or `nix gc` may not: those two
+/// validate a disk that exists, so a missing directory is left for their own "no
+/// cang workspace disk at ..." message.
+fn unit_dir(unit: &Path, create: bool) -> Result<()> {
+    let metadata = match fs::symlink_metadata(unit) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(());
+            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(UNIT_DIR_MODE)
+                .create(unit)
+                .with_context(|| format!("failed to create '{}'", unit.display()))?;
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect '{}'", unit.display()));
+        }
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        bail!(
+            "workspace disk path '{}' is a symlink; pass the directory the image lives in, not \
+             a link to one",
+            unit.display()
+        );
+    }
+    if !file_type.is_dir() {
+        let directory = unit.with_extension("");
+        bail!(
+            "'{}' is a workspace image file, and cang keeps the image inside a directory it \
+             owns, so deleting the tree around it cannot delete the image. Move it with:\n  \
+             mkdir {}\n  mv {} {}\n  podman unshare chown -R 1:1 {}\nthen launch with \
+             'cang {}'",
+            unit.display(),
+            directory.display(),
+            unit.display(),
+            directory.join(IMAGE_FILE_NAME).display(),
+            directory.display(),
+            directory.display()
+        );
+    }
+    require_unit_owner(unit, &metadata)
+}
+
+fn require_unit_owner(unit: &Path, metadata: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = metadata.uid();
+    let this_process = current_uid();
+    if owner == this_process {
+        return Ok(());
+    }
+    bail!(
+        "workspace disk directory '{}' is owned by uid {} and cang is writing as uid {}; hand it \
+         over with `podman unshare chown -R 1:1 {}` and launch again, or name a directory that \
+         does not exist yet and cang will create it",
+        unit.display(),
+        owner,
+        this_process,
+        unit.display()
+    )
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
 }
 
 /// The device's size when `path` is a block device, for a command that must refuse
@@ -299,13 +410,14 @@ pub fn block_device_size_for_cli(path: &Path) -> Result<Option<u64>> {
 }
 
 /// The workspace disk's size, for a caller that only needs to reason about it
-/// before a launch: a device's own size, an image's length, or the size a missing
-/// image would be created at. `None` for a path that is neither.
-pub fn size_for(path: &Path, requested: Option<u64>) -> Result<Option<u64>> {
-    if let Some(device_bytes) = block_device_size(path)? {
+/// before a launch: a device's own size, the image's length, or the size a missing
+/// image would be created at. `None` when the path is a directory with no image in
+/// it yet and the caller named no size.
+pub fn size_for(unit: &Path, requested: Option<u64>) -> Result<Option<u64>> {
+    if let Some(device_bytes) = block_device_size(unit)? {
         return Ok(Some(device_bytes));
     }
-    match fs::symlink_metadata(path) {
+    match fs::symlink_metadata(image_path(unit)) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(Some(metadata.len())),
         Ok(_) => Ok(None),
         Err(_) => Ok(requested),
@@ -397,6 +509,7 @@ fn prepare_device(
         }
     };
     Ok(WorkspaceDisk {
+        unit: path.to_path_buf(),
         path: path.to_path_buf(),
         size_bytes: device_bytes,
         status,
@@ -440,22 +553,27 @@ pub fn plan_device(fs_type: &str, format: bool, path: &Path) -> Result<DeviceAct
 /// Validate an image that must already exist, for a command that must never create
 /// or reformat one (`cang nix gc --workspace-disk`).
 pub fn validate_existing_with_runner(
-    path: &Path,
+    unit: &Path,
     runner: &impl RawImageCommandRunner,
 ) -> Result<WorkspaceDisk> {
-    if let Some(device_bytes) = block_device_size(path)? {
-        return prepare_device(path, device_bytes, WorkspaceRequest::default(), runner);
+    if let Some(device_bytes) = block_device_size(unit)? {
+        return prepare_device(unit, device_bytes, WorkspaceRequest::default(), runner);
     }
-    let Some(existing_len) = inspect_existing_regular_file(path, &SPEC)? else {
+    let image = image_path(unit);
+    unit_dir(unit, false)?;
+    let Some(existing_len) = inspect_existing_regular_file(&image, &SPEC)? else {
         bail!(
-            "no cang workspace disk at '{}': --workspace-disk names an image a launch created, and cang nix gc does not create one",
-            path.display()
+            "no cang workspace disk at '{}': --workspace-disk names a directory a launch \
+             created '{}' in, and cang nix gc does not create one",
+            unit.display(),
+            image.display()
         );
     };
-    validate_existing(path, existing_len, None, runner)
+    validate_existing(unit, &image, existing_len, None, runner)
 }
 
 fn validate_existing(
+    unit: &Path,
     path: &Path,
     existing_len: u64,
     requested_size_bytes: Option<u64>,
@@ -486,6 +604,7 @@ fn validate_existing(
         );
     }
     Ok(WorkspaceDisk {
+        unit: unit.to_path_buf(),
         path: path.to_path_buf(),
         size_bytes: existing_len,
         status: WorkspaceDiskStatus::Reused,
@@ -583,17 +702,23 @@ mod tests {
     }
 
     #[test]
-    fn creates_a_new_image_and_formats_it_once() {
+    fn creates_the_directory_and_the_image_inside_it() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("work.raw");
+        let unit = temp.path().join("work");
         let runner = FakeRunner::default();
 
         let disk =
-            prepare_with_runner(&path, request(1024), &runner).expect("image should be created");
+            prepare_with_runner(&unit, request(1024), &runner).expect("image should be created");
 
         assert_eq!(disk.status, WorkspaceDiskStatus::Created);
         assert_eq!(disk.size_bytes, 1024);
-        assert_eq!(fs::metadata(&path).expect("metadata").len(), 1024);
+        assert_eq!(
+            disk.unit, unit,
+            "the directory the caller named is the unit"
+        );
+        assert_eq!(disk.path, unit.join(IMAGE_FILE_NAME));
+        assert_eq!(fs::metadata(&disk.path).expect("metadata").len(), 1024);
+        assert!(unit.is_dir(), "cang created the directory it owns");
         assert_eq!(runner.mkfs_call_count(), 1);
         let calls = runner.mkfs_calls.borrow();
         assert_eq!(calls[0].1, LABEL);
@@ -603,12 +728,11 @@ mod tests {
     #[test]
     fn reuses_an_existing_btrfs_image_without_formatting() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("work.raw");
-        fs::write(&path, vec![0u8; 4096]).expect("image");
+        let (unit, _image) = sized_unit(temp.path(), "work", 4096);
         let runner = FakeRunner::with_probe("btrfs");
 
         let disk =
-            prepare_with_runner(&path, request(1024), &runner).expect("image should be reused");
+            prepare_with_runner(&unit, request(1024), &runner).expect("image should be reused");
 
         assert_eq!(disk.status, WorkspaceDiskStatus::Reused);
         assert_eq!(disk.size_bytes, 4096);
@@ -618,11 +742,10 @@ mod tests {
     #[test]
     fn an_existing_image_below_the_default_is_usable_without_the_size_flag() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("work.raw");
-        fs::write(&path, vec![0u8; 4096]).expect("image");
+        let (unit, _image) = sized_unit(temp.path(), "work", 4096);
         let runner = FakeRunner::with_probe("btrfs");
 
-        let disk = prepare_with_runner(&path, WorkspaceRequest::default(), &runner)
+        let disk = prepare_with_runner(&unit, WorkspaceRequest::default(), &runner)
             .expect("image should be reused");
 
         assert_eq!(disk.status, WorkspaceDiskStatus::Reused);
@@ -633,12 +756,11 @@ mod tests {
     #[test]
     fn refuses_an_existing_image_that_is_not_btrfs() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("work.raw");
-        fs::write(&path, vec![0u8; 4096]).expect("image");
+        let (unit, _image) = sized_unit(temp.path(), "work", 4096);
         let runner = FakeRunner::with_probe("ext4");
 
         let err =
-            prepare_with_runner(&path, request(1024), &runner).expect_err("ext4 must be refused");
+            prepare_with_runner(&unit, request(1024), &runner).expect_err("ext4 must be refused");
 
         let message = format!("{err:#}");
         assert!(message.contains("expected btrfs"), "{message}");
@@ -648,83 +770,131 @@ mod tests {
     #[test]
     fn refuses_an_image_smaller_than_the_requested_size() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("work.raw");
-        fs::write(&path, vec![0u8; 1024]).expect("image");
+        let (unit, _image) = sized_unit(temp.path(), "work", 1024);
         let runner = FakeRunner::with_probe("btrfs");
 
-        let err = prepare_with_runner(&path, request(4096), &runner).expect_err("too small");
+        let err = prepare_with_runner(&unit, request(4096), &runner).expect_err("too small");
 
         assert!(format!("{err:#}").contains("below the requested"));
         assert_eq!(runner.mkfs_call_count(), 0);
     }
 
     #[test]
-    fn refuses_a_directory_and_a_symlink() {
+    fn an_empty_existing_directory_is_accepted_and_filled() {
+        // The state a failed `mkfs` leaves behind: the directory, and nothing in it.
+        // The next launch fills it rather than refusing.
         let temp = tempfile::tempdir().expect("tempdir");
-        let dir = temp.path().join("work.raw");
-        fs::create_dir(&dir).expect("directory");
-        let err = prepare_with_runner(&dir, request(1024), &FakeRunner::default())
-            .expect_err("directory");
-        assert!(format!("{err:#}").contains("not a regular file"));
+        let unit = temp.path().join("work");
+        fs::create_dir(&unit).expect("directory");
 
-        let target = temp.path().join("real.raw");
-        fs::write(&target, vec![0u8; 4096]).expect("target");
-        let link = temp.path().join("link.raw");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        let err =
-            prepare_with_runner(&link, request(1024), &FakeRunner::default()).expect_err("symlink");
-        assert!(format!("{err:#}").contains("symlink"));
+        let disk = prepare_with_runner(&unit, request(1024), &FakeRunner::default())
+            .expect("an empty directory is where the image goes");
+
+        assert_eq!(disk.status, WorkspaceDiskStatus::Created);
+        assert!(unit.join(IMAGE_FILE_NAME).is_file());
+    }
+
+    #[test]
+    fn refuses_a_regular_file_with_the_move_recipe() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("work.raw");
+        fs::write(&file, vec![0u8; 4096]).expect("image");
+
+        let err = prepare_with_runner(&file, request(1024), &FakeRunner::default())
+            .expect_err("an image file is refused");
+
+        let message = format!("{err:#}");
+        assert!(message.contains("is a workspace image file"), "{message}");
+        assert!(message.contains("mkdir"), "{message}");
+        assert!(
+            message.contains(&format!("work/{}", IMAGE_FILE_NAME)),
+            "{message}"
+        );
+        assert!(message.contains("podman unshare chown -R 1:1"), "{message}");
+        assert_eq!(
+            fs::metadata(&file).expect("untouched").len(),
+            4096,
+            "the refusal must not touch the image it was pointed at"
+        );
+    }
+
+    #[test]
+    fn refuses_a_symlink_to_a_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real = temp.path().join("real");
+        fs::create_dir(&real).expect("directory");
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let err = prepare_with_runner(&link, request(1024), &FakeRunner::default())
+            .expect_err("a symlink is refused");
+
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+    }
+
+    #[test]
+    fn the_image_lives_at_a_fixed_name_inside_the_directory() {
+        let unit = Path::new("/tmp/some/work");
+        assert_eq!(image_path(unit), unit.join("workspace.raw"));
+        assert_eq!(IMAGE_FILE_NAME, "workspace.raw");
     }
 
     #[test]
     fn a_failed_format_removes_the_new_image() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("work.raw");
+        let unit = temp.path().join("work");
         let runner = FakeRunner::default();
         runner.push_mkfs_error("mkfs.btrfs is not installed");
 
         let err =
-            prepare_with_runner(&path, request(1024), &runner).expect_err("format should fail");
+            prepare_with_runner(&unit, request(1024), &runner).expect_err("format should fail");
 
         assert!(format!("{err:#}").contains("mkfs.btrfs is not installed"));
-        assert!(!path.exists());
+        // The image is gone; the directory stays (the next launch fills it), which is
+        // the one way a workspace disk directory is ever left empty.
+        assert!(!unit.join(IMAGE_FILE_NAME).exists());
+        assert!(unit.is_dir());
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    fn sized_image(dir: &Path, name: &str, len: u64) -> PathBuf {
-        let path = dir.join(name);
+    /// A workspace disk directory holding an image of `len` bytes.
+    fn sized_unit(dir: &Path, name: &str, len: u64) -> (PathBuf, PathBuf) {
+        let unit = dir.join(name);
+        fs::create_dir(&unit).expect("unit");
+        let path = unit.join(IMAGE_FILE_NAME);
         fs::write(&path, vec![0u8; 4096]).expect("image");
         let file = std::fs::File::options()
             .write(true)
             .open(&path)
             .expect("image open");
         file.set_len(len).expect("image size");
-        path
+        (unit, path)
     }
 
     #[test]
     fn grow_extends_an_existing_image_without_reformatting() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = sized_image(temp.path(), "work.raw", 8 * GIB);
+        let (unit, image) = sized_unit(temp.path(), "work", 8 * GIB);
         let runner = FakeRunner::with_probe("btrfs");
 
-        let disk = grow_existing_at_least_with_runner(&path, 32 * GIB, &runner)
+        let disk = grow_existing_at_least_with_runner(&unit, 32 * GIB, &runner)
             .expect("grow should happen");
 
         assert_eq!(disk.size_bytes, 32 * GIB);
         assert_eq!(disk.status, WorkspaceDiskStatus::Reused);
-        assert_eq!(fs::metadata(&path).expect("metadata").len(), 32 * GIB);
+        assert_eq!(disk.unit, unit);
+        assert_eq!(fs::metadata(&image).expect("metadata").len(), 32 * GIB);
         assert_eq!(runner.mkfs_call_count(), 0);
     }
 
     #[test]
     fn grow_accepts_an_image_already_at_the_target() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = sized_image(temp.path(), "work.raw", 32 * GIB);
+        let (unit, _image) = sized_unit(temp.path(), "work", 32 * GIB);
         let runner = FakeRunner::with_probe("btrfs");
 
-        let disk = grow_existing_at_least_with_runner(&path, 32 * GIB, &runner)
+        let disk = grow_existing_at_least_with_runner(&unit, 32 * GIB, &runner)
             .expect("an already-reached size is a retry, not an error");
 
         assert_eq!(disk.size_bytes, 32 * GIB);
@@ -734,34 +904,34 @@ mod tests {
     #[test]
     fn grow_refuses_a_smaller_target_and_a_missing_image() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = sized_image(temp.path(), "work.raw", 8 * GIB);
+        let (unit, _image) = sized_unit(temp.path(), "work", 8 * GIB);
         let runner = FakeRunner::with_probe("btrfs");
 
-        let err = grow_existing_at_least_with_runner(&path, 4 * GIB, &runner)
+        let err = grow_existing_at_least_with_runner(&unit, 4 * GIB, &runner)
             .expect_err("shrink must fail");
         assert!(format!("{err:#}").contains("only grow"), "{err:#}");
 
-        let missing = temp.path().join("absent.raw");
+        let missing = temp.path().join("absent");
         let err = grow_existing_at_least_with_runner(&missing, 8 * GIB, &runner)
             .expect_err("a missing image must not be created");
         assert!(
             format!("{err:#}").contains("no cang workspace disk at"),
             "{err:#}"
         );
-        assert!(!missing.exists(), "a resize never creates the image");
+        assert!(!missing.exists(), "a resize never creates the directory");
     }
 
     #[test]
     fn grow_refuses_an_image_that_is_not_btrfs() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = sized_image(temp.path(), "work.raw", 8 * GIB);
+        let (unit, image) = sized_unit(temp.path(), "work", 8 * GIB);
         let runner = FakeRunner::with_probe("ext4");
 
-        let err = grow_existing_at_least_with_runner(&path, 16 * GIB, &runner)
+        let err = grow_existing_at_least_with_runner(&unit, 16 * GIB, &runner)
             .expect_err("ext4 must be refused");
 
         assert!(format!("{err:#}").contains("expected btrfs"), "{err:#}");
-        assert_eq!(fs::metadata(&path).expect("metadata").len(), 8 * GIB);
+        assert_eq!(fs::metadata(&image).expect("metadata").len(), 8 * GIB);
     }
 
     /// Under a tenth free, the step is twice what is in use plus a fixed spare, so

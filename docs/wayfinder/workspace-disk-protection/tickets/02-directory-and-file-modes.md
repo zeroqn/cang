@@ -33,7 +33,11 @@ Decide, with a probe that shows the result rather than argues it:
    failed-`mkfs` cleanup at `workspace.rs:282-290`, which removes the file it just
    made. Say plainly what is lost if the caller removes such an empty directory
    (cang recreates it on the next launch? a refusal? nothing?) and record that as
-   the answer rather than inventing a keeper file unless the answer needs one.
+   the answer rather than inventing a keeper file unless the answer needs one. The
+   arm in `notes/03` (2026-12-01) measures it: a `mkfs` that fails removes the image
+   and leaves the directory empty, and an empty subuid-owned directory is removable
+   by the caller (`rm -rf` exits 0). `04` left the mode at `0755`
+   (`cang-workspace-disk`'s `UNIT_DIR_MODE`) for this ticket to confirm or change.
 
 Deliver the probe (a script under the effort's notes, `podman unshare`-based, in
 the shape of probe 1's commands and raw output) and the decision written into the

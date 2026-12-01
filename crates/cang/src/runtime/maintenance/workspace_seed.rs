@@ -121,24 +121,19 @@ pub(crate) fn check_fits(tree_bytes: u64, image_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// The image size a seed would get: the existing file's length, else the size the
-/// launch would create it at.
+/// The image size a seed would get: a device's own size, the image's length inside
+/// the directory, else the size the launch would create it at.
+///
+/// `disk` is the directory the launch will name, and a directory with no image in
+/// it yet is the ordinary case here: the seed runs before the launch that creates
+/// one.
 pub(crate) fn image_bytes(disk: &Path, requested: Option<u64>) -> Result<u64> {
-    // A block device is as big as its owner made it, so its own size answers the
-    // fits check without the flag.
     if let Some(size) =
         super::super::launch::components::persistent_disks::workspace::size_for(disk, requested)?
     {
         return Ok(size);
     }
-    match std::fs::symlink_metadata(disk) {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(metadata.len()),
-        Ok(_) => bail!(
-            "'{}' exists and is neither a file nor a block device; a workspace disk is one of those",
-            disk.display()
-        ),
-        Err(_) => Ok(requested.unwrap_or(DEFAULT_IMAGE_BYTES)),
-    }
+    Ok(requested.unwrap_or(DEFAULT_IMAGE_BYTES))
 }
 
 const DEFAULT_IMAGE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -211,9 +206,9 @@ mod tests {
     }
 
     #[test]
-    fn the_size_a_seed_asks_for_is_the_files_length_or_the_creation_size() {
+    fn the_size_a_seed_asks_for_is_the_images_length_or_the_creation_size() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let absent = temp.path().join("absent.raw");
+        let absent = temp.path().join("absent");
         assert_eq!(
             image_bytes(&absent, Some(1024)).expect("absent image"),
             1024
@@ -223,16 +218,18 @@ mod tests {
             DEFAULT_IMAGE_BYTES
         );
 
-        let present = temp.path().join("present.raw");
-        std::fs::write(&present, vec![0u8; 8192]).expect("image");
+        let present = temp.path().join("present");
+        std::fs::create_dir(&present).expect("directory");
+        std::fs::write(present.join("workspace.raw"), vec![0u8; 8192]).expect("image");
         assert_eq!(image_bytes(&present, Some(1024)).expect("present"), 8192);
 
-        let directory = temp.path().join("a-directory");
-        std::fs::create_dir(&directory).expect("directory");
-        // A directory is neither a file nor a device, and `size_for` answers `None`
-        // for it, so the disk path itself is what refuses it.
-        let err = image_bytes(&directory, None).expect_err("a directory is not a disk");
-        assert!(format!("{err:#}").contains("neither a file nor a block device"));
+        // A directory the launch will fill is the ordinary pre-launch state.
+        let empty = temp.path().join("empty");
+        std::fs::create_dir(&empty).expect("directory");
+        assert_eq!(
+            image_bytes(&empty, None).expect("an empty directory is not an error"),
+            DEFAULT_IMAGE_BYTES
+        );
     }
 
     #[test]

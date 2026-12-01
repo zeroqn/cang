@@ -17,9 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cli::DiskMaintenanceOptions;
 use crate::runtime::fork_child;
-use crate::runtime::launch::components::persistent_disks::raw_btrfs::{
-    HostRawImageCommandRunner, RawBtrfsDisk,
-};
+use crate::runtime::launch::components::persistent_disks::raw_btrfs::RawBtrfsDisk;
 use crate::runtime::launch::components::persistent_disks::{
     container_store_attachment, container_store_raw_disk_env_pairs, grow_container_store, workspace,
 };
@@ -172,11 +170,7 @@ pub(crate) fn resize_workspace_image(
         );
     }
     let target_size_bytes = parse_size_bytes_for_label(size, WORKSPACE_SIZE_LABEL)?;
-    let disk = workspace::grow_existing_at_least_with_runner(
-        &path,
-        target_size_bytes,
-        &HostRawImageCommandRunner,
-    )?;
+    let disk = workspace::grow(&path, target_size_bytes)?;
 
     run_maintenance_guest(
         WORKSPACE_DISK_TASK_PREFIX,
@@ -197,7 +191,7 @@ pub(crate) fn resize_workspace_image(
             "cang grew the host workspace image '{}' to {} bytes but failed to resize the guest btrfs filesystem; fix the reported VM/guest issue and rerun `{}`",
             disk.path.display(),
             target_size_bytes,
-            workspace_rerun_command(&disk.path, size)
+            workspace_rerun_command(&disk.unit, size)
         )
     })?;
 
@@ -212,6 +206,8 @@ pub(crate) fn resize_workspace_image(
 const WORKSPACE_DISK_HOSTNAME: &str = "cang-workspace-disk-maintenance";
 const WORKSPACE_SIZE_LABEL: &str = "workspace disk size";
 
+/// The command to rerun, naming the directory the user gave - the image inside it is
+/// cang's detail, and printing it would hand back a spelling the CLI refuses.
 fn workspace_rerun_command(path: &Path, size: &str) -> String {
     format!(
         "cang disk resize --workspace-disk {} {size}",
@@ -767,7 +763,8 @@ mod tests {
     fn workspace_disk_maintenance_config_targets_internal_workspace_resize() {
         let disk = workspace::WorkspaceDisk {
             backing: workspace::Backing::Image,
-            path: PathBuf::from("/data/work.raw"),
+            unit: PathBuf::from("/data/work"),
+            path: PathBuf::from("/data/work/workspace.raw"),
             size_bytes: 64 * 1024 * 1024 * 1024,
             status: workspace::WorkspaceDiskStatus::Reused,
         };
@@ -790,7 +787,7 @@ mod tests {
 
         assert_eq!(config.disks.len(), 1);
         assert_eq!(config.disks[0].id, workspace::ID);
-        assert_eq!(config.disks[0].path, Path::new("/data/work.raw"));
+        assert_eq!(config.disks[0].path, Path::new("/data/work/workspace.raw"));
         assert_eq!(config.hostname, "cang-workspace-disk-maintenance");
         assert_eq!(config.argv, ["internal", "resize", "workspace"]);
         assert!(
@@ -834,8 +831,8 @@ mod tests {
             "cang disk resize --containers 128G"
         );
         assert_eq!(
-            workspace_rerun_command(Path::new("/data/work.raw"), "96G"),
-            "cang disk resize --workspace-disk /data/work.raw 96G"
+            workspace_rerun_command(Path::new("/data/work"), "96G"),
+            "cang disk resize --workspace-disk /data/work 96G"
         );
     }
 

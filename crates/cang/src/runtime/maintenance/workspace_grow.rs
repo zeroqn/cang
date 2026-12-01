@@ -26,9 +26,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::cli::DiskMaintenanceOptions;
-use crate::runtime::launch::components::persistent_disks::{
-    raw_btrfs::HostRawImageCommandRunner,
-    workspace::{self, AutoGrowDecision, WorkspaceDisk},
+use crate::runtime::launch::components::persistent_disks::workspace::{
+    self, AutoGrowDecision, WorkspaceDisk,
 };
 use crate::runtime::launch::config::LaunchConfig;
 
@@ -79,14 +78,7 @@ pub(crate) fn auto_grow(
         size_bytes,
         report,
         host_free_bytes(path)?,
-        |target_size_bytes| {
-            workspace::grow_existing_at_least_with_runner(
-                path,
-                target_size_bytes,
-                &HostRawImageCommandRunner,
-            )
-            .map(|disk| disk.size_bytes)
-        },
+        |target_size_bytes| workspace::grow(path, target_size_bytes).map(|disk| disk.size_bytes),
     )
 }
 
@@ -196,7 +188,8 @@ fn validate_for_report(path: &Path) -> Result<WorkspaceDisk> {
         );
     };
     Ok(WorkspaceDisk {
-        path: path.to_path_buf(),
+        unit: path.to_path_buf(),
+        path: cang_workspace_disk::workspace::image_path(path),
         size_bytes: len,
         status: workspace::WorkspaceDiskStatus::Reused,
         backing: workspace::Backing::Image,

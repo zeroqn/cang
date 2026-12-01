@@ -230,14 +230,14 @@ pub(crate) struct Cli {
         long = "workspace-disk",
         value_name = "PATH",
         conflicts_with = "workspace_disk_path",
-        help = "Serve /workspace from a btrfs disk image or block device instead of the host directory",
-        long_help = "Serve /workspace from a btrfs disk image (created on first use at --workspace-size) or a block device, instead of the host directory over virtio-fs. A bare positional argument means the same thing: `cang ./work.raw` is `cang --workspace-disk ./work.raw`.\n\nThe guest mounts it at /workspace and everything a build writes stays on it: sources, cargo's own ./target, the cargo home (a directory inside the tree, bind mounted at ~/.cargo in the guest) and the agent's magic-context store (cargo/magic-context inside the tree, bind mounted over ~/.local/share/cortexkit/magic-context and seeded once from the share's copy). The host-directory /workspace bind mount and the ~/.cargo bind mount are dropped for such a launch, as is the build disk - nothing is left for it to hold.\n\nA path holding a filesystem other than btrfs is refused rather than reformatted, and so is one smaller than the requested size. An interactive launch also mounts the launch directory on the host, served by the guest's tree - the reverse share is on by default (see --workspace-relay and --no-workspace-relay): `cang workspace serve PATH` keeps that mount up between launches from a long-lived workspace server VM."
+        help = "Serve /workspace from a btrfs image inside this directory (or a block device) instead of the host directory",
+        long_help = "Serve /workspace from a btrfs image in this directory (created on first use at --workspace-size, as PATH/workspace.raw) or from a block device, instead of the host directory over virtio-fs. A bare positional argument means the same thing: `cang ./work` is `cang --workspace-disk ./work`.\n\nPATH is a directory cang creates and owns from its user namespace, so the image inside it cannot be deleted by accident: `podman unshare chown -R 1:1 PATH` hands cang an existing directory, and `podman unshare rm -rf PATH` reclaims one. A path to a regular file is refused, with the move spelled out.\n\nThe guest mounts it at /workspace and everything a build writes stays on it: sources, cargo's own ./target, the cargo home (a directory inside the tree, bind mounted at ~/.cargo in the guest) and the agent's magic-context store (cargo/magic-context inside the tree, bind mounted over ~/.local/share/cortexkit/magic-context and seeded once from the share's copy). The host-directory /workspace bind mount and the ~/.cargo bind mount are dropped for such a launch, as is the build disk - nothing is left for it to hold.\n\nA path holding a filesystem other than btrfs is refused rather than reformatted, and so is one smaller than the requested size. An interactive launch also mounts the launch directory on the host, served by the guest's tree - the reverse share is on by default (see --workspace-relay and --no-workspace-relay): `cang workspace serve PATH` keeps that mount up between launches from a long-lived workspace server VM."
     )]
     workspace_disk: Option<PathBuf>,
 
     #[arg(
         value_name = "DISK",
-        help = "Serve /workspace from this btrfs disk image or block device: shorthand for --workspace-disk PATH"
+        help = "Serve /workspace from this btrfs image directory or block device: shorthand for --workspace-disk PATH"
     )]
     workspace_disk_path: Option<PathBuf>,
 
@@ -666,7 +666,7 @@ pub(crate) enum WorkspaceCommand {
     Serve {
         #[arg(
             value_name = "DISK",
-            help = "The btrfs workspace image (or block device) to serve; created on first use"
+            help = "The directory holding the btrfs workspace image (or a block device) to serve; created on first use"
         )]
         disk: PathBuf,
 
@@ -693,7 +693,7 @@ pub(crate) enum WorkspaceCommand {
     Init {
         #[arg(
             value_name = "DISK",
-            help = "The btrfs workspace image to fill; created at --workspace-size when absent"
+            help = "The directory holding the btrfs workspace image to fill; created at --workspace-size when absent"
         )]
         disk: PathBuf,
 

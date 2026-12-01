@@ -125,6 +125,11 @@ lands **before** the seam implementation (`04`), so the path contract and the
 namespace seam are written in the crate instead of being moved twice. Scope is
 unchanged: the workspace disk only.
 
+- **The seam, as built (`04`)**: `<cang> internal workspace-disk-op
+  <prepare|grow> <path> [bytes] [--format]`, run through `namespace::wrap`, one
+  stdout line back (`workspace-disk <created|reused> <bytes>`). The child runs the
+  crate as the id the wrapper chose; block devices never cross it.
+
 **Standing preferences for this effort.** Consult the `wayfinder` and
 `domain-modeling` skills when resolving. Every "protected" claim needs the probe
 form in `notes/01-...` repeated (`rm -rf` return code **and** an existence check
@@ -157,6 +162,15 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   `config::WORKSPACE_DISK_ID`). The namespace seam is a crate trait implemented in
   cang, so `04` adds a second implementation and nothing else moves. Gate green:
   fmt, clippy, 1399 tests, `cargo deny`, `nix build .#cang`.
+- [Run every host-side workspace image operation inside the owning namespace](tickets/04-image-ops-inside-the-namespace.md)
+  (2026-12-01): built and armed. The crate now implements the directory contract
+  (`<dir>/workspace.raw`, both paths on `WorkspaceDisk`, three refusals: a symlink,
+  a regular file with the move recipe, a directory owned by another id) and cang
+  runs the mutating operations as one `internal workspace-disk-op` exec through
+  `namespace::wrap`. A real `cang --workspace-disk work --workspace-size 256M --
+  true` launch created `work` and its image owned by `165536:165536`, and `rm -rf`
+  of the root exited **1**; the control (a `mkfs` that fails) leaves an empty,
+  removable directory - `02`'s hole, measured (`notes/03`).
 
 ## Not yet specified
 
@@ -165,13 +179,13 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   out on 2026-12-01, so this only becomes askable once the workspace arm is green
   and the cost is known rather than argued.
 - Whether a `cang workspace serve` mount lifetime needs its own live arm once the
-  image is namespace-owned. `01` settled that the server's image operations take
-  the same helper and its lease is a `flock` under `/tmp/cang-<uid>/`, so only the
-  mount-over-an-owned-image interaction is left - folded into `03`'s contract and
-  `07`'s arm rather than a ticket of its own.
+  image is namespace-owned: `04` gave the server's image operations the same helper
+  and left its lease a `flock` under `/tmp/cang-<uid>/`, so only the
+  mount-over-an-owned-image interaction is left - folded into `07`'s arm.
 - Whether an owner-only image needs an export path (`cang disk export`) for
   backup or a move between machines - the user cannot `cp` what they cannot read.
-  This hangs on the id-drift ticket rather than being decidable now.
+  `06` owns the adoption half; the refusal already names both ids and the remedy
+  (`notes/03`).
 
 ## Out of scope
 
