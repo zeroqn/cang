@@ -76,3 +76,17 @@ the stable `169.254.1.2` address for a `0.0.0.0` bind and the host- and
 network-dependent gateway address for a loopback bind, and
 [07](07-label-scoping-and-enforcement.md) inherits the measured fact that a
 `0.0.0.0` bind is reachable from the host's own subnet.
+
+## Follow-up (2026-12-01, after the `--tsi` fix)
+
+The `--tsi` arm could not be measured when this ticket closed because the mode
+could not boot. It boots now (`bf48f8b5`, commit "tsi: a guest without an IP stack
+surface"), so the arm was re-run and its answer is worse than "unmeasured": in
+TSI mode the guest has **no IP path outward at all**. Measured from inside a TSI
+guest, `connect()` fails `ENODEV` for `127.0.0.1`, the host's LAN address and the
+default-route gateway; `lo` is not configured (the step is skipped by design) and
+the only working route is a `-p` two-hop mapping in its documented direction.
+
+So the registry's guest side - one outbound HTTP request - works only in the
+default network mode. That is now stated in `docs/networking.md` and
+`docs/service-discovery.md` rather than left for a user to discover.

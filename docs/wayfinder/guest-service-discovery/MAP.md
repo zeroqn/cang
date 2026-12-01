@@ -52,6 +52,10 @@ Reached when all five hold, on live guests:
 - **Standing facts that shape every ticket:**
   - **No sidecar.** The guest needs no daemon: it asks, over an outbound HTTP
     request, which needs nothing new from the network layer.
+  - **`--tsi` has no outbound IP path** (measured after the boot fix `bf48f8b5`):
+    `connect()` fails `ENODEV` for every host address, `lo` is not configured, and
+    only `-p` two-hop mappings work - so the registry needs the default mode
+    ([03](tickets/03-reachability-contract.md), [notes/03-tsi-fix.md](notes/03-tsi-fix.md)).
   - **Rebuild the reachability contract before trusting it.** The guest reaches
     host services at `169.254.1.2` (the host's assigned address), *not* at host
     loopback, and the tree records only the negative half of that contract
