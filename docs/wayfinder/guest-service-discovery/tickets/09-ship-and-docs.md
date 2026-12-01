@@ -1,6 +1,6 @@
 ---
 label: wayfinder:task
-title: Ship the registry: surface, docs and the five acceptance arms
+title: Ship the registry: contract, confinement, surface, and the five live arms
 status: open
 blocked_by: ["04-registry-placement-and-lifecycle", "05-record-and-lease-semantics", "06-registry-address-in-guest", "07-label-scoping-and-enforcement", "08-agent-guide"]
 claimed_by: ""
@@ -8,30 +8,92 @@ claimed_by: ""
 
 ## Question
 
-Land the feature and prove the map's Destination, not a subset of it.
+Every decision is made and a prototype has run the contract for real. Implement it
+in cang and prove the map's Destination - not a subset of it. This ticket is the
+handoff: it should be workable by a session that has read only this file plus the
+five closed tickets and the two prototype notes.
 
-- **Surface**: whatever [04](04-registry-placement-and-lifecycle.md) settled -
-  verbs, config table, launch default - wired in one pass: `cli/mod.rs`, the
-  launch plan, guest env, `nix/pkgs` + `nix/image` if the binary ships,
-  `crates/cang-repository-tests` invariants, `README.md` (user-visible behavior
-  changed, so it is mandatory there), and a topic doc - either a new
-  `docs/service-discovery.md` or a section in `docs/networking.md`, whichever the
-  reachability contract makes coherent.
-- **The five arms the Destination names**, each with its raw log path:
-  default-mode launch with no `-p` resolving and calling `foo`; a label-scoped
-  answer versus a differently-labelled guest; a killed `foo` disappearing from
-  the catalogue on observed expiry; the guide fetched, cached, and a cache hit on
-  the second fetch; and the docs grep-able in the shape the repository tests
-  assert.
-- **Gates**: `cargo fmt --check`, `clippy --all-targets --all-features -- -D
-  warnings`, `cargo deny check`, `cargo test` (whole workspace, plus the
-  `crates/cang-repository-tests` invariants), and `nix build .#cang`.
-- **The honest limits section**: what the label does not enforce
-  ([07](07-label-scoping-and-enforcement.md)), what happens when the registry is
-  down ([05](05-record-and-lease-semantics.md)), and that `--tsi` differs from
-  the default mode ([03](03-reachability-contract.md)) - written where a user
-  reads it, not only in the map.
+**Implement the [amended](../notes/08-prototype.md) contract, not the original.**
+The nine amendments are listed in
+[05](05-record-and-lease-semantics.md#amendment-2026-12-01-from-the-08-ticket-prototype);
+the blocking one is `addr` optional, with the registry substituting the
+guest-dialable address.
 
-Do not open this ticket until every other open ticket is closed; if an arm
-fails, the failing ticket reopens rather than the arm being documented away.
+### What to build
 
+1. **`cang registry serve | status | stop`** ([04](04-registry-placement-and-lifecycle.md)):
+   detached daemon, one per state root, `[registry]` table (bind `127.0.0.1`, port
+   `47311`, ttl, `auth`, and the `0.0.0.0` opt-in's shared secret), status/pid file
+   under `/tmp/cang-<uid>/registry/` with pid + `proc_start_time_ticks` + `boot_id`,
+   adoption of a running daemon, unconditional `stop` that logs the live count.
+   Leases in memory; a 5s reaper.
+2. **The HTTP surface** ([05](05-record-and-lease-semantics.md) + amendments):
+   `PUT /v1/register`, `GET /v1/discover`, `DELETE /v1/services/{name}`,
+   `GET /v1/guide`, `generation` + `ETag` + `If-None-Match`, one error body shape.
+3. **Auth** ([07](07-label-scoping-and-enforcement.md)): secret in the status dir,
+   stateless `base64(label).hmac_sha256(secret,label)` tokens, `401` for
+   missing/unknown/`label_mismatch`, `auth = "none"` as the only downgrade, the
+   `0.0.0.0` opt-in's separate register secret.
+4. **Confinement** ([04](04-registry-placement-and-lifecycle.md) + [notes/04](../notes/04-confinement-facts.md)):
+   a new zero-arg `apply_registry_rules()` at `LandlockMode::All` with exactly one
+   `NetPort` rule for the configured port, applied **on the main thread before the
+   accept loop spawns**; a new `assets/seccomp/registry.json` with its own resolver
+   constant, installed beside the other two policies. The VM-worker
+   `default.json` cannot be reused (no `accept4`).
+5. **The launch side** ([06](06-registry-address-in-guest.md)): `--registry
+   auto|on|off|<url>`, and `CANG_REGISTRY_ADDR` + `CANG_REGISTRY_TOKEN` computed
+   per launch from the host's default-route gateway and the daemon's secret (a
+   cang-authored const + one `insert_env`, never the image allowlist).
+   `status` must print the address **as a guest sees it**, so the live assertion
+   and the guest read-back are the same string.
+6. **The guide in three places** ([08](08-agent-guide.md)): served at
+   `/v1/guide` (authoritative), `docs/service-discovery.md` (pinned to the served
+   text by a `crates/cang-repository-tests` invariant), and a short `~/.pi` skill
+   pointer.
+
+### The arms the Destination requires, each with its raw log path
+
+1. A default-mode launch with **no `-p`** resolves `foo` through the registry and
+   completes a real request against it.
+2. `foo` registered for one label is advertised to a guest carrying that label and
+   **not** to a differently-labelled guest - or the map records, with evidence,
+   why not.
+3. `foo` killed without deregistering is dropped within TTL + 5s, **observed**.
+4. The guide is fetched in the guest, cached, and a second fetch is a cache hit.
+5. `cargo fmt --check`, `clippy --all-targets --all-features -- -D warnings`,
+   `cargo deny check`, `cargo test`, `nix build .#cang`, and the
+   `crates/cang-repository-tests` invariants all pass.
+
+The prototype's nine arms ([notes/08-prototype.md](../notes/08-prototype.md)) are
+the template; arms 4, 7 and 8 there (`auth = "none"`, two endpoints as a set, a
+wildcard-visible service) should survive as regression tests rather than one-off
+runs.
+
+### Wiring sites, to land in one pass
+
+`crates/cang/src/cli/mod.rs` (verbs, the `--registry` value, tests);
+`runtime/landlock.rs` (the new entry point); the new seccomp asset + resolver;
+`nix/pkgs/cang-rust.nix` and `nix/pkgs/cang-prebuilt.nix` (install the asset beside
+the existing two); the launch plan/config for `--registry` and the two env vars;
+`docs/service-discovery.md` + `README.md`; the repository-test invariants pinning
+the guide and the docs; and a `~/.pi` skill pointer in the grafts the launch
+already writes.
+
+### The honest limits to write where a user reads them
+
+- What the label does **not** enforce ([07](07-label-scoping-and-enforcement.md)):
+  a token proves which guest session asked, not that the asking process is well
+  behaved; two guests from one directory share a label.
+- What a down registry means ([05](05-record-and-lease-semantics.md)): refused,
+  no cache, retry.
+- That `--tsi` is not a supported transport for this and does not boot at HEAD
+  ([03](03-reachability-contract.md)) - if that defect is still open when this
+  lands, say so in `docs/networking.md` rather than leaving the mode silently
+  broken.
+- That a mid-session route change strands a stale `CANG_REGISTRY_ADDR`
+  ([06](06-registry-address-in-guest.md)).
+
+### How this ticket fails
+
+If an arm fails, the ticket that decided the behaviour reopens - the arm is never
+documented away. If a wiring site is skipped, the feature is not shipped.

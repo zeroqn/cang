@@ -113,3 +113,38 @@ record echoed), `204` delete, `304` on a matching `If-None-Match`, `400`
 malformed body or `ttl_secs` out of range, `404` only for `DELETE` of an unknown
 key, and one error body shape: `{"error": {"code": "...", "message": "..."}}`.
 
+
+
+## Amendment (2026-12-01, from the [08](../tickets/08-agent-guide.md) prototype)
+
+The reference implementation ran the contract for real and forced nine choices
+this ticket left open. All nine are now settled; the first is the one that
+mattered.
+
+1. **`addr` becomes optional.** Omitted or `"auto"` means the **registry**
+   substitutes the address a guest must dial. Reason: with
+   [06](06-registry-address-in-guest.md)'s loopback bind default, the dialable
+   address is the host's default-route gateway, a routing-table property the
+   registering service neither knows nor can compute (the prototype had to be
+   hand-fed `--addr 10.16.1.17`). An explicit `addr` is still honoured for a
+   service that really is reachable at a fixed address - and it is then the
+   registrant's problem, which the guide says out loud.
+2. **`txt` is service-level.** A registration replaces the `txt` for *every*
+   endpoint of that `(name, guest)` - which is what the JSON implies and what the
+   prototype observed when a re-`PUT` of one endpoint rewrote the other's view.
+3. **The token's label is authoritative on `discover`.** A token for `A` asking
+   `?guest=B` is `401` with code **`label_mismatch`** (named here so it stops
+   being an accident), while a missing/unknown token stays `unauthenticated`.
+4. **Register responds `{"generation": n, "service": {...}}`** - the record
+   echoed, not the whole catalogue, so a client verifies without a second call.
+5. **`DELETE` requires `guest` and `port`**; without them it is `400`
+   `bad_request` rather than an ambiguous bulk delete.
+6. **The `fqdn` suffix is `svc.cang.internal`**, fixed here because the guide
+   prints it.
+7. **`ttl_secs` is clamped to 5..600**; outside that is `400` `bad_request`.
+8. **Expiry is documented as "gone within TTL + 5s"** (TTL plus the reaper
+   interval), never "at TTL", even though the prototype observed exactly 30s
+   because expiry is also evaluated per request.
+9. **Expiry increments `generation`**, so a polling client's `If-None-Match`
+   cannot hide a service disappearing.
+

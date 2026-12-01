@@ -1,7 +1,7 @@
 ---
 label: wayfinder:prototype
 title: A throwaway reference registry, and the guide derived from it
-status: open
+status: closed
 blocked_by: ["04-registry-placement-and-lifecycle", "05-record-and-lease-semantics", "06-registry-address-in-guest", "07-label-scoping-and-enforcement"]
 claimed_by: "pi (agent, 2026-12-01)"
 ---
@@ -83,4 +83,37 @@ settled.
 This ticket stays **open** until bob has read the guide and answered the three
 questions at its foot (served vs shipped authority, `~/.pi` skill or not, and what
 "no registry" means for a client).
+
+
+
+## Resolution
+
+Read by bob, 2026-12-01, who accepted the prototype's findings and fixed the
+guide's homes. The prototype itself is recorded in
+[notes/08-prototype.md](../notes/08-prototype.md) (nine arms, five inside a live
+guest) and the artifact he reacted to is
+[notes/08-guide-draft.md](../notes/08-guide-draft.md).
+
+**All nine schema findings are settled** and written back as an amendment on
+[05](05-record-and-lease-semantics.md) - the blocking one being `addr` optional
+with the registry substituting the guest-dialable address. 09 implements the
+amended contract, not the original.
+
+**The guide lives in three places, with one authority:**
+1. **`GET /v1/guide` on the daemon** - authoritative, versioned, served from the
+   same binary that serves `/v1/discover`, so it cannot describe an API the
+   daemon does not speak.
+2. **`docs/service-discovery.md`** - the human copy, pinned to the served text by
+   a `crates/cang-repository-tests` invariant so the two cannot drift silently.
+3. **A `~/.pi` skill** - a short pointer, because cang already grafts `~/.pi`
+   into every guest and an agent should meet the contract *before* it discovers
+   anything. The pointer defers to the variable and the served guide; it does not
+   restate the recipe in a third dialect.
+
+**The three questions at the draft's foot**, answered:
+- Served copy authoritative, docs copy test-pinned to it (above).
+- Yes to the `~/.pi` skill, as a pointer only.
+- **"No registry" means stop and tell the user**, never a silent fallback to a
+  default address - the same ruling [06](06-registry-address-in-guest.md) made for
+  an absent `CANG_REGISTRY_ADDR`.
 

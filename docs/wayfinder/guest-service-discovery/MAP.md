@@ -135,6 +135,21 @@ Reached when all five hold, on live guests:
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [A throwaway reference registry, and the guide derived from it](tickets/08-agent-guide.md):
+  **closed, nine arms green - five inside a live guest.** A ~200-line reference
+  registry + stub `foo` + guest-side `bar` ran the whole contract: discover at
+  06's gateway address (`200`, ETag), calling the discovered endpoint, `401`
+  unauthenticated, `304` on `If-None-Match`, and a `SIGKILL`ed `foo` **gone at
+  t+30s** on lease expiry - so 03's gateway path holds for the bind default 06
+  actually chose. Its real output is **nine schema findings**, now written back as
+  an amendment on [05](tickets/05-record-and-lease-semantics.md); the blocking one:
+  **`addr` becomes optional**, omitted/`"auto"` meaning the registry substitutes
+  the guest-dialable address, because a loopback-bound service cannot know the
+  host's gateway. The guide lives in three places with one authority: served at
+  `GET /v1/guide`, mirrored in `docs/service-discovery.md` and pinned to it by a
+  repository test, and pointed at by a short `~/.pi` skill. Detail:
+  [notes/08-prototype.md](notes/08-prototype.md),
+  [notes/08-guide-draft.md](notes/08-guide-draft.md), stub in `notes/08-stub/`.
 - [What "foo selects which guest" can actually enforce](tickets/07-label-scoping-and-enforcement.md):
   **closed, the label becomes a boundary for the cost of one more env var.** The
   daemon keeps one HMAC secret in `/tmp/cang-<uid>/registry/`; cang reads it at
@@ -247,11 +262,6 @@ Reached when all five hold, on live guests:
 - **What the registry logs**, and whether anything can be asked of it after the
   fact (a call log, a per-label census). Today the map only requires that
   registrations and expiries are observable while the arm runs.
-- **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) now
-  produces the guide as a prototype artifact; whether a guide version bump must
-  force a docs/repository-test update the way an env var does becomes answerable
-  once the guide's real shape is known, so it waits on 08 rather than being
-  decided blind.
 - **Whether the daemon should also write a generation snapshot to a well-known
   path**, so a client can answer lookups with the registry down (the xDS
   file-delivery pattern). Deliberately unscheduled by
