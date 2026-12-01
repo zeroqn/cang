@@ -37,6 +37,29 @@ TSI publish specs intentionally reject UDP, host bind addresses, port ranges,
 random host ports, `all`/`none`, and protocol selectors.
 Cang still does not create a shared/global rootless network namespace.
 
+### What a TSI guest does not have
+
+A TSI guest has no network device and therefore no IP stack surface to configure:
+libkrun's hijack translates `AF_INET` stream sockets to `AF_VSOCK` and refuses
+every other family/type with `ENODEV`, which is why libkrun's init prints
+`Warning: dummy interface socket failed` in every TSI boot. Consequences worth
+knowing before choosing the mode:
+
+- The guest's `lo` is **not** given `127.0.0.1/8` and is not brought up, so
+  binding a guest-side listener to a local address fails. `cang-guest-init` skips
+  that step when `/proc/cmdline` carries `tsi_hijack` (the same test libkrun's
+  init uses); in the default mode it still fails a launch loudly if loopback
+  cannot be configured.
+- A guest cannot open arbitrary outbound TCP: measured, `connect()` to a host
+  listener fails with `ENODEV` for every address tried (`127.0.0.1`, the host's
+  LAN address, the default-route gateway). Only the `-p` two-hop mappings above
+  work, and only in their documented direction.
+- `cang`'s own channels are vsock, so exec, attach and the workspace relay do not
+  depend on this. The **service registry does**: its guest side is one outbound
+  HTTP request, so it needs the default network mode
+  (`docs/service-discovery.md`).
+Cang still does not create a shared/global rootless network namespace.
+
 ## Helper namespace and network setup
 
 On a successful btrfs-snapshot run, cang then resolves the image's executable

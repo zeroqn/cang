@@ -53,6 +53,13 @@ auth = "token"        # "none" serves the unfiltered catalogue to anyone who ask
 # secret = "..."      # the register secret for that opt-in
 ```
 
+## Network mode
+
+The guest side is one outbound HTTP request, so discovery needs the **default**
+network mode. Under `--tsi` a guest cannot open arbitrary outbound TCP at all
+(`connect()` fails with `ENODEV`, see [networking.md](networking.md)), so the
+registry is unusable there: register and discover from a default-mode guest.
+
 ## What the registry is, and is not
 
 - Leases are **in memory**: a registration lives while something renews it and

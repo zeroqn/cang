@@ -7,8 +7,40 @@ const LOOPBACK_PREFIX_LEN: u8 = 8;
 const IFNAMSIZ: usize = 16;
 const IFF_UP: libc::c_short = 0x1;
 
-pub(in crate::guest_init) fn ensure_loopback_ipv4() -> Result<()> {
+/// Bring loopback up - except in `--tsi` mode, where the guest has no IP stack
+/// surface to configure.
+///
+/// TSI is detected exactly as libkrun's own init detects it: the `tsi_hijack`
+/// token on the kernel command line, before any `--` delimiter
+/// (`deps/libkrun/init/init-binary/src/env.rs::tsi_enabled`). In that mode
+/// `socket(AF_INET, SOCK_DGRAM)` itself fails with `ENODEV`, so the old
+/// unconditional `?` here killed every `--tsi` launch before the user's command
+/// ran. Skipping is not a degradation in that mode: `cang`'s own channels are
+/// vsock, and AF_INET traffic is hijacked by the host.
+pub(in crate::guest_init) fn ensure_loopback_ipv4_in_network_mode(
+    command_line: &str,
+) -> Result<()> {
+    if tsi_hijack_enabled(command_line) {
+        return Ok(());
+    }
     ensure_loopback_ipv4_with(&mut IoctlLoopbackConfigurator::new()?)
+}
+
+/// True when the kernel was booted with libkrun's TSI hijack.
+///
+/// Only tokens *before* the first `--` count, because everything after it is the
+/// init's own argument list (same rule as libkrun's init).
+fn tsi_hijack_enabled(command_line: &str) -> bool {
+    command_line
+        .split_whitespace()
+        .take_while(|token| *token != "--")
+        .any(|token| token == "tsi_hijack")
+}
+
+/// The kernel command line, or an empty string when it cannot be read (a host
+/// that is not a cang guest has nothing to configure either).
+pub(in crate::guest_init) fn kernel_command_line() -> String {
+    std::fs::read_to_string("/proc/cmdline").unwrap_or_default()
 }
 
 fn ensure_loopback_ipv4_with(configurator: &mut impl LoopbackConfigurator) -> Result<()> {
@@ -26,6 +58,15 @@ struct IoctlLoopbackConfigurator {
 }
 
 impl IoctlLoopbackConfigurator {
+    /// An `AF_INET` datagram socket, because the interface ioctls below
+    /// (`SIOCSIFADDR`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`) are only forwarded to the
+    /// netdevice layer by a socket family whose `ioctl` reaches `dev_ioctl`;
+    /// `AF_UNIX` answers `ENOTTY` to them.
+    ///
+    /// That is also why `--tsi` cannot use this path at all: libkrun's hijack
+    /// translates `AF_INET` stream sockets to `AF_VSOCK` and refuses every other
+    /// family/type with `ENODEV`, which is the "dummy interface socket failed"
+    /// line libkrun's own init prints in the same boot.
     fn new() -> Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {

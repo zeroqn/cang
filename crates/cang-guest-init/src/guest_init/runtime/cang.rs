@@ -175,7 +175,9 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
     })?;
     profiler.measure_result("ensure-loopback", || {
         if process::is_root() {
-            crate::guest_init::components::net::loopback::ensure_loopback_ipv4()?;
+            crate::guest_init::components::net::loopback::ensure_loopback_ipv4_in_network_mode(
+                &crate::guest_init::components::net::loopback::kernel_command_line(),
+            )?;
         }
         Ok(())
     })?;
