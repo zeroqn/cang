@@ -8,6 +8,13 @@ claimed_by: ""
 
 ## Question
 
+**Already settled elsewhere, do not re-open:** the launch flag is
+`--registry auto|on|off|<url>` with `auto` as the default, and the address the
+launch hands over is read from the daemon's status file at
+`/tmp/cang-<uid>/registry/` ([04](04-registry-placement-and-lifecycle.md)). This
+ticket decides only *which channel carries that address into the guest* and
+*what the daemon binds to*.
+
 `bar` has to be handed *where* to ask. There is no `--env` flag, the user's shell
 never reaches the guest, and only allowlisted image env survives
 (`model.rs:83-112`), so the address must arrive through one of these - pick one,

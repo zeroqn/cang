@@ -115,6 +115,15 @@ Reached when all five hold, on live guests:
     (`cli/mod.rs:385-393`, `launch/plan.rs:433-481`), and `~/.pi` is already a
     default graft (`launch/components/mounts/pi.rs:19`), so a guide *could* be
     shipped - bob chose to serve it instead.
+  - **The daemon's confinement is a new pair of artifacts.** The packaged
+    seccomp `default.json` traps unknown syscalls and lists 105 of them with
+    **no `accept4`** (nor `mremap`/`pipe2`/`prlimit64`/`getsockname`/`readv`/
+    `writev`/`epoll_pwait`/`ppoll`), so a TCP server under it dies on its first
+    accept; `render-server.json` is closer but lacks `accept4`, `listen` and
+    `shutdown`. Both Landlock and seccomp filter the **calling thread only**, and
+    `all`/`relax` bail on an unexpected retained fd
+    ([04](tickets/04-registry-placement-and-lifecycle.md),
+    [notes/04](notes/04-confinement-facts.md) §1-§4).
   - **Existing channels a registry could ride** ([02](notes/02-cang-transport-reality.md)
     §E): exec, attach and the workspace relay all have the **guest** listen; the
     Pulse bridge is the one existing guest->host-loopback transport (guest
@@ -126,6 +135,26 @@ Reached when all five hold, on live guests:
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [Where the registry lives and who starts it](tickets/04-registry-placement-and-lifecycle.md):
+  **closed, a cang-owned daemon with a flag that may start it.** `cang registry
+  serve|status|stop` plus a `[registry]` table (bind, port 47311, ttl), one
+  registry **per state root**, host-only (nothing ships into the image, nothing
+  changes in the guest). Detached into its own session, no idle timeout, ended by
+  `stop` or reboot; a second start **adopts** the running one through a
+  `/tmp/cang-<uid>/registry/` status file (pid + `proc_start_time_ticks` +
+  `boot_id`), a dead-pid file is reclaimed with one log line, `stop` is
+  unconditional and logs the live count. Leases are **memory only** - a restart is
+  a clean slate. Launch surface `--registry auto|on|off|<url>`: `auto` (default)
+  starts the daemon best-effort and carries on without one if that fails, `on`
+  starts it and verifies it answers before the guest boots, `off` withholds the
+  address, a bare URL only overrides it - the flag never reconfigures the daemon.
+  Confinement is **two new artifacts, not reuse**: `apply_registry_rules()`
+  modelled on the render server's, at `LandlockMode::All` with exactly one
+  `NetPort` rule for the configured port, plus a new
+  `assets/seccomp/registry.json` - because the VM-worker policy has no `accept4`
+  (nor `mremap`/`pipe2`/`prlimit64`/`getsockname`/`readv`/`writev`/`epoll_pwait`/
+  `ppoll`) and traps unknown syscalls, so its first `accept` would be `SIGSYS`.
+  Detail: [notes/04](notes/04-confinement-facts.md).
 - [Prove the reachability contract on a live guest](tickets/03-reachability-contract.md):
   **closed, the assumption holds on two boots.** A `0.0.0.0` host listener is
   reachable from a default-mode guest at `169.254.1.2:PORT` and
@@ -173,13 +202,6 @@ Reached when all five hold, on live guests:
 
 <!-- in-scope fog that cannot be pinned to a question yet; graduates as the frontier advances -->
 
-- **Where the lease table lives and what happens to it.** Under the cang state
-  root, in a task dir, or in memory only? Does it survive a host reboot, and does
-  `cang ps` grow a registration column? This is downstream of
-  [04](tickets/04-registry-placement-and-lifecycle.md)'s placement answer.
-- **Concurrency and port collisions.** Two `cang` processes racing to start one
-  registry, a stale pid file, a port already taken by something else - the shape
-  of the refusal is not yet visible.
 - **What the registry logs**, and whether anything can be asked of it after the
   fact (a call log, a per-label census). Today the map only requires that
   registrations and expiries are observable while the arm runs.
@@ -188,9 +210,6 @@ Reached when all five hold, on live guests:
   decision is [07](tickets/07-label-scoping-and-enforcement.md)'s, but the
   *host*-side half (how `foo` proves itself, not how a guest does) has no shape
   yet.
-- **Multi-user and multi-worktree hosts.** Whether one registry serves every
-  user on the machine or each state root gets its own, and what a guest launched
-  by user A sees of user B's services.
 - **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) fixes
   the content; whether a guide version bump forces a docs/repository-test update
   the way an env var does is not yet a question with an answer.
