@@ -135,6 +135,20 @@ Reached when all five hold, on live guests:
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [How bar learns the registry's address, and how the registry stays safely bound](tickets/06-registry-address-in-guest.md):
+  **closed, loopback by default, and the address always comes from the
+  environment.** The daemon binds **`127.0.0.1`** - off every interface, so no LAN
+  peer can read the catalogue or write a registration - and cang reads the host's
+  default-route gateway at launch (`/proc/net/route`) to set
+  `CANG_REGISTRY_ADDR=http://<gateway>:47311`, a cang-authored const + one
+  `insert_env` that neither the image allowlist nor the user's shell can touch.
+  Because the loopback default always deviates from the compiled
+  `host.containers.internal:47311`, the var is set on every launch that has a
+  registry and the constant survives only as the `bind = "0.0.0.0"` opt-in's
+  fallback (that opt-in inherits 07's token). Absent var = **no registry, said
+  loudly** (`no registry configured; start one with cang registry serve`), never a
+  silent fallback. Accepted costs: a host with no default route has no
+  guest-reachable address, and a mid-session route change strands a stale address.
 - [The record, the lease and what a guest sees when the registry is down](tickets/05-record-and-lease-semantics.md):
   **closed, nine decisions and a published schema.** A DNS-SD-shaped record
   (`_foo._tcp.svc.cang.internal`, `txt`, `priority`/`weight`) where **`addr` is
@@ -220,11 +234,12 @@ Reached when all five hold, on live guests:
 - **What the registry logs**, and whether anything can be asked of it after the
   fact (a call log, a per-label census). Today the map only requires that
   registrations and expiries are observable while the arm runs.
-- **Host-side authentication for `/v1/register`.** If the registry binds
-  `0.0.0.0` it is writable by anything on the LAN; the token or loopback-bridge
-  decision is [07](tickets/07-label-scoping-and-enforcement.md)'s, but the
-  *host*-side half (how `foo` proves itself, not how a guest does) has no shape
-  yet.
+- **Host-side authentication for the `bind = "0.0.0.0"` opt-in.** With
+  [06](tickets/06-registry-address-in-guest.md)'s loopback default there is no LAN
+  exposure at all, so a token is needed only by the opt-in - and whether the opt-in
+  gets a shared secret from `cang.toml` or nothing (with the exposure documented)
+  follows [07](tickets/07-label-scoping-and-enforcement.md)'s answer for guests,
+  not a separate design.
 - **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) fixes
   the content; whether a guide version bump forces a docs/repository-test update
   the way an env var does is not yet a question with an answer.

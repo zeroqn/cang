@@ -42,9 +42,10 @@ Choose the story and write down its edge:
    service; "which guest" is not a thing. Honest, and the least code - but it
    discards a decision bob has already made, so it needs his word.
 
-Also settle the **host-side** half of the same question, which no ticket owns
-yet: `/v1/register` on a `0.0.0.0` bind is writable by anything on the LAN. Does
-registration require a token, a shared secret from `cang.toml`, or nothing (with
-the exposure named in the docs)? Answer both halves together, because they use
-the same mechanism.
+Also settle the **host-side** half, now narrower than when this ticket was
+written: [06](06-registry-address-in-guest.md) made `127.0.0.1` the bind default,
+so `/v1/register` is **not** on the LAN and the only off-box writer is the
+explicit `[registry] bind = "0.0.0.0"` opt-in. Does that opt-in require a token or
+a shared secret from `cang.toml`, or nothing with the exposure named in the docs?
+Answer both halves together, because they use the same mechanism.
 

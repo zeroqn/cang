@@ -29,6 +29,10 @@ the actual artifact and react to it:
   service, expired lease, registry down, wrong generation), and the scoping story
   as [07](07-label-scoping-and-enforcement.md) settles it - including the honest
   sentence about what the label does not enforce.
+- **No URL literals**: [06](06-registry-address-in-guest.md) settled that the
+  address is `$CANG_REGISTRY_ADDR` on every launch that has a registry (the
+  loopback default always deviates from the compiled constant), so every snippet
+  the guide prints must read that variable and say what an absent value means.
 - **Versioning and cache**: the guide's version key, where the guest caches it
   (it must survive nothing - the guest filesystem is ephemeral apart from the
   grafts, so name what a second launch costs), and how `bar` notices a version it
