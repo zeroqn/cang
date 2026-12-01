@@ -135,6 +135,21 @@ Reached when all five hold, on live guests:
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [The record, the lease and what a guest sees when the registry is down](tickets/05-record-and-lease-semantics.md):
+  **closed, nine decisions and a published schema.** A DNS-SD-shaped record
+  (`_foo._tcp.svc.cang.internal`, `txt`, `priority`/`weight`) where **`addr` is
+  authoritative and always present** because 03 measured no `getent` in a guest's
+  non-login shell; the table is a **set upserted idempotently** on
+  `(name, guest, addr, port)`, so a restart is just a re-register; lease **30s TTL
+  / 10s keepalive where renewal *is* a re-`PUT`** (no separate renew route) plus a
+  5s reaper; `DELETE` for a clean exit with expiry as the backstop; `/v1/` +
+  monotonic `generation` + `ETag`/`304` as the freshness and drift detector; a
+  down registry is **refused plainly with no cache in v1** (a snapshot file is an
+  unscheduled option); the label is a `guest` query parameter, optional on
+  discover (absent = unfiltered) and required on register with `"*"` reserved and
+  documented as **advisory**; **no health probing** - the lease is the health
+  signal, which keeps the daemon to its one `NetPort` bind; and one error body
+  shape with a catalogue miss returning `200` + an empty list, not `404`.
 - [Where the registry lives and who starts it](tickets/04-registry-placement-and-lifecycle.md):
   **closed, a cang-owned daemon with a flag that may start it.** `cang registry
   serve|status|stop` plus a `[registry]` table (bind, port 47311, ttl), one
@@ -213,10 +228,11 @@ Reached when all five hold, on live guests:
 - **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) fixes
   the content; whether a guide version bump forces a docs/repository-test update
   the way an env var does is not yet a question with an answer.
-- **Refresh and staleness on the client side.** [08](tickets/08-agent-guide.md)
-  caches the guide and [05](tickets/05-record-and-lease-semantics.md) caches a
-  catalogue; where those caches live *across launches* (the guest filesystem is
-  ephemeral apart from the grafts) is not settled.
+- **Whether the daemon should also write a generation snapshot to a well-known
+  path**, so a client can answer lookups with the registry down (the xDS
+  file-delivery pattern). Deliberately unscheduled by
+  [05](tickets/05-record-and-lease-semantics.md) Q6; sharp enough to ticket the
+  day anyone wants resilience the daemon's own process cannot provide.
 
 ## Out of scope
 

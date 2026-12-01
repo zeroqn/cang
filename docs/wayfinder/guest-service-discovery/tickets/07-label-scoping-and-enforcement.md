@@ -8,6 +8,12 @@ claimed_by: ""
 
 ## Question
 
+**Inherit, do not re-decide:** the label travels as a `guest` query parameter,
+absent on discover means unfiltered, `"guest": "*"` is reserved and documented as
+advisory, and the register/delete keying is `(name, guest, addr, port)`
+([05](05-record-and-lease-semantics.md)). This ticket decides *how much of that
+can be enforced* and what the host-side `register` half requires.
+
 Bob's identity choice makes the label the guest's hostname (`cang-<slug>`,
 [02](02-transport-reality.md) §C), and his scoping story is "foo launches and
 selects which guest to register". Two facts bound what that can mean:

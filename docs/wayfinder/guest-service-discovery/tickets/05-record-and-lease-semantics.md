@@ -1,9 +1,9 @@
 ---
 label: wayfinder:grilling
 title: The record, the lease and what a guest sees when the registry is down
-status: open
+status: closed
 blocked_by: ["03-reachability-contract"]
-claimed_by: ""
+claimed_by: "pi (agent, 2026-12-01)"
 ---
 
 ## Question
@@ -37,4 +37,79 @@ and [08](08-agent-guide.md) have something stable to document.
 Deliver the chosen schema as a literal JSON example for `/v1/register` and
 `/v1/discover` in the ticket's resolution, because
 [08](08-agent-guide.md) will publish exactly those two bodies.
+
+
+
+## Resolution
+
+Decided with bob over two grilling rounds, 2026-12-01. Nine decisions, and the
+schema below is the one [08](08-agent-guide.md) will publish verbatim.
+
+**1. The record** - DNS-SD vocabulary, with the address authoritative because a
+guest cannot be trusted to resolve a name (03 measured no `getent` in a guest's
+non-login shell):
+
+```json
+{ "generation": 42,
+  "services": [ { "name": "foo",
+                  "fqdn": "_foo._tcp.svc.cang.internal",
+                  "guest": "cang-myrepo",
+                  "endpoints": [ { "target": "host.containers.internal",
+                                   "addr": "169.254.1.2",
+                                   "port": 9000, "proto": "tcp",
+                                   "priority": 0, "weight": 0 } ],
+                  "txt": { "version": "1.4.2", "health": "/healthz" },
+                  "registered_at_unix_secs": 1764000000,
+                  "expires_at_unix_secs": 1764000030 } ] }
+```
+
+`addr` + `port` are what a client dials; `target` is the DNS-SD-compatible name
+(and what an `/etc/hosts` line would carry, [06](06-registry-address-in-guest.md));
+`txt` is free-form string→string with the guide pinning the conventional keys;
+`priority`/`weight` are carried for SRV compatibility.
+
+**2. The table is a set, upserted idempotently.** Key `(name, guest, addr, port)`.
+Re-registering a key updates `txt` and renews the lease; a new key adds an
+endpoint; the response lists endpoints by `weight` then `priority`. Nothing is
+refused as "already registered", because a re-register is what a restart looks
+like.
+
+**3. The lease: 30s TTL, 10s keepalive, renewal is a re-`PUT`** - no separate
+`/v1/renew` route, so the whole client is `curl` in a `sleep 10` loop. `ttl_secs`
+is per-record overridable (bounded) and `[registry] ttl` sets the default. Expiry
+is evaluated on every request *and* by a 5s reaper, so a killed `foo` is gone
+within TTL + 5s.
+
+**4. Deregistration is explicit *and* implicit**:
+`DELETE /v1/services/{name}?guest=<label>&port=<port>` for a clean exit, with
+expiry as the backstop. The guide leads with `DELETE`.
+
+**5. Versioning and freshness**: `/v1/` in the path, a monotonic `generation` in
+the body, and a strong `ETag` equal to it, honoured with `If-None-Match` → `304`.
+A guest holding generation 41 that receives 41 knows it is current; one that
+receives a number it cannot parse knows the registry is newer than its guide.
+
+**6. A down registry is a missing catalogue, said plainly**: connection refused,
+and the guide's snippet retries with backoff. **No cache in v1** - with `auto`
+start and a 30s TTL a cache would mostly serve staleness. A generation snapshot
+at a well-known path (the xDS file-delivery trick) is recorded as an *unscheduled
+option* on the map, not a v1 behaviour.
+
+**7. The label travels as a query parameter**: `guest` is required on
+`/v1/register` and optional on `/v1/discover`, where absent means **unfiltered**
+(so `foo` can see its neighbours and a human can debug with one `curl`).
+`"guest": "*"` is reserved for "visible to every guest" and is documented as
+**advisory** - [07](07-label-scoping-and-enforcement.md) owns what anything can
+enforce.
+
+**8. No health probing.** The lease *is* the health signal: alive is renewing,
+dead is expiry. The registry never connects out, which keeps its network use to
+exactly the one bind its Landlock `NetPort` rule permits
+([04](04-registry-placement-and-lifecycle.md)). Richer health is `bar`'s business.
+
+**9. Status codes**: `200` discover (an empty `services` list when nothing
+matches - a catalogue miss is not an error), `200` register (idempotent upsert,
+record echoed), `204` delete, `304` on a matching `If-None-Match`, `400`
+malformed body or `ttl_secs` out of range, `404` only for `DELETE` of an unknown
+key, and one error body shape: `{"error": {"code": "...", "message": "..."}}`.
 

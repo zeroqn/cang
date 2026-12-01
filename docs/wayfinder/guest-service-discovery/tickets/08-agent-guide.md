@@ -8,6 +8,12 @@ claimed_by: ""
 
 ## Question
 
+**Inherit, do not re-decide:** the two JSON bodies, the status codes, the keepalive
+loop (`PUT` every 10s, 30s TTL), the `DELETE` shape, `gen`/`ETag` freshness, and
+the "no cache, retry with backoff" rule are all settled in
+[05](05-record-and-lease-semantics.md). This ticket decides the guide's *content,
+versioning and delivery*.
+
 Bob chose a *served* guide ([bob, 2026-12-01](../MAP.md#notes)): `GET /v1/guide`
 returns the versioned contract, the guest fetches it once and caches it. Write
 the actual artifact and react to it:
