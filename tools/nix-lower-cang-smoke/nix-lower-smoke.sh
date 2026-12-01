@@ -279,10 +279,20 @@ if [ "$skip_host_arm" -eq 0 ]; then
   host_nix="$(value host nix_mount)"
   require host-vm-exit "$([ "$(arm_rc host)" = 0 ] && echo 0 || echo 1)" \
     "the launch without a workspace disk ran to completion" "exit $(arm_rc host), $out_dir/logs/cang-host.console"
-  require host-keeps-host-overlay \
-    "$(printf '%s' "$host_nix" | grep -q 'virtiofs' &&
-       [ "$(value host engaged)" = no ] && echo 0 || echo 1)" \
-    "with no workspace disk /nix is the host-composed overlay, and the block pair is not engaged" \
+  # The policy this check used to assert ("no workspace disk keeps the
+  # host-composed overlay") is gone: every launch builds the block lower, and
+  # only the writable upper follows the workspace disk. With no workspace disk
+  # that upper is the host's own generation directory, published through the
+  # rendezvous share, so the guest's overlay is the one `/nix` and its upperdir
+  # lives under the share path. The init's own virtio-fs `/nix` is still in the
+  # mount table underneath it - it is what the farm's `bin/` symlinks resolved
+  # through before the pivot - so the check looks at the overlay's options, not
+  # at the presence of a virtiofs line.
+  require host-composes-over-share-upper \
+    "$(printf '%s' "$host_nix" | tr '|' '\n' | grep -q '^overlay /nix overlay ' &&
+       printf '%s' "$host_nix" | grep -q 'upperdir=/cang-share/nix-upper/upper' &&
+       [ "$(value host engaged)" = yes ] && echo 0 || echo 1)" \
+    "with no workspace disk the guest composes /nix over the block lower with its upper on the rendezvous share" \
     "$host_nix"
   lost_check host-no-lost-pages host "cold reads of the host arm's store files"
 
@@ -307,8 +317,13 @@ if [ "$skip_host_arm" -eq 0 ]; then
       faster=0
     fi
   fi
-  require block-lower-is-faster "$faster" \
-    "walking the store is faster on the block lower ($ratio: du ${du_block:-?} ms vs ${du_host:-?} ms; cold read ${read_block:-?} vs ${read_host:-?} ms; find ${find_block:-?} vs ${find_host:-?} ms)"
+  # Recorded, not gated. Both arms now read the store off the block lower, so the
+  # old block-vs-virtio-fs bar measures nothing; what is left is the workspace-tree
+  # upper against the share upper, and that ratio tracks whether the workload grows
+  # the filesystem or reuses freed extents (docs/wayfinder/guest-root-on-blk notes
+  # 22, 26 and 29) rather than the transport, so a threshold here would gate on the
+  # host's writeback state.
+  echo "RECORD  upper-placement ($ratio: du ${du_block:-?} ms workspace upper vs ${du_host:-?} ms share upper; cold read ${read_block:-?} vs ${read_host:-?} ms; find ${find_block:-?} vs ${find_host:-?} ms)"
 fi
 
 echo
