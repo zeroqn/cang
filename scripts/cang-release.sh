@@ -440,6 +440,13 @@ cmd_tag() {
   local version="$1"
   require_version_arg "$version"
   require_clean_tree
+  # The live smokes gate the tag, not just `all`. `push` and `pin` legitimately run
+  # without them - they publish alpha assets nothing consumes - but the tag is the
+  # release, and a phased cut (bump, push, pin, tag) used to reach it without ever
+  # asking for the smokes a deps/libkrun or deps/libkrunfw move demands. v0.27.0 was
+  # published that way: the smokes passed when run afterwards, but the driver would
+  # have let a failing set through.
+  require_smoke_ack
   git rev-parse -q --verify "refs/tags/v$version" >/dev/null && die "tag v$version already exists"
   [ "$(pinned_tag)" = "v$version" ] ||
     die "nix/pins.nix does not pin v$version yet; run the pin phase first"
