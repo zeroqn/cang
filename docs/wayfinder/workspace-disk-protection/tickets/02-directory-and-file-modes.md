@@ -26,14 +26,14 @@ Decide, with a probe that shows the result rather than argues it:
 2. **The image's mode** - 0600 or 0640. The user cannot read it either way (the
    directory decides traversal, the file decides content), so state what 0640
    buys, if anything.
-3. **The empty-directory hole** - whether it needs code at all. Sequence the two
-   writers: `recreate_with_runner` deletes then recreates (`raw_btrfs.rs:164`),
-   and the `mkfs` failure path removes the file it just made (`:244`), so the
-   directory can exist with nothing in it. The image is what protects the
-   directory and the directory is what protects the image, so say plainly what is
-   lost if the caller removes an empty directory (cang recreates it? a refusal?
-   nothing?) and record that as the answer rather than inventing a keeper file
-   unless the answer needs one.
+3. **The empty-directory hole** - whether it needs code at all. Nothing deletes a
+   workspace image: cang has no delete path for one (`03`'s resolution;
+   `recreate_with_runner` belongs to the container store,
+   `persistent_disks/mod.rs:34`). The only way the directory exists empty is the
+   failed-`mkfs` cleanup at `workspace.rs:282-290`, which removes the file it just
+   made. Say plainly what is lost if the caller removes such an empty directory
+   (cang recreates it on the next launch? a refusal? nothing?) and record that as
+   the answer rather than inventing a keeper file unless the answer needs one.
 
 Deliver the probe (a script under the effort's notes, `podman unshare`-based, in
 the shape of probe 1's commands and raw output) and the decision written into the

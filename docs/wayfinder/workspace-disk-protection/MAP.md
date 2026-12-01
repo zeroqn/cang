@@ -14,7 +14,7 @@ directory while every cang operation keeps working. Reaching the end means all o
   creates and fills; a path to a regular file is **refused** with a migration
   line; a block device stays accepted, because cang accepts one today;
 - **the namespace boundary** - create, `mkfs.btrfs`, the fs probe, the size stat,
-  grow, `reset --force` and `cang disk resize` all run inside the namespace that
+  grow and `cang disk resize` all run inside the namespace that
   owns the directory, and the code says which of them still runs in the plain CLI;
 - **diagnostics** - every message that stats or opens the image from the user's
   side is re-stated so it works, or says why it cannot (`truncate -s` advice is
@@ -108,6 +108,12 @@ left empty, and the result is an accident barrier only.
   `workspace.rs` `block_device_size_for_cli` (`disk_resize.rs:165`), used by
   `cang disk resize`.
 
+- **cang never deletes a workspace image.** `recreate_with_runner`
+  (`raw_btrfs.rs:164`) has one caller - the container store's `cang disk reset
+  --containers --force` (`persistent_disks/mod.rs:34`) - and the workspace's only
+  removal is the failed-`mkfs` cleanup at `workspace.rs:282-290`. So the protected
+  path needs create/validate/grow in the namespace, not remove.
+
 - `getuid()` inside the keep-id namespace is **0**, not the invoking uid, so every
   path the CLI derives from it changes meaning there
   (`managed_attach_socket.rs:38-49` -> `/tmp/cang-<uid>`). That is why the seam is
@@ -136,6 +142,12 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   `namespace::wrap`, one exec per mutating image operation - not a whole-CLI
   re-exec, because `getuid()` is 0 inside the namespace and every uid-keyed path,
   every directory the CLI creates and the relay mount would move to the subuid.
+- [What is the `--workspace-disk` path contract once a directory is the unit?](tickets/03-what-the-path-contract-becomes.md)
+  (2026-12-01): every entry point names the directory, the image is
+  `<dir>/workspace.raw`, identity is the directory (the relay guard and the lease
+  key), a regular file is refused with an executable move recipe, a caller-owned
+  directory is refused with the `podman unshare chown -R 1:1` hint, and block
+  devices are unchanged.
 
 ## Not yet specified
 
