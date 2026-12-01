@@ -115,10 +115,168 @@ fn op_command(args: Vec<OsString>) -> Result<Command> {
         .context("failed to resolve the cang executable for a workspace disk operation")?;
     let mut command = Command::new(exe);
     command.args(op_args(args));
-    namespace::wrap(&mut command)?;
+    // A disk-shaped context: without a subordinate id range there is no id cang can
+    // own the directory as, and the launcher's own message reads like a VM problem.
+    namespace::wrap(&mut command).context(
+        "cang cannot own a workspace disk directory without a usable keep-id user namespace",
+    )?;
     Ok(command)
 }
 
+/// The id the kernel reports for an owner that this namespace cannot map.
+const OVERFLOW_UID: u32 = 65534;
+
+/// What a directory's owner means for cang, given this process's id map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerVerdict {
+    /// Against the process's own id: cang's to write.
+    Ours,
+    /// The invoking user's own uid - the user pointed at their tree (or at a
+    /// directory they made), which cang will not take over.
+    CallerOwned,
+    /// Another id in this machine's subordinate range: the user's, but not the one
+    /// cang writes as. Recoverable with `podman unshare chown -R 1:1`.
+    Subordinate,
+    /// An id this machine's mapping cannot see at all, or the overflow id that is
+    /// what such an owner *reads* as: either way only a privileged chown reaches it.
+    Unmapped,
+    /// This process is not in a user namespace (the map is the initial one), so
+    /// there is no inner id to compare against and the crate's own rule decides:
+    /// the directory is cang's exactly when the process owns it.
+    NoNamespace,
+}
+
+/// Classify a directory's owner against this process's `/proc/self/uid_map`.
+///
+/// The map is the whole story: inside the keep-id namespace the owner of a
+/// directory cang made reads as `0`, the invoking user's uid reads as itself (an
+/// identity range of one), any other subordinate id reads as its inner number, and
+/// an id from another machine's range is not in the map at all. Outside a user
+/// namespace the map is the initial one (`0 0 4294967295`), so the invoking user's
+/// own directories classify as [`OwnerVerdict::Ours`] and no promotion happens.
+fn classify_owner(owner: u32, uid_map: &str) -> OwnerVerdict {
+    let is_initial = uid_map
+        .lines()
+        .any(|line| line.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"]);
+    if is_initial {
+        return OwnerVerdict::NoNamespace;
+    }
+    if owner == 0 {
+        return OwnerVerdict::Ours;
+    }
+    // `65534` is the overflow id: a directory from another machine's range reads as
+    // it, and a genuine subordinate id near the top of this range would too. Both
+    // remedies do not apply, but the privileged one does, and it is minimal.
+    if owner == OVERFLOW_UID {
+        return OwnerVerdict::Unmapped;
+    }
+    let mut mapped = None;
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(inner), Some(outer), Some(count)) = (
+            fields.next().and_then(|f| f.parse::<u32>().ok()),
+            fields.next().and_then(|f| f.parse::<u32>().ok()),
+            fields.next().and_then(|f| f.parse::<u32>().ok()),
+        ) else {
+            continue;
+        };
+        if owner < inner || owner >= inner.saturating_add(count) {
+            continue;
+        }
+        // An identity range (inner == outer) is the caller's own uid, kept as itself
+        // so the worker can still see the user's files.
+        if inner == outer {
+            return OwnerVerdict::CallerOwned;
+        }
+        mapped = Some(());
+    }
+    match mapped {
+        Some(()) => OwnerVerdict::Subordinate,
+        None => OwnerVerdict::Unmapped,
+    }
+}
+
+/// The first outer id of the range that maps inner 0 - the subordinate start this
+/// machine gives the caller, and the id a privileged `chown` must aim at.
+fn mapped_subid_start(map: &str) -> Option<u32> {
+    map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let inner = fields.next()?.parse::<u32>().ok()?;
+        let outer = fields.next()?.parse::<u32>().ok()?;
+        (inner == 0).then_some(outer)
+    })
+}
+
+/// Refuse a directory whose owner cang cannot write as, with the remedy that
+/// actually applies to it (ticket `06`: `podman unshare` for a subordinate id, a
+/// privileged chown for an id this machine cannot see).
+fn refuse_foreign_unit(unit: &Path) -> Result<()> {
+    let metadata = match std::fs::symlink_metadata(unit) {
+        Ok(metadata) => metadata,
+        // Missing, or not reachable/not a directory: `prepare_unit_dir` and the
+        // crate's own checks own those answers.
+        Err(_) => return Ok(()),
+    };
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    let verdict = classify_owner(
+        metadata.uid(),
+        &std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default(),
+    );
+    match owner_refusal(
+        unit,
+        verdict,
+        metadata.uid(),
+        &std::fs::read_to_string("/proc/self/gid_map").unwrap_or_default(),
+    ) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// The refusal a verdict earns, or `None` when the directory is cang's to write.
+///
+/// Split from the file system so the wording is testable without a chown or an
+/// ambient identity: which remedy a drifted owner gets is the whole decision.
+fn owner_refusal(
+    unit: &Path,
+    verdict: OwnerVerdict,
+    owner: u32,
+    gid_map: &str,
+) -> Option<anyhow::Error> {
+    let uid_map = std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+    match verdict {
+        OwnerVerdict::Ours | OwnerVerdict::CallerOwned | OwnerVerdict::NoNamespace => None,
+        OwnerVerdict::Subordinate => Some(anyhow!(
+            "workspace disk directory '{}' is owned by uid {}, a subordinate id of yours but not \
+             the one cang writes as; hand it over with `podman unshare chown -R 1:1 {}` and \
+             launch again, or name a directory that does not exist yet and cang will create it",
+            unit.display(),
+            owner,
+            unit.display()
+        )),
+        OwnerVerdict::Unmapped => {
+            let uid_start = mapped_subid_start(&uid_map).unwrap_or(0);
+            let gid_start = mapped_subid_start(gid_map).unwrap_or(0);
+            Some(anyhow!(
+                "workspace disk directory '{}' is owned by an id this machine's user namespace \
+                 cannot see (it reads as uid {}, the unmapped id), so no unprivileged process \
+                 here can open it - the directory came from another machine or from an earlier \
+                 subordinate range. Only a privileged chown can hand it over: \
+                 `sudo chown -R {}:{} {}`, after which it belongs to cang rather than to you",
+                unit.display(),
+                owner,
+                uid_start,
+                gid_start,
+                unit.display()
+            ))
+        }
+    }
+}
+
+/// `<cang> internal workspace-disk-op <args...>`, the wrapper adds nothing else.
 fn run_op(path: &Path, verb: &str, args: Vec<OsString>) -> Result<WorkspaceDisk> {
     let output = op_command(args)?.output().with_context(|| {
         format!(
@@ -218,6 +376,9 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
     })?;
     let path = PathBuf::from(path);
     let rest: Vec<OsString> = args.collect();
+    if !is_block_device(&path) {
+        refuse_foreign_unit(&path)?;
+    }
 
     let disk = match op.as_str() {
         OP_PREPARE => {
@@ -296,6 +457,52 @@ mod tests {
         // `config::WORKSPACE_DISK_ID`; this pin is the only thing that keeps the
         // two spellings from drifting now that they are in different crates.
         assert_eq!(ID, crate::runtime::launch::config::WORKSPACE_DISK_ID);
+    }
+
+    /// The maps below are the ones this host's launcher builds (uid 1000, subuid
+    /// start 165536), so the cases are the real shapes rather than invented ones.
+    const KEEP_ID_MAP: &str = "         0     165536       1000\n      1000       1000          1\n      1001     166536      64536\n";
+    const INITIAL_MAP: &str = "         0          0 4294967295\n";
+
+    #[test]
+    fn a_directory_owner_is_classified_by_the_id_map_this_process_runs_under() {
+        // cang's own directory, inside the namespace.
+        assert_eq!(classify_owner(0, KEEP_ID_MAP), OwnerVerdict::Ours);
+        // Outside a namespace there is no inner id to compare, and the crate rules.
+        assert_eq!(classify_owner(0, INITIAL_MAP), OwnerVerdict::NoNamespace);
+        assert_eq!(classify_owner(4242, INITIAL_MAP), OwnerVerdict::NoNamespace);
+        // The invoking user's own tree: never taken over.
+        assert_eq!(classify_owner(1000, KEEP_ID_MAP), OwnerVerdict::CallerOwned);
+        // Another subordinate id: recoverable with `podman unshare`.
+        assert_eq!(classify_owner(1500, KEEP_ID_MAP), OwnerVerdict::Subordinate);
+        // The overflow reading, and an id no range covers.
+        assert_eq!(classify_owner(65534, KEEP_ID_MAP), OwnerVerdict::Unmapped);
+        assert_eq!(classify_owner(90000, KEEP_ID_MAP), OwnerVerdict::Unmapped);
+        assert_eq!(mapped_subid_start(KEEP_ID_MAP), Some(165536));
+    }
+
+    #[test]
+    fn a_drifted_owner_gets_the_remedy_that_can_actually_reach_it() {
+        let unit = Path::new("/data/work");
+        // A subordinate id: the namespace tool fixes it, and nothing privileged is
+        // needed.
+        let subordinate = owner_refusal(unit, OwnerVerdict::Subordinate, 1500, KEEP_ID_MAP)
+            .expect("a subordinate owner is refused");
+        let message = format!("{subordinate:#}");
+        assert!(message.contains("podman unshare chown -R 1:1"), "{message}");
+        assert!(message.contains("1500"), "{message}");
+        // An id this machine cannot see: `podman unshare` cannot reach it either, so
+        // the privileged chown is the only remedy printed.
+        let unmapped = owner_refusal(unit, OwnerVerdict::Unmapped, 65534, KEEP_ID_MAP)
+            .expect("an unmapped owner is refused");
+        let message = format!("{unmapped:#}");
+        assert!(message.contains("sudo chown -R"), "{message}");
+        assert!(!message.contains("podman unshare"), "{message}");
+        // cang's own directory, and the caller's, are not refused here: the crate
+        // keeps the mechanical rule for the second.
+        assert!(owner_refusal(unit, OwnerVerdict::Ours, 0, KEEP_ID_MAP).is_none());
+        assert!(owner_refusal(unit, OwnerVerdict::CallerOwned, 1000, KEEP_ID_MAP).is_none());
+        assert!(owner_refusal(unit, OwnerVerdict::NoNamespace, 4242, KEEP_ID_MAP).is_none());
     }
 
     #[test]

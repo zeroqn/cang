@@ -185,6 +185,14 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   and surfaces anything else, so an unreachable image is never called missing; and
   `workspace_grow`'s report was fixed to read the *image's* length instead of the
   directory's 4096. `cang workspace reclaim` is ruled out.
+- [What happens when the owning id drifts](tickets/06-id-drift-and-adoption.md)
+  (2026-12-01): the child classifies the directory's owner against `/proc/self/uid_map`
+  and refuses per case - a subordinate id gets `podman unshare chown -R 1:1 <dir>`
+  (armed live), an id this machine cannot see (it reads as the overflow `65534`) gets
+  `sudo chown -R <subuid-start>:<subgid-start> <dir>`, and the caller's own uid is
+  left to the crate's rule. No subordinate range at all fails with a disk-shaped
+  message naming `/etc/subuid`. The image is host-local: the move recipe is
+  `podman unshare cp -a`, and `cang disk export` stays fog.
 
 ## Not yet specified
 
@@ -198,8 +206,9 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   mount-over-an-owned-image interaction is left - folded into `07`'s arm.
 - Whether an owner-only image needs an export path (`cang disk export`) for
   backup or a move between machines - the user cannot `cp` what they cannot read.
-  `06` owns the adoption half; the refusal already names both ids and the remedy
-  (`notes/03`).
+  `06` settled the move as a documented recipe (`podman unshare cp -a`) and
+  deliberately added no verb; a `cang disk export`/`import` pair would be its own
+  effort.
 
 ## Out of scope
 
