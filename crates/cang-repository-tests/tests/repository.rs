@@ -3002,3 +3002,47 @@ fn service_discovery_says_which_network_mode_it_needs() {
         "docs/service-discovery.md must name the mode that cannot reach the registry"
     );
 }
+
+/// The registry's live gate has to stay armed. A release that ships a changed
+/// registry surface without running `tools/registry-cang-smoke` is the failure
+/// this pins against: the unit suite cannot see the address a guest dials.
+#[test]
+fn the_release_driver_arms_the_registry_smoke() {
+    let release = include_str!("../../../scripts/cang-release.sh");
+    assert!(
+        release.contains("tools/registry-cang-smoke/registry-smoke.sh"),
+        "scripts/cang-release.sh must run the registry smoke"
+    );
+    for path in [
+        "crates/cang/src/runtime/registry",
+        "crates/cang/assets/registry-guide.md",
+        "crates/cang/assets/seccomp/registry.json",
+        "tools/registry-cang-smoke",
+    ] {
+        assert!(
+            release.contains(path),
+            "the registry smoke's trigger list must include {path}"
+        );
+    }
+    assert!(
+        release.contains("CANG_RELEASE_SKIP_REGISTRY_SMOKE"),
+        "a smoke that cannot be acknowledged is a smoke that gets deleted"
+    );
+    // The tool owns its own record: an arms table in its README, so a later
+    // session can tell which arms gate which behaviour without reading the script.
+    let readme = include_str!("../../../tools/registry-cang-smoke/README.md");
+    for arm in [
+        "host-serve-running",
+        "host-serve-owns-port",
+        "host-token-accepted",
+        "guest-address-is-advertised",
+        "guest-does-not-see-foreign",
+        "guest-lease-expires",
+        "off-withholds-address",
+    ] {
+        assert!(
+            readme.contains(arm),
+            "the smoke README must list the {arm} arm"
+        );
+    }
+}

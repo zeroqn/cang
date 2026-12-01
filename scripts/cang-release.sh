@@ -32,6 +32,8 @@
 #   CANG_RELEASE_SKIP_GATES=1   skip fmt/clippy/deny/test (already run)
 #   CANG_RELEASE_SMOKE_OK=1     acknowledge the live GPU smokes after a
 #                               deps/libkrun or deps/libkrunfw move
+#   CANG_RELEASE_SKIP_REGISTRY_SMOKE=1  skip the service-registry smoke the driver
+#                               runs when the registry surface moved
 #   CANG_RELEASE_SKIP_NIX_LOWER_SMOKE=1  skip the block-lower smoke the driver
 #                               otherwise runs itself when that surface moved
 #   CANG_RELEASE_SMOKE_DIR=<dir>  output root for that smoke (default
@@ -334,6 +336,32 @@ require_smoke_ack() {
         --out-dir "$out" >&2 ||
         die "tools/nix-lower-cang-smoke failed (evidence: $out); a FAIL here is cang's own side, not the known kernel loss"
       say "block-lower smoke passed (evidence: $out)"
+    fi
+  fi
+
+  # The service registry's host half, its contract docs and the smoke that scores
+  # them: a green unit suite says nothing about the address a guest must dial, the
+  # daemon's Landlock/seccomp ordering, or a lease expiring on a real clock.
+  if ! git diff --quiet "$previous" HEAD -- \
+    crates/cang/src/runtime/registry \
+    crates/cang/assets/registry-guide.md \
+    crates/cang/assets/seccomp/registry.json \
+    tools/registry-cang-smoke; then
+    if [ "${CANG_RELEASE_SKIP_REGISTRY_SMOKE:-0}" = 1 ]; then
+      say "registry surface moved since $previous, registry smoke skipped on request"
+    else
+      local out
+      out="${CANG_RELEASE_SMOKE_DIR:-$repo_root/.smoke/nix-lower-release}/$(git rev-parse --short HEAD)-registry"
+      say "registry surface moved since $previous: running tools/registry-cang-smoke"
+      mkdir -p "$(dirname "$out")"
+      local container
+      container="$(nix build "$repo_root#container" -o "$(dirname "$out")/container.tgz" --print-out-paths)" ||
+        die "could not build .#container for the registry smoke"
+      "$repo_root/tools/registry-cang-smoke/registry-smoke.sh" \
+        --container "$container" \
+        --out-dir "$out" >&2 ||
+        die "tools/registry-cang-smoke failed (evidence: $out)"
+      say "registry smoke passed (evidence: $out)"
     fi
   fi
 

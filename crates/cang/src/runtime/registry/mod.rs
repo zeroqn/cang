@@ -180,10 +180,33 @@ pub(crate) fn load_or_create_secret(app_dir: &Path) -> Result<Vec<u8>> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    fs::write(&path, &encoded).with_context(|| format!("failed to write '{}'", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to restrict '{}'", path.display()))?;
-    Ok(secret)
+    // Written through a temporary name and renamed into place: a launch mints
+    // its token from this file while the daemon may be reading it, and a reader
+    // that catches a half-written file would mint from a secret the daemon is
+    // not using (every token then 401s).
+    let staging = path.with_extension("secret.partial");
+    fs::write(&staging, &encoded)
+        .with_context(|| format!("failed to write '{}'", staging.display()))?;
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to restrict '{}'", staging.display()))?;
+    fs::rename(&staging, &path)
+        .with_context(|| format!("failed to install '{}'", path.display()))?;
+    // The **encoded** text is the key every reader will load, so it is what the
+    // creator must use too. Returning the raw bytes here (while the file holds
+    // their hex) gives the creating daemon a different key from every later
+    // reader: it verifies with one value and every launch mints with the other,
+    // so every token is 401 until the daemon is restarted - which is exactly what
+    // `tools/registry-cang-smoke`'s `host-token-accepted` arm caught live.
+    let key = encoded.into_bytes();
+    // A hash prefix, not the secret: if a daemon and a launch ever disagree about
+    // which secret is in force, this line says so without leaking the key.
+    tracing::debug!(
+        target: "cang::registry",
+        secret_file = %path.display(),
+        secret_fingerprint = %crate::runtime::digest::sha256_hex(&key)[..8],
+        "registry secret created"
+    );
+    Ok(key)
 }
 
 pub(crate) fn mint_token(app_dir: &Path, label: &str) -> Result<String> {
@@ -633,6 +656,29 @@ mod tests {
             Some(gateway) => assert_eq!(loopback, gateway.to_string()),
             None => assert_eq!(loopback, GUEST_CONSTANT_ADDR),
         }
+    }
+
+    /// The process that *creates* the secret and every process that later
+    /// *reads* it must end up with the same key. They did not: the creator kept
+    /// the raw bytes while the file held their hex, so the daemon verified with
+    /// one value and every launch minted with the other, and every token was 401
+    /// until a restart. `tools/registry-cang-smoke` caught it live; this is the
+    /// unit-level guard against re-introducing it.
+    #[test]
+    fn the_creating_process_and_a_later_reader_share_one_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_dir = dir.path().join("app");
+        let created = load_or_create_secret(&app_dir).expect("create");
+        let read_back = load_or_create_secret(&app_dir).expect("read back");
+        assert_eq!(
+            created, read_back,
+            "a daemon that created the secret and a launch that read it must agree"
+        );
+        assert_eq!(
+            crate::runtime::registry::auth::mint(&created, "cang-ws"),
+            crate::runtime::registry::auth::mint(&read_back, "cang-ws"),
+            "the same key must mint the same token"
+        );
     }
 
     #[test]
