@@ -125,10 +125,9 @@ applied *before* the policy was read and the registry ruleset does not grant
 the landlock-then-seccomp order. No unit test could have found it.
 
 **Two deviations, recorded rather than quietly dropped** (both in the note):
-- The `~/.pi` skill pointer is **not shipped** - a cang write into the user's
-  `~/.pi` is a new class of host-side write and deserves its own decision. The
-  guide keeps two homes (served and `docs/service-discovery.md`), pinned together
-  by a repository test.
+- The `~/.pi` skill was **declined, not deferred** (see
+  [08](08-agent-guide.md)): the guide keeps its two homes, served and
+  `docs/service-discovery.md`, pinned together by a repository test.
 - `docs/networking.md` does not yet carry the `--tsi` "does not boot" warning;
   that is the one documentation item still open, and it belongs to the `--tsi`
   defect rather than to this map.

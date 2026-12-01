@@ -61,10 +61,11 @@ found this: it is an ordering property of a real process under a real ruleset.
 
 ## Deviations from ticket 08, recorded rather than quietly dropped
 
-- **The `~/.pi` skill pointer is not shipped.** Writing a skill into the user's
-  `~/.pi` is a new class of host-side write for cang, and 08's own wording made it
-  a pointer, not a requirement. The guide is at two homes (served + docs) and the
-  third waits on a decision about who may write there.
+- **The `~/.pi` skill pointer is not shipped, and it is not owed either.** It was
+  a proposal of mine at 08's close, not a requirement of the charter round (which
+  chose the served guide over the skill). It is declined on its merits: writing
+  into the user's own `~/.pi` is a new class of host-side write for cang, and the
+  guide already has two homes.
 - **`--tsi` remains unproven** - see the defect note in
   [03](03-reachability-contract.md); `docs/networking.md` does not yet carry the
   warning, which is 09's remaining documentation item.

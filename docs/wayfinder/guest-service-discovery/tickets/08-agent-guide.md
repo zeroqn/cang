@@ -105,14 +105,19 @@ amended contract, not the original.
    daemon does not speak.
 2. **`docs/service-discovery.md`** - the human copy, pinned to the served text by
    a `crates/cang-repository-tests` invariant so the two cannot drift silently.
-3. **A `~/.pi` skill** - a short pointer, because cang already grafts `~/.pi`
-   into every guest and an agent should meet the contract *before* it discovers
-   anything. The pointer defers to the variable and the served guide; it does not
-   restate the recipe in a third dialect.
+**Two homes, not three.** A `~/.pi` skill was put on the table while this ticket
+was worked - cang already grafts `~/.pi` into every guest, so an agent would meet
+the contract before it discovers anything - and it was **declined**: cang writing
+into the user's own `~/.pi` is a new class of host-side write, and the guide has no
+business living in three dialects. `docs/service-discovery.md` is the place a
+human or an agent reads it from, and the daemon serves it at `/v1/guide`.
 
 **The three questions at the draft's foot**, answered:
 - Served copy authoritative, docs copy test-pinned to it (above).
-- Yes to the `~/.pi` skill, as a pointer only.
+- **Not** a `~/.pi` skill: proposed while working this ticket, declined for the
+  reason above. A `~/.pi` skill entered as my own reintroduction of an option he
+  had already passed on in the charter round, and a bundled "go" at this ticket's
+  close swept it back in - recorded here so the record stops implying a debt.
 - **"No registry" means stop and tell the user**, never a silent fallback to a
   default address - the same ruling [06](06-registry-address-in-guest.md) made for
   an absent `CANG_REGISTRY_ADDR`.

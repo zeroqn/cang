@@ -304,5 +304,8 @@ Reached when all five hold, on live guests:
   boot at HEAD (`failed to open loopback configuration socket: No such device`,
   [03](tickets/03-reachability-contract.md)), and pasta passes `--no-map-gw`
   there anyway. A mode that cannot boot is a defect for another effort.
+- **Writing a guide or skill into the user's `~/.pi`.** Declined at
+  [08](tickets/08-agent-guide.md): the guide has a served home and a docs home, and
+  cang does not write into the user's own grafted directory.
 - **Windows or macOS hosts.** cang's runtime here is Linux/libkrun.
 
