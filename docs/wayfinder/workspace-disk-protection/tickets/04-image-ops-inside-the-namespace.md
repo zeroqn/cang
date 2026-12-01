@@ -2,7 +2,7 @@
 label: wayfinder:prototype
 title: Run every host-side workspace image operation inside the owning namespace
 status: open
-blocked_by: ["01-where-the-namespace-boundary-goes", "03-what-the-path-contract-becomes"]
+blocked_by: ["01-where-the-namespace-boundary-goes", "03-what-the-path-contract-becomes", "09-workspace-disk-crate"]
 claimed_by: ""
 ---
 
@@ -25,6 +25,9 @@ the code as it stands:
   the caller cannot open;
 - the cleanup path at `raw_btrfs.rs:244` (a failed `mkfs` removes the file it
   made) must not leave the directory in a state `02` decided is wrong.
+
+The seam `01` chose lands in `crates/cang-workspace-disk` (`09`), so the operations
+live in the crate and `cang` keeps only the CLI and launch wiring.
 
 Tests: VM-free coverage with the fake runner
 (`persistent_disks/raw_btrfs.rs::test_support::FakeRunner`, used by

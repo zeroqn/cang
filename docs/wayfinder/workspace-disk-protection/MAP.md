@@ -108,6 +108,17 @@ left empty, and the result is an accident barrier only.
   `workspace.rs` `block_device_size_for_cli` (`disk_resize.rs:165`), used by
   `cang disk resize`.
 
+- `getuid()` inside the keep-id namespace is **0**, not the invoking uid, so every
+  path the CLI derives from it changes meaning there
+  (`managed_attach_socket.rs:38-49` -> `/tmp/cang-<uid>`). That is why the seam is
+  per-operation (`01`) rather than a re-exec of the launch.
+
+**Added 2026-12-01 (bob, after charting):** the workspace disk concern leaves
+`crates/cang` for its own crate, `cang-workspace-disk` (`09`), and the extraction
+lands **before** the seam implementation (`04`), so the path contract and the
+namespace seam are written in the crate instead of being moved twice. Scope is
+unchanged: the workspace disk only.
+
 **Standing preferences for this effort.** Consult the `wayfinder` and
 `domain-modeling` skills when resolving. Every "protected" claim needs the probe
 form in `notes/01-...` repeated (`rm -rf` return code **and** an existence check
@@ -120,16 +131,23 @@ shortcut for the live arm. Keep the refusal messages at the point of use
 
 <!-- one line per closed ticket: the gist, then the link -->
 
+- [Where does the namespace boundary go](tickets/01-where-the-namespace-boundary-goes.md)
+  (2026-12-01): a per-operation helper - a new `internal` arm wrapped by
+  `namespace::wrap`, one exec per mutating image operation - not a whole-CLI
+  re-exec, because `getuid()` is 0 inside the namespace and every uid-keyed path,
+  every directory the CLI creates and the relay mount would move to the subuid.
+
 ## Not yet specified
 
 - Whether the same mechanism should later cover the state-root raw disks
   (`container-store raw-disk`, `nix-lower.raw`, `cang-nix.raw`) - bob scoped them
   out on 2026-12-01, so this only becomes askable once the workspace arm is green
   and the cost is known rather than argued.
-- What `cang workspace serve` needs once the image is namespace-owned: the
-  server's host mount and its lease are separate from the image today, but the
-  server also boots a VM against the same directory, and only `01` decides where
-  the boundary sits.
+- Whether a `cang workspace serve` mount lifetime needs its own live arm once the
+  image is namespace-owned. `01` settled that the server's image operations take
+  the same helper and its lease is a `flock` under `/tmp/cang-<uid>/`, so only the
+  mount-over-an-owned-image interaction is left - folded into `03`'s contract and
+  `07`'s arm rather than a ticket of its own.
 - Whether an owner-only image needs an export path (`cang disk export`) for
   backup or a move between machines - the user cannot `cp` what they cannot read.
   This hangs on the id-drift ticket rather than being decidable now.
