@@ -166,8 +166,9 @@ the same tree over virtio-fs.
 
 What the workspace disk decides is only where the **writable upper** lives:
 
-- **with `--workspace-disk`** (the btrfs tree described in [usage](usage.md)) the
-  upper is a generation directory inside that tree, so store writes are guest-local;
+- **with `--workspace-disk`** (the btrfs tree in the directory that flag names,
+  described in [usage](usage.md)) the upper is a generation directory inside that
+  tree, so store writes are guest-local;
 - **without one** the upper is the host's own generation directory under the task's
   state, reached over the rendezvous share at `/cang-share/nix-upper`, which the host
   seeds exactly as it does for its composed overlay.
@@ -249,12 +250,12 @@ data reads are what the host's page cache wins.
 
 ## What writing to the workspace disk costs
 
-The workspace image is a btrfs filesystem inside a file, served through virtio-blk, so
-a write into it costs whatever btrfs charges for the bytes *and* whatever the host
-filesystem charges for the file's extents. Measured with 512 MB of incompressible
-data and `conv=fsync`, inside one guest, the deciding variable turned out to be neither
-the transport nor any mount option, but **whether the write is growing the filesystem
-or reusing freed space**:
+The workspace image is a btrfs filesystem inside a file, served through virtio-blk
+from the directory cang owns, so a write into it costs whatever btrfs charges for
+the bytes *and* whatever the host filesystem charges for the file's extents.
+Measured with 512 MB of incompressible data and `conv=fsync`, inside one guest, the
+deciding variable turned out to be neither the transport nor any mount option, but
+**whether the write is growing the filesystem or reusing freed space**:
 
 - **growing** - new files, nothing deleted, so every write allocates fresh extents and
   new data block groups: **32-67 MB/s**, uniformly;

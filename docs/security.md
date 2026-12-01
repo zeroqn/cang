@@ -1,6 +1,7 @@
 # Security
 
-Host-side sandboxing (Landlock, seccomp) and guest capability grants.
+Host-side sandboxing (Landlock, seccomp), the workspace disk directory's
+ownership, and guest capability grants.
 
 ## Landlock
 
@@ -52,6 +53,23 @@ Host-side sandboxing (Landlock, seccomp) and guest capability grants.
   categories/access classes, whether BindTcp is unrestricted or restricted to
   published ports, the explicit `ConnectTcp` unrestricted-by-design marker, IPC
   scopes, audit flags, and retained-FD classifications.
+
+## The workspace disk directory
+
+A `--workspace-disk` launch keeps its image in a directory (`PATH/workspace.raw`)
+that cang creates from its keep-id user namespace, owned by the caller's first
+subordinate uid/gid (for example `165536:165536`) with mode `0755` for the
+directory and `0644` for the image. What that buys is narrow: the caller can
+`ls`, `stat` and `blkid` the image but has no write bit on the directory, so a
+`rm -rf` of the tree around it stops there with `Permission denied` instead of
+taking the image with it - an **accident barrier, not a security boundary**. The
+same user re-enters that mapping with `podman unshare` (`podman unshare rm -rf
+PATH` deletes the disk, and that is the only reclaim: there is no `cang
+workspace reclaim` verb), and a deliberate deletion is not prevented at all. A
+named owner such as `cang:cang` is not available without root either: an
+unprivileged user namespace maps only the caller's own uid plus the
+`/etc/subuid`/`/etc/subgid` range, so the owner is a bare subordinate id rather
+than a user name.
 
 ## Seccomp
 

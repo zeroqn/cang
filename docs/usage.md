@@ -141,20 +141,51 @@ kill` returns a visible error and leaves or restores the active record so rerun
 
 ## A workspace on its own disk
 
-`--workspace-disk PATH` serves `/workspace` from a btrfs filesystem on a raw image
-or a block device instead of the host directory over virtio-fs. A bare positional
-argument is the same setting - `cang ./work.raw` is `cang --workspace-disk
-./work.raw` - and the guest command still needs its `--` delimiter. `PATH` is
-created on first use (`--workspace-size`, default `64G`) and validated on reuse:
-a file holding anything other than btrfs, a symlink, or a directory is refused
-rather than reformatted, and so is an image smaller than a size you asked for
-explicitly. `--workspace-size` is a *creation* size: an image first made at
-32G stays usable without passing the flag again.
+`--workspace-disk PATH` serves `/workspace` from a btrfs filesystem in a
+directory, or on a block device, instead of the host directory over virtio-fs.
+`PATH` is a **directory**: cang creates it (and any parent it needs) on first use
+inside its keep-id user namespace, and keeps exactly one image in it,
+`PATH/workspace.raw`, made at `--workspace-size` (default `64G`). A bare
+positional argument is the same setting - `cang ./work` is `cang --workspace-disk
+./work` - and the guest command still needs its `--` delimiter. The image is
+validated on reuse: one holding anything other than btrfs is refused rather than
+reformatted, a `PATH` naming a regular file or a symlink is refused by name, and
+so is an image smaller than a size you asked for explicitly. `--workspace-size` is
+a *creation* size: an image first made at 32G stays usable without passing the
+flag again.
 
 ```bash
-./result/bin/cang ./work.raw --workspace-size 32G
-./result/bin/cang --workspace-disk ./work.raw -- bash -lc 'findmnt /workspace'
+./result/bin/cang ./work --workspace-size 32G
+./result/bin/cang --workspace-disk ./work -- bash -lc 'findmnt /workspace'
 ```
+
+The directory and the image belong to your first subordinate uid/gid (`165536`
+here), mode `0755` and `0644`: you can `ls`, `stat` and `blkid` them, but you
+have no write bit on the directory, so a `rm -rf` of the tree around it stops
+there with `Permission denied` (exit 1) and the image survives. That is an
+accident barrier, not a security boundary: an empty directory - which is what a
+failed format leaves - is removable, and any user can enter that mapping again,
+so `podman unshare rm -rf PATH` reclaims the disk. Cang never deletes a workspace
+image - there is no `cang workspace reclaim` (`docs/security.md` states the
+limit).
+
+A `PATH` naming a regular file is refused, with the move printed:
+
+```bash
+mkdir bar; mv work.raw bar/workspace.raw
+podman unshare chown -R 1:1 bar
+cang bar
+```
+
+The move comes before the chown on purpose: it needs write on `bar`, which the
+chown takes away. A directory that already exists and is yours, or is owned by
+another of your subordinate ids, is refused with `podman unshare chown -R 1:1
+PATH`; one owned by an id this machine cannot see needs `sudo chown -R
+<subuid-start>:<subgid-start> PATH`. A directory that does not exist yet needs
+nothing: cang creates it, owned by the id cang writes as.
+
+A relative `--workspace-disk` path, or a bare positional one, resolves against
+the launch directory: `cang bar` run from `/tmp/x` means `/tmp/x/bar`.
 
 Cang grows that image itself, but only where growing it pays for itself. The
 decision is taken *between* runs, because a guest mount and a mid-run grow are
@@ -176,7 +207,7 @@ nothing, and the host grows nothing without a number.
   hand instead, which is the same command the refusal line names:
 
 ```bash
-./result/bin/cang disk resize --workspace-disk ./work.raw 100G
+./result/bin/cang disk resize --workspace-disk ./work 100G
 ```
 
 Only the host's sparse file grows either way: the guest expands its btrfs
@@ -225,20 +256,20 @@ agent harness itself keep working on the real files:
 
 ```bash
 cd /tmp/serve-here
-./result/bin/cang ../work.raw          # the image beside the launch directory
-./result/bin/cang work.raw             # the image inside the launch directory
+./result/bin/cang ../work             # the disk beside the launch directory
+./result/bin/cang work                # the disk inside the launch directory
 ```
 
-Both spellings mount the same tree at the same place. The second hides
-`work.raw`'s own pathname for as long as the launch lives, and cang can carry
-that because the VM has the image open before the mount can exist: the pump
-proves the guest's relay is listening before it calls `mount(2)`, and the guest
-starts that relay only after `mount-workspace-disk` and after booting. The file
-is not lost - it is visible at its path again once the launch ends and the mount
-goes away. While the mount is up that pathname belongs to the guest's tree: a
-second launch from the same directory is refused as a workspace that already runs
-one, and `cang disk resize work.raw` works only from outside it or after the
-launch has exited.
+Both spellings mount the same tree at the same place. The second hides `work`'s
+own pathname - the directory and the image in it - for as long as the launch
+lives, and cang can carry that because the VM has the image open before the mount
+can exist: the pump proves the guest's relay is listening before it calls
+`mount(2)`, and the guest starts that relay only after `mount-workspace-disk` and
+after booting. The directory is not lost - it is visible at its path again once
+the launch ends and the mount goes away. While the mount is up that pathname
+belongs to the guest's tree: a second launch from the same directory is refused
+as a workspace that already runs one, and `cang disk resize work` works only from
+outside it or after the launch has exited.
 
 The mount lives exactly as long as the launch. On the way out cang unmounts it;
 when a host process still holds it - a shell that `cd`ed into the tree while the
@@ -252,7 +283,7 @@ path (`cd ~`, then back in). `cd ..` does not escape a detached mount.
 `--workspace-relay` *forces* that mount instead of taking the default, and
 `--no-workspace-relay` turns it off. The default skips it in two cases:
 
-- **the launch runs a trailing command** (`cang work.raw -- make`): its process
+- **the launch runs a trailing command** (`cang work -- make`): its process
   ends with that command, so a mount that appears mid-run is not the host's view
   of a tree it can use. The skip says nothing, because a launch like
   `cang workspace init` never wanted a line about a mount. Pass
@@ -264,10 +295,10 @@ path (`cd ~`, then back in). `cd ..` does not escape a detached mount.
 When it is forced, a launch that cannot carry the mount is a named refusal
 rather than a skip: `--daemon`, `--workspace-relay` without `--workspace-disk`
 (the host directory already *is* the tree), and a launch that runs a trailing
-command while the image sits inside the directory the mount would land on - that
-command lives exactly as long as the mount and may reopen the image by path
-itself (`cang workspace init` seeds *from* that very directory), so the refusal
-says to move the image outside the tree or launch interactively.
+command while the disk's directory sits inside the directory the mount would land
+on - that command lives exactly as long as the mount and may reopen the image by
+path itself (`cang workspace init` seeds *from* that very directory), so the
+refusal says to move the disk outside the tree or launch interactively.
 `--no-workspace-relay` has nothing to suppress in a launch without a disk image.
 
 The mount is a FUSE filesystem served by the guest over vsock: every host
@@ -324,7 +355,7 @@ created through the mount also lands owned by the tree instead of answering
 is the wrong price for bulk. Import with a copy inside the guest instead
 (`--volume`, below):
 
-    cang ./work.raw --volume /host/tree:/mnt/import:ro -- \
+    cang ./work --volume /host/tree:/mnt/import:ro -- \
       bash -lc 'tar -C /mnt/import -cf - . | tar -C /workspace -xf -'
 
 **The invalidation watcher** (`CANG_WORKSPACE_RELAY_WATCH=1` on the `cang`
@@ -382,7 +413,7 @@ An image is authoritative and starts empty, so the first step for an existing
 checkout is one shot that copies it in:
 
 ```bash
-./result/bin/cang workspace init /tmp/work.raw --from . --workspace-size 32G
+./result/bin/cang workspace init /tmp/work --from . --workspace-size 32G
 cang: seeded 50471 entries into the workspace image
 ```
 
@@ -419,28 +450,31 @@ the host's view of the image is continuous instead of dying with each launch:
 
 ```bash
 cd /tmp/serve-here
-./result/bin/cang workspace serve /tmp/ws.raw
+./result/bin/cang workspace serve /tmp/ws
 # another shell, from anywhere:
-./result/bin/cang workspace status /tmp/ws.raw
+./result/bin/cang workspace status /tmp/ws
 ./result/bin/cang exec <task-id-or-handle> -- bash -lc 'ls /workspace'
-./result/bin/cang workspace stop /tmp/ws.raw
+./result/bin/cang workspace stop /tmp/ws
 ```
 
-The image path is created on first use exactly like `--workspace-size` describes,
-and a relative path resolves against the served directory. The mount appears only
-once the guest relay is *listening* - the pump proves the transport before it
-calls `mount(2)` - and the server stops itself with a named reason if it never
-appears, rather than leaving a VM whose tree nobody can see.
+The disk directory is created on first use exactly as "A workspace on its own
+disk" describes, and a relative disk path resolves against the directory the
+server mounts on - `--mount-at PATH`, or the current directory by default - so
+under `--mount-at` it lands *inside* that directory: prefer an absolute path
+there. The mount appears only once the guest relay is *listening* - the pump
+proves the transport before it calls `mount(2)` - and the server stops itself
+with a named reason if it never appears, rather than leaving a VM whose tree
+nobody can see.
 
 **One writer, enforced.** A workspace server holds an exclusive lease on the
 image for its whole lifetime (a `flock` keyed on the disk path, in cang's
-per-user runtime directory). A `--workspace-disk` launch naming the same image
+per-user runtime directory). A `--workspace-disk` launch naming the same disk
 takes that lease *shared*, so it is refused by name - "stop it first with `cang
 workspace stop PATH`" - while a server holds it, and a second `cang workspace
-serve` of the same image is refused the same way. Cang never stops the server for
-you: turning "start a build" into "kill the session someone is editing in" is not
-a decision it makes. Two `--workspace-disk` launches still share one image
-between them, as they always did.
+serve` of the same directory is refused the same way. Cang never stops the
+server for you: turning "start a build" into "kill the session someone is
+editing in" is not a decision it makes. Two `--workspace-disk` launches still
+share one image between them, as they always did.
 
 **Ordering, enforced.** On `^C`/`SIGTERM`/`SIGHUP` the guest is first asked to
 flush `/workspace` to its disk (`sync -f /workspace` in the guest, over the exec
@@ -485,9 +519,9 @@ User volumes are additive only: they do not replace `/workspace`, `/nix`, or
 the built-in tool config/state, compiler-cache, and container-store mounts, and
 duplicate guest targets are rejected. A target at or under `/workspace` is
 refused on a launch that serves `/workspace` from its own disk
-(`--workspace-disk`, and any `cang xxx.raw` spelling of it): the disk's btrfs
-tree is mounted at `/workspace` after the host grafts are in place, so the mount
-would cover the volume and it would never appear. Use a target outside
+(`--workspace-disk`, or the bare positional directory that means it): the
+disk's btrfs tree is mounted at `/workspace` after the host grafts are in place,
+so the mount would cover the volume and it would never appear. Use a target outside
 `/workspace` for those launches, and `-v SOURCE:/mnt/import:ro` plus a copy
 inside the guest when the files belong in the tree. Cang intentionally does not support Podman SELinux
 suffixes (`:z`, `:Z`), ownership mutation (`:U`), propagation flags, named
@@ -617,18 +651,18 @@ A `--workspace-disk` launch keeps its generations inside that image
 (`/workspace/.cang/nix/`), so collecting them names the same disk the launch did:
 
 ```bash
-./result/bin/cang nix gc --workspace-disk ./work.raw --dry-run  # what would go, and its size
-./result/bin/cang nix gc --workspace-disk ./work.raw            # collect everything but the cache in use
-./result/bin/cang nix gc --workspace-disk ./work.raw --all      # collect that too, so the next launch starts empty
+./result/bin/cang nix gc --workspace-disk ./work --dry-run  # what would go, and its size
+./result/bin/cang nix gc --workspace-disk ./work            # collect everything but the cache in use
+./result/bin/cang nix gc --workspace-disk ./work --all      # collect that too, so the next launch starts empty
 ```
 
 `--workspace-disk` is required: the build disk that used to hold the upper
 without one is retired (see "The retired build disk" above), so a run without the
 flag refuses by name instead of collecting nothing.
 
-That image is *validated*, never created: `gc` on a path with no image is refused
-rather than formatted, and it attaches the disk read-write only long enough for the
-maintenance VM to delete whole generations.
+That image is *validated*, never created: `gc` on a directory with no image in
+it is refused rather than formatted, and it attaches the disk read-write only
+long enough for the maintenance VM to delete whole generations.
 
 One generation directory per image digest keeps its cache. `gc` keeps the
 generation this workspace used last and collects the rest; `--all` collects it as
@@ -645,15 +679,15 @@ before using `gc`.
 ## Resizing a workspace image
 
 ```bash
-./result/bin/cang disk resize --workspace-disk ./work.raw 100G
+./result/bin/cang disk resize --workspace-disk ./work 100G
 ```
 
 This is the only resize that acts on a path you named rather than on a state-root
-disk, so it validates the image (a regular file, btrfs, already there) instead of
-creating it: creation belongs to the launch, and a resize on a typo must not
-`mkfs` over it. It is also what a one-shot launch leaves to you, since only
-`cang workspace serve` grows an image by itself (see "A workspace on its own
-disk").
+disk, so it validates the disk (`PATH/workspace.raw`, a btrfs image that is
+already there) instead of creating it: creation belongs to the launch, and a
+resize on a typo must not `mkfs` over it. It is also what a one-shot launch
+leaves to you, since only `cang workspace serve` grows an image by itself (see
+"A workspace on its own disk").
 
 `SIZE` accepts the same bytes or binary suffixes as the container-store command
 (`K`, `M`, `G`, `T`, `KiB`, `MiB`, `GiB`, `TiB`), must not be smaller than the
@@ -672,7 +706,7 @@ names the rerun command.
 Like the container-store command, `resize` prepares the maintenance VM's root on
 the host, and that step bind-mounts and so needs `CAP_SYS_ADMIN`: run it as root
 or inside a rootless user namespace, for example
-`podman unshare -- cang disk resize --workspace-disk ./work.raw 100G`.
+`podman unshare -- cang disk resize --workspace-disk ./work 100G`.
 
 ## Guest-init override
 

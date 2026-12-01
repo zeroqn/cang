@@ -193,6 +193,15 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   left to the crate's rule. No subordinate range at all fails with a disk-shaped
   message naming `/etc/subuid`. The image is host-local: the move recipe is
   `podman unshare cp -a`, and `cang disk export` stays fog.
+- [Live arm proving `rm -rf` fails, and the docs it proves](tickets/07-live-arm-and-docs.md)
+  (2026-12-01): armed row by row from a real boot (`/workspace` on `/dev/vdc` btrfs,
+  exit 0). The image and its directory are `165536:165536` with no `mkdir` or `chown`
+  in cang, `rm -rf` of the launch root exits **1** and the image is intact from
+  inside the namespace, `cang disk resize <dir> 12G` grows it through the seam, the
+  serve lease refuses a second server by name, and the relay mount is the caller's
+  (`user_id=1000`). Docs rewritten to the directory form in `README.md`,
+  `docs/usage.md`, `docs/images-and-storage.md` and `docs/security.md` (which now
+  states the limit). Auto-grow is the one row left unarmed.
 
 ## Not yet specified
 

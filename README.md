@@ -471,9 +471,9 @@ Run/help:
 ./result/bin/cang disk resize --containers 128G
 ./result/bin/cang disk reset --containers --force
 ./result/bin/cang disk resize --build 100G
-./result/bin/cang workspace serve /tmp/ws.raw
-./result/bin/cang workspace status /tmp/ws.raw
-./result/bin/cang workspace stop /tmp/ws.raw
+./result/bin/cang workspace serve /tmp/ws
+./result/bin/cang workspace status /tmp/ws
+./result/bin/cang workspace stop /tmp/ws
 ```
 
 `cang exec`, the session lifecycle, and the rest of the day-to-day reference
@@ -521,12 +521,12 @@ matching the task-volume contract.
 ### A workspace on its own disk
 
 `--workspace-disk PATH` takes `/workspace` off the share: the tree becomes a
-btrfs filesystem on a raw image (created on first use at `--workspace-size`,
-default `64G`) or a block device, which the guest mounts itself and runs the
-command in: the shell's working directory is the mounted btrfs root, so `.` is
-the tree rather than the empty rootfs directory the mount covers. A bare
-positional argument is that same setting, so `cang ./work.raw` is `cang
---workspace-disk ./work.raw`. Sources,
+btrfs filesystem in a directory cang creates and owns (`PATH/workspace.raw`,
+made on first use at `--workspace-size`, default `64G`) or on a block device,
+which the guest mounts itself and runs the command in: the shell's working
+directory is the mounted btrfs root, so `.` is the tree rather than the empty
+rootfs directory the mount covers. A bare positional argument is that same
+setting, so `cang ./work` is `cang --workspace-disk ./work`. Sources,
 cargo's own `./target`, the cargo home, magic-context's store and the writable
 `/nix` upper all live inside it, and the retired build disk (`cang-build.raw`)
 is neither created nor attached. The store is a tree path of its own:
@@ -539,15 +539,22 @@ one-shot launch leaves that to `cang disk resize --workspace-disk PATH SIZE`
 (`docs/usage.md`). A `-v` target at or under `/workspace` is refused on these
 launches: the disk mount lands after the host grafts and would cover the volume.
 
+The directory is cang's, not yours: it and the image inside it belong to your
+first subordinate uid/gid, mode `0755` and `0644`, so a `rm -rf` of the tree above
+it stops at that directory and leaves the image alone. `podman unshare rm -rf
+PATH` is how a workspace disk is reclaimed - cang never deletes one, and there is
+no `cang workspace reclaim` (`docs/usage.md` states the refusals,
+`docs/security.md` the limit).
+
 Writing a 342 MB / 2136-entry source tree into the same `/workspace` took
 **0.50 s** on the disk against **14.3 s** over the share (warm, same archive,
 measured 2026-11-20). The host's view of that tree is the reverse share, and an
 interactive `--workspace-disk` launch mounts it on the launch directory **by
 default** for the life of that launch (`--no-workspace-relay` opts out;
 `--workspace-relay` forces it for a launch that runs a trailing command, which
-does not get the mount by default). The image may sit in that very directory -
-`cd work && cang work.raw` mounts the tree over `work`'s own `work.raw`, which is
-hidden for the launch and back afterwards, because the VM has the image open
+does not get the mount by default). The disk's directory may sit in that very
+directory - `cd work && cang bar` mounts the tree over `work`'s own `bar`, which
+is hidden for the launch and back afterwards, because the VM has the image open
 before the mount can appear. `cang workspace serve PATH` keeps that view
 up between launches from a long-lived workspace server VM that holds the image
 exclusively, and `cang exec` is how commands run inside it (a second guest that
