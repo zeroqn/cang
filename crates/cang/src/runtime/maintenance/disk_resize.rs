@@ -189,15 +189,17 @@ pub(crate) fn resize_workspace_image(
     .with_context(|| {
         format!(
             "cang grew the host workspace image '{}' to {} bytes but failed to resize the guest btrfs filesystem; fix the reported VM/guest issue and rerun `{}`",
-            disk.path.display(),
+            disk.unit.display(),
             target_size_bytes,
             workspace_rerun_command(&disk.unit, size)
         )
     })?;
 
+    // The report names the directory the caller typed, not the image inside it:
+    // the image's path is cang's own and `--workspace-disk` no longer accepts it.
     Ok(render_report(
         "resized-workspace-disk",
-        &disk.path,
+        &disk.unit,
         disk.size_bytes,
         &task_report,
     ))

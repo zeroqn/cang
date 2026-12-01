@@ -445,7 +445,24 @@ pub fn size_for(unit: &Path, requested: Option<u64>) -> Result<Option<u64>> {
     match fs::symlink_metadata(image_path(unit)) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(Some(metadata.len())),
         Ok(_) => Ok(None),
-        Err(_) => Ok(requested),
+        // Only "there is no image here" answers with the creation size. `ENOENT` is
+        // a directory with no image yet (and the ordinary pre-launch state);
+        // `ENOTDIR` is a regular file where a directory belongs, which is the old
+        // spelling and is refused by `prepare`. Anything else - `EACCES` above all -
+        // is reported as itself: a caller that cannot reach an image must never be
+        // told it is missing (probe 4's trap).
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                || err.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
+            Ok(requested)
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to inspect the cang workspace disk at '{}'",
+                unit.display()
+            )
+        }),
     }
 }
 
@@ -514,8 +531,8 @@ fn prepare_device(
     if request.size_bytes.is_some() {
         bail!(
             "a block device has the size its owner gave it, so --workspace-size does not \
-             apply to '{}' (it is {}); pass --workspace-disk with an image path to get a \
-             file cang creates and grows, or change the device's size on the host",
+             apply to '{}' (it is {}); pass --workspace-disk with a directory to get an \
+             image cang creates and grows, or change the device's size on the host",
             path.display(),
             human_bytes(device_bytes)
         );
@@ -607,25 +624,28 @@ fn validate_existing(
     if requested_size_bytes.is_some_and(|requested| existing_len < requested) {
         bail!(
             "existing cang workspace disk '{}' is {} bytes, below the requested {} bytes; \
-             grow it with 'truncate -s {} {}' or pass a smaller --workspace-size",
+             grow it with `cang disk resize --workspace-disk {} {}` or pass a smaller \
+             --workspace-size",
             path.display(),
             existing_len,
             requested_size_bytes.unwrap_or(existing_len),
-            size_hint_for(requested_size_bytes.unwrap_or(existing_len)),
-            path.display()
+            unit.display(),
+            size_hint_for(requested_size_bytes.unwrap_or(existing_len))
         );
     }
     let fs_type = runner.probe_fs_type(path, &SPEC)?;
     if fs_type != "btrfs" {
         bail!(
             "existing cang workspace disk '{}' has filesystem type '{}', expected btrfs; \
-             refusing to reformat it - point --workspace-disk at another file or delete it",
+             refusing to reformat it - point --workspace-disk at another directory, or reclaim \
+             this one with `podman unshare rm -rf {}`",
             path.display(),
             if fs_type.is_empty() {
                 "unknown"
             } else {
                 &fs_type
-            }
+            },
+            unit.display()
         );
     }
     Ok(WorkspaceDisk {
@@ -789,6 +809,10 @@ mod tests {
 
         let message = format!("{err:#}");
         assert!(message.contains("expected btrfs"), "{message}");
+        // And the way out: reclaim the directory cang owns, with the namespace tool
+        // that can reach it.
+        assert!(message.contains("podman unshare rm -rf"), "{message}");
+        assert!(message.contains(&unit.display().to_string()), "{message}");
         assert_eq!(runner.mkfs_call_count(), 0);
     }
 
@@ -800,7 +824,15 @@ mod tests {
 
         let err = prepare_with_runner(&unit, request(4096), &runner).expect_err("too small");
 
-        assert!(format!("{err:#}").contains("below the requested"));
+        let message = format!("{err:#}");
+        assert!(message.contains("below the requested"), "{message}");
+        // The remedy the caller can actually run: the image is not theirs to
+        // truncate any more, and `cang disk resize` names the directory they typed.
+        assert!(
+            message.contains("cang disk resize --workspace-disk")
+                && message.contains(&unit.display().to_string()),
+            "{message}"
+        );
         assert_eq!(runner.mkfs_call_count(), 0);
     }
 
@@ -855,6 +887,33 @@ mod tests {
             .expect_err("a symlink is refused");
 
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+    }
+
+    #[test]
+    fn a_size_read_out_never_calls_an_unreachable_image_missing() {
+        // The trap probe 4 found: as the caller, an image you cannot reach answers
+        // EACCES, and `test -e` would say "gone". `size_for` must surface that, and
+        // answer the creation size only for the two ordinary "no image here" cases.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let unit = temp.path().join("work");
+        assert_eq!(size_for(&unit, Some(1024)).expect("missing"), Some(1024));
+        assert_eq!(size_for(&unit, None).expect("missing"), None);
+
+        let (unit, image) = sized_unit(temp.path(), "sized", 8192);
+        assert_eq!(size_for(&unit, Some(1024)).expect("sized"), Some(8192));
+        assert_eq!(
+            size_for(&image, Some(1024)).expect("a file where a directory belongs"),
+            Some(1024),
+            "ENOTDIR is the old spelling, not a disk"
+        );
+
+        let blocked = temp.path().join("blocked");
+        fs::create_dir(&blocked).expect("directory");
+        fs::write(blocked.join(IMAGE_FILE_NAME), vec![0u8; 4096]).expect("image");
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).expect("mode");
+        let err = size_for(&blocked, Some(1024)).expect_err("unreachable must not read as missing");
+        assert!(format!("{err:#}").contains("failed to inspect"), "{err:#}");
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).expect("restore");
     }
 
     #[test]

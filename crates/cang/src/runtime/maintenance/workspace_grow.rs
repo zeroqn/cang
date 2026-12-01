@@ -21,7 +21,6 @@
 //!   makes.
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -171,17 +170,11 @@ fn validate_for_report(path: &Path) -> Result<WorkspaceDisk> {
             path.display()
         );
     }
-    let Some(len) = fs::symlink_metadata(path)
-        .map(|metadata| metadata.len())
-        .map(Some)
-        .or_else(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(err)
-            }
-        })?
-    else {
+    // The *image's* length: `path` is the directory the caller named, and its own
+    // `metadata().len()` is a directory entry (4096), not a disk size. `size_for`
+    // also carries the missing-versus-unreachable rule: only `ENOENT` (and the
+    // `ENOTDIR` a regular file gives) answer "no image", anything else is reported.
+    let Some(len) = workspace::size_for(path, None)? else {
         bail!(
             "no cang workspace disk at '{}': a launch creates the image, so an auto-grow has nothing to read",
             path.display()
@@ -320,6 +313,36 @@ mod tests {
             .expect("image");
         file.set_len(len).expect("image size");
         path
+    }
+
+    /// The report's read-out is the image's length, not the directory's: a
+    /// directory's own `metadata().len()` is 4096, and reading that instead would
+    /// make every auto-grow decision compare a disk against an inode.
+    #[test]
+    fn the_report_reads_the_image_inside_the_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let unit = temp.path().join("work");
+        std::fs::create_dir(&unit).expect("directory");
+        let image = unit.join("workspace.raw");
+        std::fs::write(&image, vec![0u8; 4096]).expect("image");
+        std::fs::File::options()
+            .write(true)
+            .open(&image)
+            .expect("image")
+            .set_len(8 * 1024 * 1024 * 1024)
+            .expect("size");
+
+        let disk = validate_for_report(&unit).expect("the image answers");
+        assert_eq!(disk.size_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(disk.unit, unit);
+        assert_eq!(disk.path, image);
+
+        let missing = temp.path().join("absent");
+        let err = validate_for_report(&missing).expect_err("nothing to report on");
+        assert!(
+            format!("{err:#}").contains("no cang workspace disk at"),
+            "{err:#}"
+        );
     }
 
     fn grow_to(path: &Path) -> impl FnOnce(u64) -> Result<u64> + '_ {

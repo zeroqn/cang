@@ -109,7 +109,7 @@ fn collect_target(
 ) -> Result<CollectTarget> {
     let Some(path) = options.workspace_disk.as_deref() else {
         anyhow::bail!(
-            "cang nix gc needs --workspace-disk PATH: the /nix upper lives in the workspace image's tree, and cang no longer keeps a build disk to collect from - pass the same image the launch named, for example 'cang nix gc --workspace-disk work.raw'"
+            "cang nix gc needs --workspace-disk PATH: the /nix upper lives in the workspace image's tree, and cang no longer keeps a build disk to collect from - pass the same directory the launch named, for example 'cang nix gc --workspace-disk work'"
         );
     };
     let path = if path.is_absolute() {

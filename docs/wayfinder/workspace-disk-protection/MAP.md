@@ -178,6 +178,13 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   image, which is why the image is readable. `0750` is `0700` for any caller whose
   gid is not the mapping's. The empty-directory hole gets **no code**: it loses
   nothing and a keeper file would redefine "an empty directory is cang's to fill".
+- [Which diagnostics and refusals survive the image becoming owner-only?](tickets/05-diagnostics-and-refusals.md)
+  (2026-12-01): the dead advice is replaced by a cang-native action
+  (`cang disk resize --workspace-disk <dir>`) or the documented reclaim
+  (`podman unshare rm -rf <dir>`); a size read-out now keys on `ENOENT`/`ENOTDIR`
+  and surfaces anything else, so an unreachable image is never called missing; and
+  `workspace_grow`'s report was fixed to read the *image's* length instead of the
+  directory's 4096. `cang workspace reclaim` is ruled out.
 
 ## Not yet specified
 
@@ -207,5 +214,8 @@ Ruled out for this effort on 2026-12-01, by bob or by the destination's shape:
   cang could not write the image while the flag is set.
 - **Any claim of protection against the owner.** `podman unshare rm -rf` removes
   the protected directory; that is the documented escape hatch, not a defect.
+- **A `cang workspace reclaim` verb.** Deleting a workspace disk is the accident this
+  effort exists to prevent; `podman unshare rm -rf <dir>` stays the documented
+  escape hatch, printed by the not-btrfs refusal (ticket `05`).
 - **State-root raw disks and task rootfs snapshots.** Bob scoped the effort to the
   workspace disk; they are fog above, not tickets here.
