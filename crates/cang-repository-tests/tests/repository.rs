@@ -31,6 +31,9 @@ const SYSTEMS_NIX: &str = include_str!("../../../nix/lib/systems.nix");
 const CLANG_WILD_WRAPPER_NIX: &str = include_str!("../../../nix/lib/clang-wild-wrapper.nix");
 const FLAKE_LOCK: &str = include_str!("../../../flake.lock");
 const CANG_PREBUILT_NIX: &str = include_str!("../../../nix/pkgs/cang-prebuilt.nix");
+const SERVICE_DISCOVERY_MD: &str = include_str!("../../../docs/service-discovery.md");
+const REGISTRY_GUIDE_MD: &str = include_str!("../../../crates/cang/assets/registry-guide.md");
+const EXECUTOR_RS: &str = include_str!("../../../crates/cang/src/runtime/launch/config/model.rs");
 const TEST_YML: &str = include_str!("../../../.github/workflows/test.yml");
 const PUBLISH_RELEASE_YML: &str = include_str!("../../../.github/workflows/publish_release.yml");
 const PUBLISH_IMAGE_YML: &str = include_str!("../../../.github/workflows/publish_image.yml");
@@ -2901,6 +2904,52 @@ fn cang_binaries_link_the_official_mimalloc_global_allocator() {
         assert!(
             CANG_RUST_NIX.contains(required),
             "nix/pkgs/cang-rust.nix must name mimalloc's C sources: {required}"
+        );
+    }
+}
+
+/// The guide the daemon serves and the guide a human reads are one text: the
+/// docs copy is `assets/registry-guide.md` verbatim, so the served copy cannot
+/// drift from the published one (map ticket 08).
+#[test]
+fn service_discovery_doc_publishes_the_served_guide_verbatim() {
+    assert!(
+        SERVICE_DISCOVERY_MD.contains(REGISTRY_GUIDE_MD.trim_end()),
+        "docs/service-discovery.md must contain crates/cang/assets/registry-guide.md verbatim; \
+         the daemon serves that asset at GET /v1/guide"
+    );
+}
+
+/// The registry's own seccomp policy has to reach the package: the VM-worker
+/// default traps `accept4`, so a daemon that cannot find this file fails closed
+/// at the first accept.
+#[test]
+fn both_package_recipes_install_the_registry_seccomp_policy() {
+    for (name, source) in [
+        ("cang-rust.nix", CANG_RUST_NIX),
+        ("cang-prebuilt.nix", CANG_PREBUILT_NIX),
+    ] {
+        assert!(
+            source.contains("share/cang/seccomp/registry.json"),
+            "{name} must install the registry seccomp policy beside the other two"
+        );
+    }
+}
+
+/// The two variables the guide tells a guest to read are the two cang sets.
+#[test]
+fn the_guide_variables_are_the_ones_cang_sets() {
+    for (variable, constant) in [
+        ("CANG_REGISTRY_ADDR", "GUEST_REGISTRY_ADDR_ENV"),
+        ("CANG_REGISTRY_TOKEN", "GUEST_REGISTRY_TOKEN_ENV"),
+    ] {
+        assert!(
+            EXECUTOR_RS.contains(&format!("{constant}: &str = \"{variable}\"")),
+            "model.rs must define {constant} as {variable}"
+        );
+        assert!(
+            REGISTRY_GUIDE_MD.contains(&format!("${variable}")),
+            "the served guide must tell a client to read ${variable}"
         );
     }
 }

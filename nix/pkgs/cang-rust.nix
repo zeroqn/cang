@@ -138,6 +138,7 @@ let
         mkdir -p "$out/libexec/cang-helpers" "$out/lib/cang"
         install -Dm644 ${src}/crates/cang/assets/seccomp/default.json "$out/share/cang/seccomp/default.json"
         install -Dm644 ${src}/crates/cang/assets/seccomp/render-server.json "$out/share/cang/seccomp/render-server.json"
+        install -Dm644 ${src}/crates/cang/assets/seccomp/registry.json "$out/share/cang/seccomp/registry.json"
         ln -s ${pkgs.buildah}/bin/buildah "$out/libexec/cang-helpers/buildah"
         ln -s ${pkgs.btrfs-progs}/bin/btrfs "$out/libexec/cang-helpers/btrfs"
         ln -s ${pkgs.btrfs-progs}/bin/mkfs.btrfs "$out/libexec/cang-helpers/mkfs.btrfs"

@@ -1,0 +1,428 @@
+{
+  "main_thread": {
+    "mismatch_action": "trap",
+    "match_action": "allow",
+    "filter": [
+      {
+        "syscall": "accept"
+      },
+      {
+        "syscall": "accept4"
+      },
+      {
+        "syscall": "access"
+      },
+      {
+        "syscall": "arch_prctl"
+      },
+      {
+        "syscall": "bind"
+      },
+      {
+        "syscall": "brk"
+      },
+      {
+        "syscall": "capget"
+      },
+      {
+        "syscall": "capset"
+      },
+      {
+        "syscall": "clock_getres"
+      },
+      {
+        "syscall": "clock_gettime"
+      },
+      {
+        "syscall": "clock_nanosleep"
+      },
+      {
+        "syscall": "clone"
+      },
+      {
+        "syscall": "clone3"
+      },
+      {
+        "syscall": "close"
+      },
+      {
+        "syscall": "connect"
+      },
+      {
+        "syscall": "copy_file_range"
+      },
+      {
+        "syscall": "dup"
+      },
+      {
+        "syscall": "dup2"
+      },
+      {
+        "syscall": "dup3"
+      },
+      {
+        "syscall": "epoll_create1"
+      },
+      {
+        "syscall": "epoll_ctl"
+      },
+      {
+        "syscall": "epoll_pwait"
+      },
+      {
+        "syscall": "epoll_wait"
+      },
+      {
+        "syscall": "eventfd2"
+      },
+      {
+        "syscall": "execve"
+      },
+      {
+        "syscall": "exit"
+      },
+      {
+        "syscall": "exit_group"
+      },
+      {
+        "syscall": "faccessat2"
+      },
+      {
+        "syscall": "fallocate"
+      },
+      {
+        "syscall": "fchmod"
+      },
+      {
+        "syscall": "fchmodat"
+      },
+      {
+        "syscall": "fchownat"
+      },
+      {
+        "syscall": "fcntl"
+      },
+      {
+        "syscall": "fdatasync"
+      },
+      {
+        "syscall": "fgetxattr"
+      },
+      {
+        "syscall": "flistxattr"
+      },
+      {
+        "syscall": "flock"
+      },
+      {
+        "syscall": "fremovexattr"
+      },
+      {
+        "syscall": "fsetxattr"
+      },
+      {
+        "syscall": "fstat"
+      },
+      {
+        "syscall": "fstatfs"
+      },
+      {
+        "syscall": "fsync"
+      },
+      {
+        "syscall": "ftruncate"
+      },
+      {
+        "syscall": "futex"
+      },
+      {
+        "syscall": "getcpu"
+      },
+      {
+        "syscall": "getcwd"
+      },
+      {
+        "syscall": "getdents64"
+      },
+      {
+        "syscall": "getegid"
+      },
+      {
+        "syscall": "geteuid"
+      },
+      {
+        "syscall": "getgid"
+      },
+      {
+        "syscall": "getpeername"
+      },
+      {
+        "syscall": "getpid"
+      },
+      {
+        "syscall": "getrandom"
+      },
+      {
+        "syscall": "getrusage"
+      },
+      {
+        "syscall": "getsockname"
+      },
+      {
+        "syscall": "getsockopt"
+      },
+      {
+        "syscall": "gettid"
+      },
+      {
+        "syscall": "gettimeofday"
+      },
+      {
+        "syscall": "getuid"
+      },
+      {
+        "syscall": "ioctl"
+      },
+      {
+        "syscall": "kill"
+      },
+      {
+        "syscall": "lgetxattr"
+      },
+      {
+        "syscall": "linkat"
+      },
+      {
+        "syscall": "listen"
+      },
+      {
+        "syscall": "llistxattr"
+      },
+      {
+        "syscall": "lremovexattr"
+      },
+      {
+        "syscall": "lseek"
+      },
+      {
+        "syscall": "lsetxattr"
+      },
+      {
+        "syscall": "madvise"
+      },
+      {
+        "syscall": "membarrier"
+      },
+      {
+        "syscall": "memfd_create"
+      },
+      {
+        "syscall": "mkdir"
+      },
+      {
+        "syscall": "mkdirat"
+      },
+      {
+        "syscall": "mknodat"
+      },
+      {
+        "syscall": "mmap"
+      },
+      {
+        "syscall": "mprotect"
+      },
+      {
+        "syscall": "mremap"
+      },
+      {
+        "syscall": "munmap"
+      },
+      {
+        "syscall": "nanosleep"
+      },
+      {
+        "syscall": "newfstatat"
+      },
+      {
+        "syscall": "open"
+      },
+      {
+        "syscall": "openat"
+      },
+      {
+        "syscall": "pipe2"
+      },
+      {
+        "syscall": "poll"
+      },
+      {
+        "syscall": "ppoll"
+      },
+      {
+        "syscall": "prctl"
+      },
+      {
+        "syscall": "pread64"
+      },
+      {
+        "syscall": "preadv"
+      },
+      {
+        "syscall": "prlimit64"
+      },
+      {
+        "syscall": "pwrite64"
+      },
+      {
+        "syscall": "pwritev"
+      },
+      {
+        "syscall": "read"
+      },
+      {
+        "syscall": "readlink"
+      },
+      {
+        "syscall": "readlinkat"
+      },
+      {
+        "syscall": "readv"
+      },
+      {
+        "syscall": "recvfrom"
+      },
+      {
+        "syscall": "recvmsg"
+      },
+      {
+        "syscall": "rename"
+      },
+      {
+        "syscall": "renameat"
+      },
+      {
+        "syscall": "renameat2"
+      },
+      {
+        "syscall": "restart_syscall"
+      },
+      {
+        "syscall": "rmdir"
+      },
+      {
+        "syscall": "rseq"
+      },
+      {
+        "syscall": "rt_sigaction"
+      },
+      {
+        "syscall": "rt_sigprocmask"
+      },
+      {
+        "syscall": "rt_sigreturn"
+      },
+      {
+        "syscall": "rt_sigtimedwait"
+      },
+      {
+        "syscall": "sched_getaffinity"
+      },
+      {
+        "syscall": "sched_setaffinity"
+      },
+      {
+        "syscall": "sched_setscheduler"
+      },
+      {
+        "syscall": "sched_yield"
+      },
+      {
+        "syscall": "sendmsg"
+      },
+      {
+        "syscall": "sendto"
+      },
+      {
+        "syscall": "set_robust_list"
+      },
+      {
+        "syscall": "set_tid_address"
+      },
+      {
+        "syscall": "setpgid"
+      },
+      {
+        "syscall": "setpriority"
+      },
+      {
+        "syscall": "setresgid"
+      },
+      {
+        "syscall": "setresuid"
+      },
+      {
+        "syscall": "setsockopt"
+      },
+      {
+        "syscall": "shutdown"
+      },
+      {
+        "syscall": "sigaltstack"
+      },
+      {
+        "syscall": "signalfd4"
+      },
+      {
+        "syscall": "socket"
+      },
+      {
+        "syscall": "socketpair"
+      },
+      {
+        "syscall": "statx"
+      },
+      {
+        "syscall": "symlinkat"
+      },
+      {
+        "syscall": "sysinfo"
+      },
+      {
+        "syscall": "tgkill"
+      },
+      {
+        "syscall": "timerfd_create"
+      },
+      {
+        "syscall": "timerfd_settime"
+      },
+      {
+        "syscall": "umask"
+      },
+      {
+        "syscall": "uname"
+      },
+      {
+        "syscall": "unlink"
+      },
+      {
+        "syscall": "unlinkat"
+      },
+      {
+        "syscall": "utimensat"
+      },
+      {
+        "syscall": "wait4"
+      },
+      {
+        "syscall": "waitid"
+      },
+      {
+        "syscall": "write"
+      },
+      {
+        "syscall": "writev"
+      }
+    ]
+  }
+}

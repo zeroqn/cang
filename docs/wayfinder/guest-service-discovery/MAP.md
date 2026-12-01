@@ -135,6 +135,19 @@ Reached when all five hold, on live guests:
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [Ship the registry: contract, confinement, surface, and the five live arms](tickets/09-ship-and-docs.md):
+  **closed, shipped and run.** `cang registry serve|status|stop`, `--registry
+  auto|on|off|<url>`, the amended wire contract, `apply_registry_rules()` (Landlock
+  `All` + one `NetPort`) with its own `assets/seccomp/registry.json`, the served
+  guide plus `docs/service-discovery.md` pinned to it by a repository test, and
+  `README`. All five arms: a default launch with **no `-p`** discovered and called
+  `foo`; a second label stayed invisible; a SIGKILLed `foo` **disappeared at
+  t+25s** as observed from inside the guest; the guide served `200`/3375 bytes and
+  answered `304` when asked again; fmt, clippy `-D warnings`, `cargo deny`, 854
+  `cang` tests, 70 repository tests and `nix build .#cang` all pass. Running it
+  caught one real defect no unit test could: the daemon applied Landlock **before**
+  reading its seccomp policy and died `EACCES` on `/nix/store`, fixed by splitting
+  compile from apply. Detail: [notes/09](notes/09-implementation.md).
 - [A throwaway reference registry, and the guide derived from it](tickets/08-agent-guide.md):
   **closed, nine arms green - five inside a live guest.** A ~200-line reference
   registry + stub `foo` + guest-side `bar` ran the whole contract: discover at

@@ -654,6 +654,8 @@ fn validate_seccomp_policy_bytes(
     Ok(())
 }
 
+const REGISTRY_POLICY_OVERRIDE_ENV: &str = "CANG_REGISTRY_POLICY";
+
 pub(crate) fn compile_enforce_policy(policy_path: &Path) -> Result<CompiledEnforcePolicy> {
     let policy = fs::File::open(policy_path)
         .with_context(|| format!("failed to open seccomp policy '{}'", policy_path.display()))?;
@@ -676,6 +678,44 @@ pub(crate) fn compile_enforce_policy(policy_path: &Path) -> Result<CompiledEnfor
         policy_path: policy_path.to_path_buf(),
         main_thread,
     })
+}
+
+/// The registry daemon's policy, applied to the calling thread before it spawns
+/// anything (the filter covers the calling thread and its future children).
+///
+/// The packaged file is the daemon's *own* policy rather than the VM-worker
+/// default: see `assets/seccomp/registry.json` for why the default cannot serve
+/// a TCP server.
+/// Compile the daemon's policy **before** Landlock is applied: the filter is
+/// read from the package in `/nix/store`, which the registry ruleset deliberately
+/// does not grant once it is in force.
+pub(crate) fn compile_registry_policy() -> Result<CompiledEnforcePolicy> {
+    let policy_path = registry_policy_path()?;
+    compile_enforce_policy(&policy_path)
+}
+
+/// Install an already-compiled policy. Called after Landlock, as the VM worker
+/// does, so the two layers land in the same order everywhere in cang.
+pub(crate) fn apply_registry_policy(policy: &CompiledEnforcePolicy) -> Result<()> {
+    apply_compiled_enforce_policy(policy)
+}
+
+fn registry_policy_path() -> Result<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os(REGISTRY_POLICY_OVERRIDE_ENV)
+        .map(std::path::PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        return Ok(path);
+    }
+    std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(crate::runtime::host_tools::package_registry_seccomp_policy_path_for_exe)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot resolve the registry seccomp policy path: the packaged cang ships share/cang/seccomp/registry.json beside its binary, and a source build has to name one with CANG_REGISTRY_POLICY=<policy.json>"
+            )
+        })
 }
 
 pub(crate) fn apply_compiled_enforce_policy(policy: &CompiledEnforcePolicy) -> Result<()> {
@@ -1190,6 +1230,46 @@ mod tests {
         let filters = seccompiler::compile_from_json(Cursor::new(policy), arch)
             .expect("render-server seccomp policy should compile");
         assert!(filters.contains_key("main_thread"));
+    }
+
+    /// The registry daemon's own policy, and the reason it is not the default:
+    /// a TCP server's first accept is `accept4`, which the VM-worker default
+    /// does not list, and an unlisted syscall under `mismatch_action: "trap"` is
+    /// an immediate `SIGSYS`.
+    #[test]
+    fn packaged_registry_seccomp_policy_compiles_and_covers_a_tcp_server() {
+        let path = Path::new("assets").join("seccomp").join("registry.json");
+        compile_enforce_policy(&path).expect("registry policy compiles");
+        let text = fs::read_to_string(&path).expect("registry policy readable");
+        let policy: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let names: Vec<&str> = policy["main_thread"]["filter"]
+            .as_array()
+            .expect("filter array")
+            .iter()
+            .filter_map(|entry| entry["syscall"].as_str())
+            .collect();
+        for syscall in [
+            "accept4",
+            "bind",
+            "listen",
+            "getsockname",
+            "epoll_wait",
+            "epoll_pwait",
+            "ppoll",
+            "mremap",
+            "pipe2",
+            "prlimit64",
+            "readv",
+            "writev",
+            "clone",
+            "socketpair",
+            "shutdown",
+        ] {
+            assert!(
+                names.contains(&syscall),
+                "the registry policy must list {syscall}: the daemon is a TCP server"
+            );
+        }
     }
 
     #[test]

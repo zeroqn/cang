@@ -163,6 +163,22 @@ pub fn entrypoint() -> ExitCode {
                 }
             }
         }
+        CliAction::Registry {
+            command,
+            log_settings,
+        } => {
+            if let Err(err) = logging::init_tracing(&log_settings) {
+                eprintln!("cang: {err:#}");
+                return ExitCode::from(1);
+            }
+            match runtime::run_registry_command(command) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("cang: {err:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         CliAction::Attach {
             task_id,
             force,

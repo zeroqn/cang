@@ -59,6 +59,11 @@ pub(super) const GUEST_PROFILE_ENV: &str = "CANG_GUEST_PROFILE";
 pub(super) const GUEST_DEBUG_ENV: &str = "CANG_GUEST_DEBUG";
 pub(super) const NIX_ALLOCATOR_ENV: &str = "CANG_NIX_ALLOCATOR";
 pub(super) const GUEST_USE_PASST_ENV: &str = "CANG_USE_PASST";
+/// The registry a guest may discover services through, and the token that
+/// proves which label it is (tickets 06-07). Set only when a registry is
+/// actually running; absent means "no registry", never a default address.
+pub(crate) const GUEST_REGISTRY_ADDR_ENV: &str = "CANG_REGISTRY_ADDR";
+pub(crate) const GUEST_REGISTRY_TOKEN_ENV: &str = "CANG_REGISTRY_TOKEN";
 pub(super) const GUEST_GPU_DRM_ENV: &str = "CANG_GPU_DRM";
 pub(super) const GUEST_WAYLAND_ENV: &str = "CANG_WAYLAND";
 pub(super) const GUEST_WAYPIPE_PORT_ENV: &str = "CANG_WAYPIPE_PORT";

@@ -835,6 +835,64 @@ pub(crate) fn apply_render_server_rules() -> Result<()> {
     Ok(())
 }
 
+/// Landlock for the registry daemon: one bind on its own port, and a writable
+/// status directory, nothing else.
+///
+/// Ticket 04 settled this shape, and it is deliberately *not* the render
+/// server's rule set:
+///
+/// - `AccessNet::BindTcp` is **handled**, with exactly one `NetPort` rule for the
+///   configured port, so an accidental second listener is a refusal. `ConnectTcp`
+///   is not handled - landlock has no outbound allowlist in any mode
+///   (`ConnectTcpPolicy::UnrestrictedByDesign`), and the daemon never dials out.
+/// - `AccessFs::from_all(ABI::V5)` is requested with `CompatLevel::HardRequirement`,
+///   so a kernel without ABI V5 refuses to start the daemon rather than silently
+///   running it unconfined. That is the fail-closed default cang uses elsewhere.
+///
+/// The caller must apply this **before** spawning the accept loop: both landlock
+/// and the sibling seccomp filter cover the calling thread and its future
+/// children only, and landlock `all`/`relax` bail on an unexpected retained fd, so
+/// nothing may be open across the call.
+pub(crate) fn apply_registry_rules(port: u16, status_dir: &std::path::Path) -> Result<()> {
+    let fs_access = AccessFs::from_all(ABI::V5);
+    let mut ruleset = Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(fs_access)?
+        .handle_access(AccessNet::BindTcp)?
+        .create()?;
+
+    let read_execute = make_bitflags!(AccessFs::{Execute | ReadFile | ReadDir});
+    let writable = make_bitflags!(AccessFs::{
+        ReadFile | WriteFile | ReadDir | Execute | Truncate | MakeReg | MakeDir
+        | RemoveFile | RemoveDir
+    });
+    for (path, access) in [
+        // The daemon writes and removes its own status file and secret here.
+        (status_dir.to_path_buf(), writable),
+        (
+            PathBuf::from("/proc"),
+            make_bitflags!(AccessFs::{ReadFile | ReadDir}),
+        ),
+        (
+            PathBuf::from("/dev"),
+            make_bitflags!(AccessFs::{ReadFile | ReadDir}),
+        ),
+    ] {
+        let path_fd = PathFd::new(&path)
+            .with_context(|| format!("failed to open Landlock rule {}", path.display()))?;
+        ruleset = ruleset.add_rule(PathBeneath::new(path_fd, access))?;
+    }
+    let _ = read_execute;
+    ruleset = ruleset.add_rule(NetPort::new(port, AccessNet::BindTcp))?;
+
+    let status = ruleset.restrict_self()?;
+    if status.ruleset != RulesetStatus::FullyEnforced || !status.no_new_privs {
+        bail!("registry Landlock was not fully enforced: {status:?}");
+    }
+    tracing::debug!(?status, "registry Landlock restriction status");
+    Ok(())
+}
+
 /// The render-server landlock rule set.
 ///
 /// Landlock `PathBeneath` rules are tied to the filesystem of the path, so a

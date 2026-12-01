@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+use crate::runtime::registry::RegistrySettings;
+use crate::runtime::registry::server::AuthMode;
 use crate::task_rootfs::TaskRootfsBackend;
 
 const APP_DIR_NAME: &str = "cang";
@@ -12,6 +15,12 @@ const TASK_ROOTFS_CONFIG_SECTION: &str = "task-rootfs";
 const TASK_ROOTFS_BACKEND_KEY: &str = "backend";
 const ROOT_CONFIG_SECTION: &str = "root";
 const ROOT_BLOCK_KEY: &str = "block";
+const REGISTRY_CONFIG_SECTION: &str = "registry";
+const REGISTRY_BIND_KEY: &str = "bind";
+const REGISTRY_PORT_KEY: &str = "port";
+const REGISTRY_TTL_KEY: &str = "ttl";
+const REGISTRY_AUTH_KEY: &str = "auth";
+const REGISTRY_SECRET_KEY: &str = "secret";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CangConfig {
@@ -20,6 +29,11 @@ pub(crate) struct CangConfig {
     state_location_override: Option<PathBuf>,
     task_rootfs_backend: Option<TaskRootfsBackend>,
     root_block: Option<bool>,
+    registry_bind: Option<IpAddr>,
+    registry_port: Option<u16>,
+    registry_ttl: Option<i64>,
+    registry_auth: Option<AuthMode>,
+    registry_secret: Option<String>,
 }
 
 impl CangConfig {
@@ -46,6 +60,17 @@ impl CangConfig {
         self.root_block
     }
 
+    /// The `[registry]` table, resolved against the settled defaults.
+    pub(crate) fn registry_settings(&self) -> Result<RegistrySettings> {
+        RegistrySettings::new(
+            self.registry_bind,
+            self.registry_port,
+            self.registry_ttl,
+            self.registry_auth,
+            self.registry_secret.clone(),
+        )
+    }
+
     fn missing(path: PathBuf) -> Self {
         Self {
             path,
@@ -53,6 +78,11 @@ impl CangConfig {
             state_location_override: None,
             task_rootfs_backend: None,
             root_block: None,
+            registry_bind: None,
+            registry_port: None,
+            registry_ttl: None,
+            registry_auth: None,
+            registry_secret: None,
         }
     }
 }
@@ -62,6 +92,11 @@ struct ParsedConfig {
     state_location_override: Option<PathBuf>,
     task_rootfs_backend: Option<TaskRootfsBackend>,
     root_block: Option<bool>,
+    registry_bind: Option<IpAddr>,
+    registry_port: Option<u16>,
+    registry_ttl: Option<i64>,
+    registry_auth: Option<AuthMode>,
+    registry_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +104,7 @@ enum Section {
     State,
     TaskRootfs,
     Root,
+    Registry,
     Unknown,
 }
 
@@ -109,6 +145,11 @@ fn read_config_from_path(config_path: &Path) -> Result<CangConfig> {
         state_location_override: parsed.state_location_override,
         task_rootfs_backend: parsed.task_rootfs_backend,
         root_block: parsed.root_block,
+        registry_bind: parsed.registry_bind,
+        registry_port: parsed.registry_port,
+        registry_ttl: parsed.registry_ttl,
+        registry_auth: parsed.registry_auth,
+        registry_secret: parsed.registry_secret,
     })
 }
 
@@ -127,6 +168,7 @@ fn parse_config(contents: &str) -> Result<ParsedConfig> {
                 STATE_CONFIG_SECTION => Section::State,
                 TASK_ROOTFS_CONFIG_SECTION => Section::TaskRootfs,
                 ROOT_CONFIG_SECTION => Section::Root,
+                REGISTRY_CONFIG_SECTION => Section::Registry,
                 _ => Section::Unknown,
             };
             continue;
@@ -144,6 +186,47 @@ fn parse_config(contents: &str) -> Result<ParsedConfig> {
             Section::TaskRootfs if key == TASK_ROOTFS_BACKEND_KEY => {
                 parsed.task_rootfs_backend = Some(parse_task_rootfs_backend_value(value.trim())?);
             }
+            Section::Registry => match key {
+                REGISTRY_BIND_KEY => {
+                    let value = parse_double_quoted_string(value.trim()).ok_or_else(|| {
+                        anyhow!("[registry].bind must be a double-quoted IP address")
+                    })?;
+                    parsed.registry_bind = Some(value.parse::<IpAddr>().map_err(|_| {
+                        anyhow!("[registry].bind must be an IP address, for example \"127.0.0.1\"")
+                    })?);
+                }
+                REGISTRY_PORT_KEY => {
+                    parsed.registry_port = Some(parse_u16_value(
+                        value.trim(),
+                        REGISTRY_CONFIG_SECTION,
+                        REGISTRY_PORT_KEY,
+                    )?);
+                }
+                REGISTRY_TTL_KEY => {
+                    parsed.registry_ttl = Some(parse_i64_value(
+                        value.trim(),
+                        REGISTRY_CONFIG_SECTION,
+                        REGISTRY_TTL_KEY,
+                    )?);
+                }
+                REGISTRY_AUTH_KEY => {
+                    let value = parse_double_quoted_string(value.trim()).ok_or_else(|| {
+                        anyhow!(
+                            "[registry].auth must be a double-quoted string: \"token\" or \"none\""
+                        )
+                    })?;
+                    parsed.registry_auth = Some(AuthMode::parse(value).ok_or_else(|| {
+                        anyhow!("[registry].auth must be \"token\" or \"none\", not \"{value}\"")
+                    })?);
+                }
+                REGISTRY_SECRET_KEY => {
+                    let value = parse_double_quoted_string(value.trim()).ok_or_else(|| {
+                        anyhow!("[registry].secret must be a double-quoted string")
+                    })?;
+                    parsed.registry_secret = Some(value.to_owned());
+                }
+                _ => {}
+            },
             Section::Root if key == ROOT_BLOCK_KEY => {
                 parsed.root_block = Some(parse_bool_value(
                     value.trim(),
@@ -185,6 +268,18 @@ fn parse_bool_value(value: &str, section: &str, key: &str) -> Result<bool> {
         "false" => Ok(false),
         _ => Err(anyhow!("[{section}].{key} must be true or false")),
     }
+}
+
+fn parse_u16_value(value: &str, section: &str, key: &str) -> Result<u16> {
+    value
+        .parse::<u16>()
+        .map_err(|_| anyhow!("[{section}].{key} must be a number between 0 and 65535"))
+}
+
+fn parse_i64_value(value: &str, section: &str, key: &str) -> Result<i64> {
+    value
+        .parse::<i64>()
+        .map_err(|_| anyhow!("[{section}].{key} must be a whole number"))
 }
 
 fn parse_double_quoted_string(value: &str) -> Option<&str> {

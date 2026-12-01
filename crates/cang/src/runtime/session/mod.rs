@@ -252,6 +252,11 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
     // boots the maintenance VM the same way `cang disk ...` does, and it must boot
     // the image and guest-init this launch would boot.
     let maintenance_options = options.disk_maintenance_options();
+    let registry_settings = crate::config::state::read_config(
+        env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).as_deref(),
+        env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )?
+    .registry_settings()?;
     let plan =
         profiler.measure_result("launch_plan_build", || LaunchPlan::from_env(options, cwd))?;
     // A `--gpu=drm` launch needs its render server, its sandbox policy and a loader
@@ -763,6 +768,25 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             disks: launch_disks,
                             extra_env: {
                                 let mut env = extra_env;
+                                if let Some((addr, token)) =
+                                    crate::runtime::registry::resolve_for_launch(
+                                        &plan.registry,
+                                        &registry_settings,
+                                        plan.state_layout.app_dir(),
+                                        &plan.hostname,
+                                    )?
+                                {
+                                    env.push((
+                                        crate::runtime::launch::config::GUEST_REGISTRY_ADDR_ENV
+                                            .to_owned(),
+                                        addr,
+                                    ));
+                                    env.push((
+                                        crate::runtime::launch::config::GUEST_REGISTRY_TOKEN_ENV
+                                            .to_owned(),
+                                        token,
+                                    ));
+                                }
                                 env.extend(terminal_env::host_terminal_env_pairs());
                                 if let Some(pair) =
                                     attach_profile::guest_env_pair_from_process_env()
@@ -1259,6 +1283,7 @@ mod tests {
             workspace: None,
             waypipe: None,
             publish: Vec::new(),
+            registry: None,
             volumes: Vec::new(),
             guest_command: Vec::new(),
         }

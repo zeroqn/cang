@@ -11,6 +11,9 @@ const HELPER_BINARY_DIR_ENV: &str = "CANG_HELPER_BINARY_DIR";
 const HELPER_BINARY_DIR: &str = "libexec/cang-helpers";
 const DEFAULT_SECCOMP_POLICY: &str = "share/cang/seccomp/default.json";
 const RENDER_SERVER_SECCOMP_POLICY: &str = "share/cang/seccomp/render-server.json";
+/// The registry daemon's own policy: the VM-worker default traps `accept4` and
+/// would `SIGSYS` the first accept, so the daemon ships a second file.
+const REGISTRY_SECCOMP_POLICY: &str = "share/cang/seccomp/registry.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeTool {
@@ -110,6 +113,10 @@ pub(crate) fn package_default_seccomp_policy_path_for_exe(exe: &Path) -> Option<
 
 pub(crate) fn package_render_server_seccomp_policy_path_for_exe(exe: &Path) -> Option<PathBuf> {
     package_root_from_exe(exe).map(|root| root.join(RENDER_SERVER_SECCOMP_POLICY))
+}
+
+pub(crate) fn package_registry_seccomp_policy_path_for_exe(exe: &Path) -> Option<PathBuf> {
+    package_root_from_exe(exe).map(|root| root.join(REGISTRY_SECCOMP_POLICY))
 }
 
 pub(crate) fn package_root_from_exe(exe: &Path) -> Option<PathBuf> {

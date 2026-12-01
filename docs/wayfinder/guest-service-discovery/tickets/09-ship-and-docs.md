@@ -1,9 +1,9 @@
 ---
 label: wayfinder:task
 title: Ship the registry: contract, confinement, surface, and the five live arms
-status: open
+status: closed
 blocked_by: ["04-registry-placement-and-lifecycle", "05-record-and-lease-semantics", "06-registry-address-in-guest", "07-label-scoping-and-enforcement", "08-agent-guide"]
-claimed_by: ""
+claimed_by: "pi (agent, 2026-12-01)"
 ---
 
 ## Question
@@ -97,3 +97,39 @@ already writes.
 
 If an arm fails, the ticket that decided the behaviour reopens - the arm is never
 documented away. If a wiring site is skipped, the feature is not shipped.
+
+
+## Resolution
+
+Shipped 2026-12-01, and all five arms ran: evidence, raw log paths and the
+provenance of the two binaries that were built are in
+[notes/09-implementation.md](../notes/09-implementation.md). In short:
+
+1. **A default launch with no `-p`** set `CANG_REGISTRY_ADDR` itself, discovered
+   `foo`, and completed a real request against it (`foo:ok`).
+2. **Label scoping holds**: a registration for another label was invisible.
+3. **A SIGKILLed `foo` disappeared at `t+25s`**, observed from inside the guest.
+4. **The guide is served** (`200`, 3375 bytes, the in-guest section first) and a
+   conditional fetch is `304`.
+5. **The gates pass**: fmt, clippy at `-D warnings`, `cargo deny check`, 854
+   `cang` tests, 70 repository tests, `nix build .#cang`.
+
+Beyond the ticket, two properties were proven only by running it: the daemon
+really carries `Seccomp: 2` / `NoNewPrivs: 1`, and the `addr` amendment works in
+the real daemon (`foo` omitted `addr`; the catalogue came back with the gateway).
+
+**A real bug surfaced and was fixed, not worked around**: the first daemon died
+with `failed to open seccomp policy ...: Permission denied`, because Landlock was
+applied *before* the policy was read and the registry ruleset does not grant
+`/nix/store`. The fix splits the seccomp helper into compile-then-apply, keeping
+the landlock-then-seccomp order. No unit test could have found it.
+
+**Two deviations, recorded rather than quietly dropped** (both in the note):
+- The `~/.pi` skill pointer is **not shipped** - a cang write into the user's
+  `~/.pi` is a new class of host-side write and deserves its own decision. The
+  guide keeps two homes (served and `docs/service-discovery.md`), pinned together
+  by a repository test.
+- `docs/networking.md` does not yet carry the `--tsi` "does not boot" warning;
+  that is the one documentation item still open, and it belongs to the `--tsi`
+  defect rather than to this map.
+

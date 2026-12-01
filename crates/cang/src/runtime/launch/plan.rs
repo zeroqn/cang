@@ -68,6 +68,8 @@ pub(crate) struct LaunchPlan {
     /// Whether this launch asks the guest for a sched_ext scheduler (`--scx`).
     /// The guest starts one by default; only `--scx=off` changes its environment.
     pub(crate) scx_enabled: bool,
+    /// `--registry`: what this launch may do about the service registry.
+    pub(crate) registry: crate::runtime::registry::RegistryMode,
     pub(crate) waypipe: bool,
     pub(crate) waypipe_socket: Option<PathBuf>,
     pub(crate) new_perms: GuestPermissions,
@@ -200,6 +202,7 @@ impl LaunchPlan {
             negative_entry_millis: options.negative_entry_millis,
             wayland: options.wayland,
             scx_enabled: options.scx_enabled,
+            registry: crate::runtime::registry::RegistryMode::parse(options.registry.as_deref())?,
             waypipe,
             waypipe_socket,
             new_perms: options.new_perms,
@@ -600,6 +603,7 @@ mod tests {
             negative_entry_millis: None,
             wayland: false,
             scx_enabled: true,
+            registry: None,
             workspace: None,
             waypipe: None,
             publish: Vec::new(),

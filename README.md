@@ -622,6 +622,27 @@ it served when the VM stops, for measuring a workload without a guest-side trace
 
 ---
 
+## Service registry
+
+A service running outside a guest can register itself with a host-side registry
+and name the guest that may see it; an app inside that guest discovers it with one
+HTTP request and dials it directly. No sidecar runs in the guest.
+
+```bash
+cang registry serve        # foreground daemon, loopback only, port 47311 by default
+cang registry status       # pid, bind, and the address guests use
+cang registry stop
+cang -- bash               # --registry auto (the default) hands over an address if one is running
+```
+
+`cang --registry on -- ...` refuses to boot when no registry answers;
+`--registry off` never hands one over. The daemon's lease table is in memory, so a
+registration lives only while something renews it (30s TTL, renewed by
+re-registering) and a restart is a clean slate.
+
+Details, the wire contract, and the guide the daemon serves at `GET /v1/guide`:
+[docs/service-discovery.md](docs/service-discovery.md).
+
 ## State root and config
 
 Default state root:

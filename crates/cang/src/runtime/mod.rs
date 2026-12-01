@@ -4,7 +4,7 @@
 //! - `session` owns the host-side launch workflow and helper process supervision.
 //! - `vm` owns libkrun, prepared-root, and VM network mechanics.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -14,12 +14,14 @@ use crate::runtime::seccomp::SeccompCommand;
 use crate::runtime::session::rootfs::image_source::ImageCacheCommand;
 use crate::runtime::session::task_control::TaskControlCommand;
 
+pub(crate) mod digest;
 pub(crate) mod fork_child;
 pub(crate) mod host_tools;
 pub(crate) mod landlock;
 pub(crate) mod launch;
 pub(crate) mod maintenance;
 pub(crate) mod publish;
+pub(crate) mod registry;
 pub(crate) mod seccomp;
 pub(crate) mod session;
 pub(crate) mod vm;
@@ -36,6 +38,40 @@ impl RuntimeProfileScope {
 
     pub(crate) fn started_at(self) -> Instant {
         self.started_at
+    }
+}
+
+/// `cang registry ...`: resolve the state layout and the `[registry]` table, then
+/// hand off to the daemon module.
+pub(crate) fn run_registry_command(command: crate::cli::RegistryCommand) -> Result<()> {
+    use crate::cli::RegistryCommand;
+
+    let cwd = std::env::current_dir().context("failed to read the current directory")?;
+    let config = crate::config::state::read_config(
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+    )?;
+    let layout = crate::state::resolve_state_layout_from_parts(
+        &cwd,
+        std::env::var_os("XDG_STATE_HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .as_deref(),
+        config.state_location_override(),
+    )?;
+    let settings = config.registry_settings()?;
+    let app_dir = layout.app_dir();
+
+    match command {
+        RegistryCommand::Serve => registry::serve(&settings, app_dir),
+        RegistryCommand::Status => registry::status(app_dir),
+        RegistryCommand::Stop => registry::stop(app_dir),
     }
 }
 

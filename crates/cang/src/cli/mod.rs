@@ -371,6 +371,14 @@ pub(crate) struct Cli {
     waypipe: Option<Option<PathBuf>>,
 
     #[arg(
+        long = "registry",
+        value_name = "MODE",
+        help = "Hand the guest a service registry: auto (default), on, off, or a URL",
+        long_help = "Hand the guest a service registry address and token. 'auto' (the default) starts a registry if none is running - best effort: if it cannot start, the launch continues without one and says so once. 'on' starts one if needed and verifies it answers before the guest boots, failing the launch otherwise. 'off' never hands over an address. A URL (http://host:port) overrides the address handed over. The flag never reconfigures or stops a running registry."
+    )]
+    registry: Option<String>,
+
+    #[arg(
         short = 'p',
         long = "publish",
         value_name = "SPEC",
@@ -454,6 +462,15 @@ pub(crate) enum CliCommand {
 
     #[command(name = "ps", about = "List active cang task VMs across workspaces")]
     Ps,
+
+    #[command(
+        name = "registry",
+        about = "Run and inspect the host-side service registry guests discover services through"
+    )]
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommand,
+    },
 
     #[command(name = "exec", about = "Run a command in an active cang task VM")]
     Exec {
@@ -655,6 +672,25 @@ pub(crate) enum NixCommand {
     },
 }
 
+/// `cang registry`: the host-side service registry (tickets 04-08).
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub(crate) enum RegistryCommand {
+    #[command(
+        name = "serve",
+        about = "Run the registry daemon in the foreground until interrupted"
+    )]
+    Serve,
+
+    #[command(
+        name = "status",
+        about = "Report the registry and the address guests use"
+    )]
+    Status,
+
+    #[command(name = "stop", about = "Stop a running registry daemon")]
+    Stop,
+}
+
 /// The host's view of one workspace image: up (`serve`), down (`stop`), or
 /// reported (`status`).
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
@@ -764,6 +800,10 @@ pub(crate) enum CliAction {
     Ps {
         log_settings: LogSettings,
     },
+    Registry {
+        command: RegistryCommand,
+        log_settings: LogSettings,
+    },
     Exec {
         task_id: String,
         command: Vec<String>,
@@ -820,6 +860,10 @@ impl Cli {
                     log_settings: LogSettings::from_process_env(self.log_level, self.debug),
                 },
                 CliCommand::Ps => CliAction::Ps {
+                    log_settings: LogSettings::from_process_env(self.log_level, self.debug),
+                },
+                CliCommand::Registry { command } => CliAction::Registry {
+                    command,
                     log_settings: LogSettings::from_process_env(self.log_level, self.debug),
                 },
                 CliCommand::Exec { task_id, command } => CliAction::Exec {
@@ -1034,6 +1078,7 @@ impl Cli {
             workspace: self.workspace,
             waypipe: self.waypipe,
             publish: self.publish,
+            registry: self.registry,
             volumes: self.volumes,
             guest_command: self.guest_command,
         })
@@ -1101,6 +1146,9 @@ pub(crate) struct RuntimeOptions {
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) waypipe: Option<Option<PathBuf>>,
     pub(crate) publish: Vec<String>,
+    /// `--registry MODE`: auto (default), on, off, or a URL. Parsed where the
+    /// launch's state root and hostname are known.
+    pub(crate) registry: Option<String>,
     pub(crate) volumes: Vec<VolumeSpec>,
     pub(crate) guest_command: Vec<String>,
 }
