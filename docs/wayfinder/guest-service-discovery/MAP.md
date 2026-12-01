@@ -77,13 +77,17 @@ Reached when all five hold, on live guests:
   `cang-cli-flag-surface-migration` (a new CLI surface and its five wiring
   layers), `cang-wayfinder-corpus-work` (this corpus).
 - **Starting facts (verified 2026-12-01, `bcaecc2c`, this worktree):**
-  - **The registry's address must be a host address, and the guest's view of it
-    is `169.254.1.2`.** pasta runs with `--no-map-gw` and `--map-guest-addr
-    169.254.1.2`; passt omits `--no-map-gw`, so the gateway default (translate
-    the host's default-route gateway to host loopback) is *on* in the default
-    mode - untested, and the only host-loopback path the tree has
-    (`runtime/vm/network/plan.rs:36-92`, `network/addresses.rs:3`; `passt(1)`
-    `--map-host-loopback` / `--map-guest-addr` semantics).
+  - **The address contract is measured, not inferred**
+    ([03](tickets/03-reachability-contract.md), two boots 2026-12-01). A host
+    listener on `0.0.0.0:PORT` answers from a default-mode guest at
+    `169.254.1.2:PORT` and `host.containers.internal:PORT`. A `127.0.0.1`-only
+    listener does **not** answer at `169.254.1.2`, but **does** answer at the
+    host's default-route gateway address: passt's `--map-host-loopback` default,
+    live because default mode omits `--no-map-gw`
+    (`runtime/vm/network/plan.rs:74-92`; `network/addresses.rs:3`). `169.254.1.1`
+    is a DNS forwarder and nothing else (port 18081 timed out), and the guest's
+    own address *is* the host's LAN address, so the host cannot be reached from
+    inside by that address at all.
   - **The guest's DNS is not ours.** `--dns-forward 169.254.1.1` forwards 53/853
     to the *host's* nameservers, and the guest's `/etc/resolv.conf` is normalized
     to that address (`plan.rs:13`; `cang-guest-init/.../components/net/dns.rs:4`).
@@ -121,6 +125,23 @@ Reached when all five hold, on live guests:
 ## Decisions so far
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
+
+- [Prove the reachability contract on a live guest](tickets/03-reachability-contract.md):
+  **closed, the assumption holds on two boots.** A `0.0.0.0` host listener is
+  reachable from a default-mode guest at `169.254.1.2:PORT` and
+  `host.containers.internal:PORT` (`rc=0`, body naming the bind); a
+  `127.0.0.1`-only listener is refused at `169.254.1.2` (`rc=7`) yet **reachable
+  at the host's default-route gateway** (`10.16.1.17:PORT`, `rc=0`), which
+  confirms passt's `--map-host-loopback` default is live in default mode. The
+  guest's own address is the host's LAN address (`/proc/net/fib_trie`), so the
+  host is unreachable from inside by that address; `169.254.1.1` is DNS-only
+  (`rc=28` on port 18081). Consequence for the map: the host-registry design
+  stands with no sidecar and no cang network change, and
+  [06](tickets/06-registry-address-in-guest.md) must choose between a stable
+  `169.254.1.2` address and a network-dependent gateway address. **`--tsi` could
+  not be measured: it does not boot at HEAD** (`failed to open loopback
+  configuration socket: No such device`), recorded as a separate defect. Detail:
+  [notes/03](notes/03-reachability-contract.md).
 
 - [What CNCF already solved here, and what not to adopt](tickets/01-cncf-prior-art.md):
   **copy three patterns, adopt no project.** etcd's three-way lease (grant /
@@ -193,5 +214,9 @@ Reached when all five hold, on live guests:
 - **Consul.** BUSL-1.1 since 1.17 (IBM); unvendorable regardless of fit.
 - **mDNS/avahi/gossip discovery.** No shared datagram segment across the VM
   boundary.
+- **`--tsi` as a registry transport.** It cannot be evaluated: the mode does not
+  boot at HEAD (`failed to open loopback configuration socket: No such device`,
+  [03](tickets/03-reachability-contract.md)), and pasta passes `--no-map-gw`
+  there anyway. A mode that cannot boot is a defect for another effort.
 - **Windows or macOS hosts.** cang's runtime here is Linux/libkrun.
 

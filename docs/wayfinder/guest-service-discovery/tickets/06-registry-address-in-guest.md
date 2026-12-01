@@ -27,10 +27,16 @@ with its wiring sites named:
 3. **Nothing at all** - a documented fixed default (`host.containers.internal`
    plus a constant port), so `bar` needs no handoff. Cheapest; collides with
    anything else that wants that port.
-4. **The Pulse-bridge shape** if [03](03-reachability-contract.md) says a
-   loopback bind is required: a per-task guest->host hop where the host dials
-   `127.0.0.1` (`launcher.rs:922-937`). Most secure, most new machinery, and it
-   makes the registry unreachable from anything but a launch cang knows about.
+4. **The Pulse-bridge shape**, if a loopback bind is required for security: a
+   per-task guest->host hop where the host dials `127.0.0.1`
+   (`launcher.rs:922-937`). Most secure, most new machinery, and it makes the
+   registry unreachable from anything but a launch cang knows about.
+5. **A loopback-only bind reached through the host's default-route gateway** -
+   measured in [03](03-reachability-contract.md): `127.0.0.1:PORT` is refused at
+   `169.254.1.2` but answers at the host's gateway address (`10.16.1.17:PORT` on
+   the probe host). The safest bind of all, at the cost of a URL that changes
+   with the host's network, so cang must compute it per launch and hand it to the
+   guest - and no constant can carry it.
 
 Settle in the same breath:
 
