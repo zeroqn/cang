@@ -171,6 +171,13 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   true` launch created `work` and its image owned by `165536:165536`, and `rm -rf`
   of the root exited **1**; the control (a `mkfs` that fails) leaves an empty,
   removable directory - `02`'s hole, measured (`notes/03`).
+- [Which modes do the image directory and file take, and does the empty-directory hole need code?](tickets/02-directory-and-file-modes.md)
+  (2026-12-01): directory `0755`, image `0644` set explicitly. Measured (`notes/04`):
+  the protection is the directory's write bit, so the mode only decides what the
+  caller can read - and at `0755`/`0600` `blkid` answers "empty" for a healthy
+  image, which is why the image is readable. `0750` is `0700` for any caller whose
+  gid is not the mapping's. The empty-directory hole gets **no code**: it loses
+  nothing and a keeper file would redefine "an empty directory is cang's to fill".
 
 ## Not yet specified
 

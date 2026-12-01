@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::raw_btrfs::{
@@ -31,10 +31,21 @@ pub const DEFAULT_SIZE_HINT: &str = "64G";
 /// `rm -rf` of the tree above it stops at that directory and the image survives
 /// (`docs/wayfinder/workspace-disk-protection`).
 pub const IMAGE_FILE_NAME: &str = "workspace.raw";
-/// The mode the directory is created with. Readable and traversable by its owner
-/// only for writing: `rm` of an entry inside needs the write bit, which the caller
-/// no longer has, while `stat` and `ls` keep working for diagnostics.
+/// The mode the directory is created with.
+///
+/// Readable and traversable, but not writable, by anyone but its owner: `rm` of an
+/// entry inside needs the write bit, which the caller no longer has, while `stat`,
+/// `ls` and `blkid` keep working, so every read-out cang prints can stay a plain
+/// read. `0700` would protect exactly as well and hide all of it - the trade is
+/// measured in `docs/wayfinder/workspace-disk-protection/notes/04`: `0750` is `0700`
+/// for any caller whose gid is not the mapping's, and an unreadable image makes
+/// `blkid` answer "empty" for a healthy one.
 const UNIT_DIR_MODE: u32 = 0o755;
+
+/// The mode the image is created with, set explicitly so the caller's `umask`
+/// cannot change what the file behaves like: a `077` umask would otherwise leave it
+/// `0600`, and `blkid` would then report no filesystem for a good image.
+const IMAGE_FILE_MODE: u32 = 0o644;
 /// A `RawDiskSpec` for the diagnostics only: the workspace disk has no state-root
 /// file name (its path is user-supplied), and its size comes from the flag.
 const SPEC: RawDiskSpec = RawDiskSpec {
@@ -301,8 +312,22 @@ pub fn prepare_with_runner(
         )
     })?;
     drop(file);
+    fs::set_permissions(&image, fs::Permissions::from_mode(IMAGE_FILE_MODE)).with_context(
+        || {
+            format!(
+                "failed to set the mode of cang workspace disk '{}' to {:o}",
+                image.display(),
+                IMAGE_FILE_MODE
+            )
+        },
+    )?;
 
     if let Err(err) = runner.mkfs_btrfs(&image, LABEL, &SPEC) {
+        // A failed format removes the image and leaves the directory behind, empty -
+        // and an empty directory is removable by the caller, because `rmdir` needs
+        // only write on its parent. That window is deliberate and costs nothing: an
+        // empty directory holds no image, and the next launch fills it (see
+        // `prepare_unit_dir`). Nothing keeps a keeper file for it.
         let _ = fs::remove_file(&image);
         return Err(err).with_context(|| {
             format!(
@@ -830,6 +855,29 @@ mod tests {
             .expect_err("a symlink is refused");
 
         assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+    }
+
+    #[test]
+    fn the_directory_and_the_image_get_the_modes_the_decisions_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let unit = temp.path().join("work");
+        let disk = prepare_with_runner(&unit, request(1024), &FakeRunner::default())
+            .expect("image should be created");
+
+        let dir_mode = fs::metadata(&unit).expect("directory").permissions().mode() & 0o777;
+        let image_mode = fs::metadata(&disk.path)
+            .expect("image")
+            .permissions()
+            .mode()
+            & 0o777;
+        // 0755 keeps the caller able to read out the size and probe the filesystem;
+        // 0644 is set explicitly so a stray umask cannot turn `blkid` into a liar.
+        assert_eq!(dir_mode, UNIT_DIR_MODE);
+        assert_eq!(image_mode, IMAGE_FILE_MODE);
+        assert_eq!(UNIT_DIR_MODE, 0o755);
+        assert_eq!(IMAGE_FILE_MODE, 0o644);
     }
 
     #[test]
