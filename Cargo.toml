@@ -8,6 +8,7 @@ members = [
   "crates/cang-attach-protocol",
   "crates/cang-exec-protocol",
   "crates/cang-rootfs",
+  "crates/cang-workspace-disk",
   "crates/cang-repository-tests",
 ]
 default-members = [
@@ -19,6 +20,7 @@ default-members = [
   "crates/cang-attach-protocol",
   "crates/cang-exec-protocol",
   "crates/cang-rootfs",
+  "crates/cang-workspace-disk",
   "crates/cang-repository-tests",
 ]
 resolver = "3"
@@ -55,6 +57,7 @@ cang-attach-protocol = { path = "crates/cang-attach-protocol" }
 cang-libkrun = { path = "crates/cang-libkrun" }
 cang-exec-protocol = { path = "crates/cang-exec-protocol" }
 cang-rootfs = { path = "crates/cang-rootfs" }
+cang-workspace-disk = { path = "crates/cang-workspace-disk" }
 seccompiler = { version = "0.5", features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

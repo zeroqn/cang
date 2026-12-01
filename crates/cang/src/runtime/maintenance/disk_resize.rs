@@ -670,9 +670,8 @@ fn size_multiplier(suffix: &str, label: &str) -> Result<u64> {
 mod tests {
     use super::*;
     use crate::logging::LogLevel;
-    use crate::runtime::launch::components::persistent_disks::raw_btrfs::{
-        RawBtrfsDisk, RawBtrfsDiskStatus,
-    };
+    use crate::runtime::launch::components::persistent_disks::raw_btrfs::RawBtrfsDisk;
+    use cang_workspace_disk::raw_btrfs::RawBtrfsDiskStatus;
 
     #[test]
     fn size_parser_accepts_frozen_whole_number_binary_suffix_grammar() {
@@ -798,14 +797,12 @@ mod tests {
             config
                 .env
                 .iter()
-                .any(|(key, value)| key == workspace::ID_ENV && value == workspace::ID)
+                .any(|(key, value)| key == cang_workspace_disk::workspace::ID_ENV
+                    && value == workspace::ID)
         );
-        assert!(
-            config
-                .env
-                .iter()
-                .any(|(key, value)| key == workspace::LABEL_ENV && value == workspace::LABEL)
-        );
+        assert!(config.env.iter().any(|(key, value)| key
+            == cang_workspace_disk::workspace::LABEL_ENV
+            && value == workspace::LABEL));
     }
 
     #[test]

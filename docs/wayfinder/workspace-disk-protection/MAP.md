@@ -149,6 +149,15 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   directory is refused with the `podman unshare chown -R 1:1` hint, and block
   devices are unchanged.
 
+- [Extract the workspace disk into a `cang-workspace-disk` crate](tickets/09-workspace-disk-crate.md)
+  (2026-12-01): the image mechanics and the workspace disk now live in
+  `crates/cang-workspace-disk`; cang keeps a 93-line adapter (its
+  `HostRawImageCommandRunner` over `host_tools`) and a 53-line one (the
+  `DiskAttachment` mapping, plus a pin of the crate's `ID` against
+  `config::WORKSPACE_DISK_ID`). The namespace seam is a crate trait implemented in
+  cang, so `04` adds a second implementation and nothing else moves. Gate green:
+  fmt, clippy, 1399 tests, `cargo deny`, `nix build .#cang`.
+
 ## Not yet specified
 
 - Whether the same mechanism should later cover the state-root raw disks

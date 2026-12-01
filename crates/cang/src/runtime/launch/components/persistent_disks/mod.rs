@@ -109,8 +109,8 @@ fn prepare_with_runner(
 
 #[cfg(test)]
 mod tests {
-    use super::raw_btrfs::{RawBtrfsDiskStatus, test_support::FakeRunner};
     use super::*;
+    use cang_workspace_disk::raw_btrfs::{RawBtrfsDiskStatus, test_support::FakeRunner};
     use std::fs::File;
 
     #[test]

@@ -33,6 +33,7 @@ jobs:
             --package cang-attach-protocol \
             --package cang-exec-protocol \
             --package cang-rootfs \
+            --package cang-workspace-disk \
             --package cang-repository-tests
 
   lint:

@@ -171,6 +171,7 @@ dependencies = [
  "cang-exec-protocol",
  "cang-libkrun",
  "cang-rootfs",
+ "cang-workspace-disk",
  "clap",
  "landlock",
  "libc",
@@ -255,6 +256,15 @@ name = "cang-rootfs"
 version = "0.27.0"
 dependencies = [
  "anyhow",
+ "tempfile",
+]
+
+[[package]]
+name = "cang-workspace-disk"
+version = "0.27.0"
+dependencies = [
+ "anyhow",
+ "libc",
  "tempfile",
 ]
 
