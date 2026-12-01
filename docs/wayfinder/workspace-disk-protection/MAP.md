@@ -1,0 +1,151 @@
+---
+label: wayfinder:map
+title: Protecting cang's workspace disk image from accidental deletion
+---
+
+## Destination
+
+The workspace disk image **protected by default**: it lives in a directory cang
+creates and owns from its keep-id user namespace (inner 0 -> the caller's subuid,
+`165536` on the charting host), so a `rm -rf` in the user's shell fails at that
+directory while every cang operation keeps working. Reaching the end means all of:
+
+- **the path contract** - `--workspace-disk foo/bar` names a *directory* cang
+  creates and fills; a path to a regular file is **refused** with a migration
+  line; a block device stays accepted, because cang accepts one today;
+- **the namespace boundary** - create, `mkfs.btrfs`, the fs probe, the size stat,
+  grow, `reset --force` and `cang disk resize` all run inside the namespace that
+  owns the directory, and the code says which of them still runs in the plain CLI;
+- **diagnostics** - every message that stats or opens the image from the user's
+  side is re-stated so it works, or says why it cannot (`truncate -s` advice is
+  dead once the user cannot open the image);
+- **the limits, written down** in an ADR (`docs/adr/0011-*`): re-entry with
+  `podman unshare`, host-to-host id drift, the empty-directory hole;
+- **one live arm** - a boot whose image survives `rm -rf` of the launch's parent
+  directory from a second shell, plus `podman unshare rm -rf` documented as the
+  deliberate escape hatch, with `README.md` and `docs/usage.md` updated.
+
+This effort carries **execution**: bob's destination answer was "spec plus ADR
+and shipped default", not the wayfinder default of decisions only. The
+implementation tickets below are the execution, and the map closes when the live
+arm is green and the ADR is written - not when the decisions are merely recorded.
+
+## Notes
+
+**Domain.** The workspace image is a btrfs filesystem in a sparse host file that
+the guest mounts from virtio-blk. It is created by the *plain CLI process*, as
+the invoking user: `persistent_disks/raw_btrfs.rs:211` `prepare_path_with_runner`
+(`:226` `File::create_new`, `:169` `mkfs_btrfs`), grown with `set_len` at `:148`
+`extend_file`, deleted by `:164` `recreate_with_runner` (`:171` `fs::remove_file`),
+inspected by `:182` `inspect_existing_regular_file` (`symlink_metadata`) and
+`:257` `validate_existing` (`blkid -s TYPE`). The workspace's own wrapper is
+`persistent_disks/workspace.rs:238` `prepare_with_runner`, called from
+`runtime/session/mod.rs:458`, with auto-grow at `session/mod.rs:299` ->
+`maintenance/workspace_grow.rs:71` `auto_grow`/`:83` grow, and
+`maintenance/disk_resize.rs:154` `resize_workspace_image` for `cang disk resize`.
+Nothing in that list is namespace-aware: the only wrapped steps are the VM
+launches (`maintenance/namespace.rs:20` `wrap`, `--user --mount --fork` +
+`KeepIdLauncher::namespace_args`), which is why the worker - and only the worker -
+already opens the image as outer `165536`.
+
+**The protection is the directory, not the file** (probe:
+`notes/01-ownership-vs-directory-probe-2026-12-01.md`). A subuid-owned *file* in a
+user-owned directory is still `rm`-able (rc=0); a subuid-owned *directory* with a
+child inside survives `rm -rf` (rc=1) at mode 0700 **and** at 0755; an *empty*
+subuid-owned directory is removable (rc=0); `mv` of the directory fails
+(rename of a directory needs write on it), and `podman unshare rm -rf` deletes
+all of it (rc=0). So the unit cang must own is a directory, it must never be
+left empty, and the result is an accident barrier only.
+
+**Destination decisions (bob, 2026-12-01):**
+
+- *What does reaching the end look like?* - "Spec plus ADR and shipped default"
+  (chosen over "spec plus ADR" and "spec, ADR and a patch").
+- *Which images must the mechanism cover?* - "Workspace disk only".
+- *What should `--workspace-disk foo/bar` mean?* - "Directory only, refuse
+  files".
+- *How far should the map go on the boundary itself?* - "Accident only".
+
+**Reading of those decisions.**
+
+- The map is **not plan-only**: the destination is shipped default behaviour, so
+  `02`-`07` below are implementation and acceptance, and the map stays open until
+  the live arm passes. No ticket may stop at a written decision.
+- **Workspace disk only** is a scope boundary, not a judgement that the
+  state-root raw disks (`container-store raw-disk`, `nix-lower.raw`,
+  `cang-nix.raw`) are safe: they use the same `raw_btrfs` path and stay
+  user-owned under this map. A mechanism that happens to be reusable is fine;
+  extending it to those disks, or changing their behaviour, needs a new decision
+  from bob and is fog below, not work inside a ticket.
+- **Directory only, refuse files** makes a *breaking* CLI change in scope: the
+  refusal message and the migration line are part of the destination, not an
+  afterthought, and they must name the exact new form (`cang foo/bar` for the
+  directory, `cang disk resize --workspace-disk foo/bar SIZE`). A block device is
+  not a directory and is accepted today (`docs/usage.md:353`), so it must keep
+  working - the contract is "no regular-file image paths", not "directories only".
+- **Accident only** means the ADR must state the limit plainly and no ticket may
+  try to close it: any user can re-enter the mapping, and a real boundary would
+  need a separate uid for cang.
+
+**Starting facts (verified 2026-12-01, this checkout).**
+
+- cang's keep-id namespace maps inner 0 to the caller's **subuid**
+  (`session/supervisor/identity.rs`: `namespace_args` ends `--setuid 0`, and
+  `keep_id_ranges` puts the caller's own uid in an identity slot above the subuid
+  range), so a file created by the worker lands on the host owned by `165536` on
+  this host. `165536:65536` is `/etc/subuid` for `dev`.
+- The namespace is entered per command via `unshare(1)` with `--map-users` /
+  `--map-groups` (`maintenance/namespace.rs:20`), and re-entry costs one process
+  exec - cheap enough to wrap individual operations, but each wrap is a visible
+  seam.
+- The image path is opened *by path* inside the worker (`launcher.rs` ->
+  `block_device_new(&disk.path, ...)`), so a file the CLI cannot read is still
+  usable by the guest; `CAP_DAC_OVERRIDE` inside the namespace covers mapped ids.
+- `cang workspace serve`'s single-writer lease is a `flock` on
+  `/tmp/cang-<uid>/workspace-server/<key>`, **not** on the image
+  (`session/workspace_server.rs`), so it is unaffected by the ownership change.
+- Block devices already have a separate branch:
+  `workspace.rs` `block_device_size_for_cli` (`disk_resize.rs:165`), used by
+  `cang disk resize`.
+
+**Standing preferences for this effort.** Consult the `wayfinder` and
+`domain-modeling` skills when resolving. Every "protected" claim needs the probe
+form in `notes/01-...` repeated (`rm -rf` return code **and** an existence check
+made from inside the namespace, because a `test -e` from the user's shell
+answers false for a file it cannot reach). No `--seccomp=off`/`--landlock=off`
+shortcut for the live arm. Keep the refusal messages at the point of use
+(`workspace.rs` / `cli/mod.rs`), not in a doc.
+
+## Decisions so far
+
+<!-- one line per closed ticket: the gist, then the link -->
+
+## Not yet specified
+
+- Whether the same mechanism should later cover the state-root raw disks
+  (`container-store raw-disk`, `nix-lower.raw`, `cang-nix.raw`) - bob scoped them
+  out on 2026-12-01, so this only becomes askable once the workspace arm is green
+  and the cost is known rather than argued.
+- What `cang workspace serve` needs once the image is namespace-owned: the
+  server's host mount and its lease are separate from the image today, but the
+  server also boots a VM against the same directory, and only `01` decides where
+  the boundary sits.
+- Whether an owner-only image needs an export path (`cang disk export`) for
+  backup or a move between machines - the user cannot `cp` what they cannot read.
+  This hangs on the id-drift ticket rather than being decidable now.
+
+## Out of scope
+
+Ruled out for this effort on 2026-12-01, by bob or by the destination's shape:
+
+- **A real `cang:cang` owner / a service user for cang.** A genuine boundary needs
+  root once (the id is not in the caller's subuid range, so `newuidmap` cannot
+  grant it) and cang running as that uid, which crosses the launch directory,
+  `~/.pi`, `~/.cargo` and every forwarded socket. Bob chose "accident only"; the
+  ADR records the alternative and why it was not taken.
+- **`chattr +i` / immutable images.** Needs `CAP_LINUX_IMMUTABLE`, i.e. root, and
+  cang could not write the image while the flag is set.
+- **Any claim of protection against the owner.** `podman unshare rm -rf` removes
+  the protected directory; that is the documented escape hatch, not a defect.
+- **State-root raw disks and task rootfs snapshots.** Bob scoped the effort to the
+  workspace disk; they are fog above, not tickets here.
