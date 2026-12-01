@@ -3,7 +3,7 @@ label: wayfinder:prototype
 title: A throwaway reference registry, and the guide derived from it
 status: open
 blocked_by: ["04-registry-placement-and-lifecycle", "05-record-and-lease-semantics", "06-registry-address-in-guest", "07-label-scoping-and-enforcement"]
-claimed_by: ""
+claimed_by: "pi (agent, 2026-12-01)"
 ---
 
 ## Question
@@ -48,3 +48,39 @@ proven fetchable - which cannot happen before [09](09-ship-and-docs.md) builds t
 daemon. Restated as a prototype, it is decisive on its own and de-risks 09: the
 schema, the token, the lease and the gateway address are all exercised before a
 line of Rust is written.
+
+
+## Prototype run (2026-12-01) - awaiting bob's read
+
+Built and ran for real: a ~200-line reference registry, a stub `foo` renewing
+every 10s, a guest-side `bar`, all kept throwaway in
+[08-stub/](../notes/08-stub/). Nine arms passed, five of them **inside a live
+guest** at 06's gateway address - including the lease expiring on its own after a
+`SIGKILL` (gone at t+30s) and an unauthenticated `401`. Full arms table and raw
+log paths: [notes/08-prototype.md](../notes/08-prototype.md).
+
+The artifact to react to is the **guide draft**:
+[notes/08-guide-draft.md](../notes/08-guide-draft.md).
+
+Its real output is the findings list in the prototype note, of which **one blocks
+09**:
+
+> **`addr` cannot be filled in by a service that binds loopback.** 05 says `addr`
+> is "what a client dials", but with 06's loopback default that is the host's
+> gateway - a property of the host's routing table that `foo` neither knows nor
+> can compute. The stub had to be told `--addr 10.16.1.17` by hand. Recommended
+> repair: **`addr` becomes optional; omitted or `"auto"` means the registry
+> substitutes the guest-dialable address.** The alternative (services must bind
+> `0.0.0.0` and advertise `169.254.1.2`) throws away 06's security default.
+
+The other eight findings are smaller schema decisions the prototype exposed
+(`txt` per-service vs per-endpoint, `label_mismatch`'s status code, register's
+response shape, `DELETE` without `port`, the `fqdn` suffix nobody defined,
+`ttl_secs` bounds, expiry precision, and `generation` moving on expiry). Each is
+listed with its evidence in the same note; 09 should not start until they are
+settled.
+
+This ticket stays **open** until bob has read the guide and answered the three
+questions at its foot (served vs shipped authority, `~/.pi` skill or not, and what
+"no registry" means for a client).
+
