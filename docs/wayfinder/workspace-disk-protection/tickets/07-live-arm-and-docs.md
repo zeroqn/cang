@@ -50,7 +50,7 @@ this worktree, `cang 0.27.0`, default seccomp and Landlock throughout.
 | 7a | a second cang on the same directory refuses by name through the lease | **PASS** - "another cang process is using the workspace image ... stop ... with `cang workspace stop <path>`" |
 | 7b | the relay mount over an owned image | **PASS** - `cang-workspace on .../mnt type fuse (user_id=1000)`; the caller's mount, because the pump is a plain child of the CLI |
 | 8 | the empty-directory case observed, not argued | **PASS** - image reclaimed leaves 0 entries; `rm -rf` of the empty directory exits **0** |
-| 9 | auto-grow on a low `.cang/free-bytes` marker | **NOT ARMED** - filling a 12 GiB image to force the marker is a long, load-heavy run that does not touch what this effort changed; the read-out it depends on is unit-tested |
+| 9 | auto-grow on a low `.cang/free-bytes` marker | **PASS as a decision, refusal half** - a serve on a 2 GiB image holding 49 KiB free printed the real numbers and named the directory; the grow half needs 36 GiB of host headroom this machine does not have, and it is the same `grow_existing_at_least_with_runner` row 6 arms |
 
 Two findings from the arm, both recorded rather than silently fixed:
 
@@ -64,6 +64,28 @@ Two findings from the arm, both recorded rather than silently fixed:
   400 s window ended before a task launch on the served image could finish. That half
   of row 7 is therefore unarmed; the lease refusal and the mount itself are both
   measured above.
+
+### Row 9 and the regression it found
+
+Arming row 9 needed three corrections, two of them about the mechanism and one about
+the code:
+
+- **auto-grow runs only for `cang workspace serve`** (`session/mod.rs:294`), so the
+  one-shot launches of rows 1-8 never reach it;
+- **the marker has to be writable**: a tree with 72 KiB free cannot record its own
+  number, and "no marker" means "do not grow" by design, so the disk must be under
+  10 % free *without* being full (49 KiB free recorded fine);
+- **a regression this arm found**: `auto_grow_workspace_image` still tested
+  `symlink_metadata(disk).file_type().is_file()` on the path the launch names, which
+  since `04` is a directory - so it returned at its first line, silently, on every
+  serve. Auto-grow had been dead for every workspace disk since the unit changed, and
+  no unit test caught it. Fixed to read the image through `workspace::size_for`, with
+  a guard test beside the caller.
+
+Armed output is in `notes/06` (`notes/arm-live-07c.sh`). What remains unreachable on
+this host is the grow half only: the step needs 36 GiB of headroom against 3-5 GiB
+free, so every decision here lands on the refusal - which is exactly what `05` wanted
+the message to do with real numbers.
 
 ### Docs
 

@@ -201,7 +201,11 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   serve lease refuses a second server by name, and the relay mount is the caller's
   (`user_id=1000`). Docs rewritten to the directory form in `README.md`,
   `docs/usage.md`, `docs/images-and-storage.md` and `docs/security.md` (which now
-  states the limit). Auto-grow is the one row left unarmed.
+  states the limit). Auto-grow was the one row left unarmed; arming it found a real
+  regression (its entry gate still tested `is_file()` on the directory, so it had
+  been silently dead since `04`), which is fixed and guarded, and the decision now
+  fires from a real marker - the grow half needs 36 GiB of host headroom this machine
+  does not have.
 - [Write the spec and ADR 0011](tickets/08-spec-and-adr.md)
   (2026-12-01): `docs/adr/0011-workspace-disk-in-a-directory-cang-owns.md` (decision,
   the three rejected alternatives, the limits, the consequences for scripted

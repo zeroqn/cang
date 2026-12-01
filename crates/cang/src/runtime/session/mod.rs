@@ -1065,15 +1065,16 @@ fn auto_grow_workspace_image(
     disk: &std::path::Path,
     options: &DiskMaintenanceOptions,
 ) {
-    // The grow policy needs the host file's length, and a first serve has no file
-    // yet: creation is the launch's job, so there is nothing to decide here.
-    let size_bytes = match std::fs::symlink_metadata(disk) {
-        Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
-        Ok(_) => return,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+    // The grow policy needs the *image's* length: `disk` is the directory the launch
+    // named, whose own `metadata().len()` is a directory entry rather than a disk.
+    // A first serve has no image yet - creation is the launch's job - so there is
+    // nothing to decide.
+    let size_bytes = match workspace::size_for(disk, None) {
+        Ok(Some(size_bytes)) => size_bytes,
+        Ok(None) => return,
         Err(err) => {
             eprintln!(
-                "cang: could not inspect the workspace image '{}', so it was not grown automatically: {err}",
+                "cang: could not inspect the workspace image at '{}', so it was not grown automatically: {err:#}",
                 disk.display()
             );
             return;
@@ -1179,6 +1180,45 @@ mod tests {
     use anyhow::anyhow;
     use std::cell::Cell;
     use std::path::PathBuf;
+
+    /// The auto-grow decision reads the *image* inside the directory the launch
+    /// named, never the directory's own length - a directory's `metadata().len()` is
+    /// 4096, and reading that compared every disk against an inode. This guard
+    /// caught a real regression once (`auto_grow_workspace_image` still tested
+    /// `is_file()` on the unit after the disk became a directory, so it returned
+    /// without a decision, silently, forever).
+    #[test]
+    fn the_auto_grow_decision_reads_the_image_inside_the_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let unit = temp.path().join("work");
+        std::fs::create_dir(&unit).expect("directory");
+        let image = unit.join("workspace.raw");
+        std::fs::write(&image, vec![0u8; 4096]).expect("image");
+        std::fs::File::options()
+            .write(true)
+            .open(&image)
+            .expect("image")
+            .set_len(8 * 1024 * 1024 * 1024)
+            .expect("size");
+
+        assert_eq!(
+            workspace::size_for(&unit, None).expect("the image answers"),
+            Some(8 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&unit).expect("directory").len(),
+            4096,
+            "the directory's own length is not a disk size"
+        );
+
+        let empty = temp.path().join("empty");
+        std::fs::create_dir(&empty).expect("directory");
+        assert_eq!(
+            workspace::size_for(&empty, None).expect("a first serve has no image"),
+            None,
+            "no image yet means nothing to decide"
+        );
+    }
 
     fn runtime_options(debug: bool, profile: bool) -> RuntimeOptions {
         RuntimeOptions {

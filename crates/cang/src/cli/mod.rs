@@ -933,6 +933,24 @@ impl Cli {
                                 "'cang workspace serve' needs a current directory to mount the guest's tree on; pass --mount-at PATH",
                             )?,
                         };
+                        // A relative disk resolves against the workspace, and here the
+                        // workspace *is* the mount point - so `serve work --mount-at mnt`
+                        // would lease and create `mnt/work` rather than the `work` the
+                        // user named, and the mount would then hide it. Refuse instead of
+                        // silently serving a disk under the tree.
+                        if disk.is_relative() {
+                            anyhow::bail!(
+                                "'cang workspace serve {0} --mount-at PATH' would resolve the disk \
+                                 against the mount point, not against the directory you are in \
+                                 (it would serve '{1}/{0}'). Pass an absolute path: \
+                                 `cang workspace serve {2} --mount-at PATH`",
+                                disk.display(),
+                                mount_at.display(),
+                                std::path::absolute(&disk)
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|_| disk.display().to_string())
+                            );
+                        }
                         options.workspace = Some(mount_at.clone());
                         options.workspace_disk = Some(disk.clone());
                         options.workspace_size = workspace_size;
@@ -3152,13 +3170,16 @@ fn workspace_serve_mount_at_and_size_override_the_defaults() {
         "/tmp/serve-here",
         "--workspace-size",
         "32G",
-        "work.raw",
+        "/tmp/serve-here/work",
     ])
     .expect("serve with overrides should parse");
     match cli.try_into_action().expect("serve should resolve") {
         crate::cli::CliAction::Run(options) => {
             assert!(options.workspace_serve);
-            assert_eq!(options.workspace_disk, Some(PathBuf::from("work.raw")));
+            assert_eq!(
+                options.workspace_disk,
+                Some(PathBuf::from("/tmp/serve-here/work"))
+            );
             assert_eq!(
                 options.workspace,
                 Some(PathBuf::from("/tmp/serve-here")),
@@ -3168,6 +3189,32 @@ fn workspace_serve_mount_at_and_size_override_the_defaults() {
         }
         other => panic!("serve must resolve to a run action, got {other:?}"),
     }
+}
+
+#[test]
+fn workspace_serve_refuses_a_relative_disk_under_its_mount_point() {
+    // A relative disk resolves against the workspace, and for `serve` the workspace
+    // *is* the mount point: `serve work --mount-at mnt` would lease, create and serve
+    // `mnt/work` - and then hide it under the mount. Refuse by name instead.
+    let cli = Cli::try_parse_from([
+        "cang",
+        "workspace",
+        "serve",
+        "work",
+        "--mount-at",
+        "/tmp/mnt",
+    ])
+    .expect("the flag combination parses, cang refuses it");
+    let err = cli
+        .try_into_action()
+        .expect_err("a relative disk with --mount-at must be refused");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("would resolve the disk against the mount point"),
+        "{message}"
+    );
+    assert!(message.contains("/tmp/mnt/work"), "{message}");
+    assert!(message.contains("Pass an absolute path"), "{message}");
 }
 
 #[test]
