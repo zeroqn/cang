@@ -481,6 +481,27 @@ the launch path still consumes the encoded private handoff format.
   allocator. `runtime::seccomp` has a regression test for each entry the preload
   needs.
 
+- A `--tsi` launch used to die before the guest command ran. It no longer does;
+  what remains true of the mode is worth knowing:
+
+  ```text
+  [.. ERROR init_or_kernel] Warning: dummy interface socket failed
+  cang-guest-init: failed to open loopback configuration socket: No such device (os error 19)
+  cang: ... vm-worker-exited-before-ready ...
+  ```
+
+  TSI mode adds no libkrun network device, and libkrun's hijack translates
+  `AF_INET` **stream** sockets to `AF_VSOCK` while refusing every other
+  family/type with `ENODEV`. `cang-guest-init` used to configure `lo`
+  unconditionally through exactly that socket, so the launch died in a policy step
+  that a vsock-only guest does not need; it now skips the step when
+  `/proc/cmdline` carries `tsi_hijack` (the same token libkrun's own init keys on)
+  and keeps the strict behaviour in the default mode, where a missing `lo` would
+  silently cost localhost TCP. `docs/networking.md` states what a TSI guest does
+  not have, and the fix's evidence (including why an `AF_UNIX` socket is not an
+  escape hatch: `SIOCSIFADDR` answers `ENOTTY`) is in
+  `docs/wayfinder/guest-service-discovery/notes/03-tsi-fix.md`.
+
 ## Host GPU runtime (`cang doctor`)
 
 cang's GPU path needs two host libraries that are not stock upstream: the

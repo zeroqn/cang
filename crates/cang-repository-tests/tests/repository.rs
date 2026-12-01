@@ -32,6 +32,12 @@ const CLANG_WILD_WRAPPER_NIX: &str = include_str!("../../../nix/lib/clang-wild-w
 const FLAKE_LOCK: &str = include_str!("../../../flake.lock");
 const CANG_PREBUILT_NIX: &str = include_str!("../../../nix/pkgs/cang-prebuilt.nix");
 const SERVICE_DISCOVERY_MD: &str = include_str!("../../../docs/service-discovery.md");
+const NETWORKING_MD: &str = include_str!("../../../docs/networking.md");
+const DIAGNOSTICS_MD: &str = include_str!("../../../docs/diagnostics.md");
+const GUEST_LOOPBACK_RS: &str =
+    include_str!("../../../crates/cang-guest-init/src/guest_init/components/net/loopback.rs");
+const GUEST_ENTRY_RS: &str =
+    include_str!("../../../crates/cang-guest-init/src/guest_init/runtime/cang.rs");
 const REGISTRY_GUIDE_MD: &str = include_str!("../../../crates/cang/assets/registry-guide.md");
 const EXECUTOR_RS: &str = include_str!("../../../crates/cang/src/runtime/launch/config/model.rs");
 const TEST_YML: &str = include_str!("../../../.github/workflows/test.yml");
@@ -2952,4 +2958,47 @@ fn the_guide_variables_are_the_ones_cang_sets() {
             "the served guide must tell a client to read ${variable}"
         );
     }
+}
+
+/// A TSI guest has no IP stack surface, and the docs say so where a user will
+/// meet it. The token the code keys on and the mode's limits are pinned here so
+/// the prose cannot drift from the guest's behaviour.
+#[test]
+fn the_tsi_limits_are_documented_and_match_the_guest_code() {
+    assert!(
+        GUEST_LOOPBACK_RS.contains("token == \"tsi_hijack\""),
+        "the guest must detect TSI exactly as libkrun's init does"
+    );
+    assert!(
+        GUEST_ENTRY_RS.contains("ensure_loopback_ipv4_in_network_mode"),
+        "the guest entry must ask the helper about the network mode"
+    );
+    for (name, source) in [
+        ("docs/networking.md", NETWORKING_MD),
+        ("docs/diagnostics.md", DIAGNOSTICS_MD),
+    ] {
+        assert!(
+            source.contains("tsi_hijack"),
+            "{name} must name the token the guest keys on"
+        );
+    }
+    assert!(
+        NETWORKING_MD.contains("What a TSI guest does not have"),
+        "docs/networking.md must carry the section listing the mode's limits"
+    );
+    assert!(
+        NETWORKING_MD.contains("ENODEV"),
+        "the mode's outbound TCP limit is a measurement, not a guess: say ENODEV"
+    );
+}
+
+/// The registry's guest side is one outbound request, which TSI cannot carry -
+/// the one page a user reads before wiring a service must say so.
+#[test]
+fn service_discovery_says_which_network_mode_it_needs() {
+    assert!(SERVICE_DISCOVERY_MD.contains("## Network mode"));
+    assert!(
+        SERVICE_DISCOVERY_MD.contains("--tsi") && SERVICE_DISCOVERY_MD.contains("ENODEV"),
+        "docs/service-discovery.md must name the mode that cannot reach the registry"
+    );
 }
