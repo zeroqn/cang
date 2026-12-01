@@ -187,6 +187,11 @@ nothing: cang creates it, owned by the id cang writes as.
 A relative `--workspace-disk` path, or a bare positional one, resolves against
 the launch directory: `cang bar` run from `/tmp/x` means `/tmp/x/bar`.
 
+The decision and its limits are recorded in
+[ADR 0011](adr/0011-workspace-disk-in-a-directory-cang-owns.md), with the path
+contract and the namespace seam in
+[the design note](design/2026-12-01-cang-workspace-disk-directory-design.md).
+
 Cang grows that image itself, but only where growing it pays for itself. The
 decision is taken *between* runs, because a guest mount and a mid-run grow are
 mutually exclusive: virtio-blk fixes a device's size when it is probed. So the

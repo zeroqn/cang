@@ -202,22 +202,31 @@ shortcut for the live arm. Keep the refusal messages at the point of use
   (`user_id=1000`). Docs rewritten to the directory form in `README.md`,
   `docs/usage.md`, `docs/images-and-storage.md` and `docs/security.md` (which now
   states the limit). Auto-grow is the one row left unarmed.
+- [Write the spec and ADR 0011](tickets/08-spec-and-adr.md)
+  (2026-12-01): `docs/adr/0011-workspace-disk-in-a-directory-cang-owns.md` (decision,
+  the three rejected alternatives, the limits, the consequences for scripted
+  `work.raw` invocations, and its evidence), plus
+  `docs/design/2026-12-01-cang-workspace-disk-directory-design.md` (the path
+  contract, the errno rules, which operations run inside the namespace, the modes, the
+  drift verdicts). `docs/usage.md` points at both; `docs/security.md` carries the
+  limit.
 
 ## Not yet specified
 
-- Whether the same mechanism should later cover the state-root raw disks
-  (`container-store raw-disk`, `nix-lower.raw`, `cang-nix.raw`) - bob scoped them
-  out on 2026-12-01, so this only becomes askable once the workspace arm is green
-  and the cost is known rather than argued.
-- Whether a `cang workspace serve` mount lifetime needs its own live arm once the
-  image is namespace-owned: `04` gave the server's image operations the same helper
-  and left its lease a `flock` under `/tmp/cang-<uid>/`, so only the
-  mount-over-an-owned-image interaction is left - folded into `07`'s arm.
-- Whether an owner-only image needs an export path (`cang disk export`) for
-  backup or a move between machines - the user cannot `cp` what they cannot read.
-  `06` settled the move as a documented recipe (`podman unshare cp -a`) and
-  deliberately added no verb; a `cang disk export`/`import` pair would be its own
-  effort.
+Nothing: every question this effort raised is either a ticket that closed or a
+scope boundary below. The mechanically reusable half (the namespace seam) is written
+out in the design note, so the two items that once sat here - extending it to the
+state-root raw disks, and an `export`/`import` pair - are scope boundaries for
+bob's next decision, not fog inside this map.
+
+## Status (2026-12-01)
+
+Closed: 01, 02, 03, 04, 05, 06, 07, 08. **The map is complete.** The shipped
+result: `--workspace-disk PATH` names a directory cang creates and owns from its
+keep-id user namespace, holding one btrfs image at `PATH/workspace.raw`; a
+`rm -rf` of the tree above it exits 1 and the image survives; the reclaim is
+`podman unshare rm -rf PATH`; and one row (auto-grow under a real low-free-bytes
+marker) is measured only by its unit test.
 
 ## Out of scope
 
@@ -235,5 +244,8 @@ Ruled out for this effort on 2026-12-01, by bob or by the destination's shape:
 - **A `cang workspace reclaim` verb.** Deleting a workspace disk is the accident this
   effort exists to prevent; `podman unshare rm -rf <dir>` stays the documented
   escape hatch, printed by the not-btrfs refusal (ticket `05`).
-- **State-root raw disks and task rootfs snapshots.** Bob scoped the effort to the
+- **Extending the mechanism to the state-root raw disks and task rootfs snapshots**
+  (`container-store raw-disk`, `nix-lower.raw`, `cang-nix.raw`). Bob scoped this effort
+  to the workspace disk; the seam is reusable, but changing those disks is a fresh
+  effort with its own decision. Bob scoped the effort to the
   workspace disk; they are fog above, not tickets here.
