@@ -203,8 +203,8 @@ Reached when all five hold, on live guests:
   / 10s keepalive where renewal *is* a re-`PUT`** (no separate renew route) plus a
   5s reaper; `DELETE` for a clean exit with expiry as the backstop; `/v1/` +
   monotonic `generation` + `ETag`/`304` as the freshness and drift detector; a
-  down registry is **refused plainly with no cache in v1** (a snapshot file is an
-  unscheduled option); the label is a `guest` query parameter, optional on
+  down registry is **refused plainly**: no cache, no snapshot file - ruled out of
+  scope; the label is a `guest` query parameter, optional on
   discover (absent = unfiltered) and required on register with `"*"` reserved and
   documented as **advisory**; **no health probing** - the lease is the health
   signal, which keeps the daemon to its one `NetPort` bind; and one error body
@@ -279,11 +279,6 @@ Reached when all five hold, on live guests:
 - **What the registry logs**, and whether anything can be asked of it after the
   fact (a call log, a per-label census). Today the map only requires that
   registrations and expiries are observable while the arm runs.
-- **Whether the daemon should also write a generation snapshot to a well-known
-  path**, so a client can answer lookups with the registry down (the xDS
-  file-delivery pattern). Deliberately unscheduled by
-  [05](tickets/05-record-and-lease-semantics.md) Q6; sharp enough to ticket the
-  day anyone wants resilience the daemon's own process cannot provide.
 
 ## Out of scope
 
@@ -304,6 +299,12 @@ Reached when all five hold, on live guests:
   boot at HEAD (`failed to open loopback configuration socket: No such device`,
   [03](tickets/03-reachability-contract.md)), and pasta passes `--no-map-gw`
   there anyway. A mode that cannot boot is a defect for another effort.
+- **A catalogue snapshot file beside the daemon** (the xDS file-delivery trick),
+  so a client could answer lookups with the registry down. Ruled out by bob
+  (2026-12-01), not deferred: a file outlives the process, so it turns "no
+  registry, said plainly" into "a confident stale answer", and it needs a second
+  source of truth kept in step with the socket. A down registry stays a missing
+  catalogue ([05](tickets/05-record-and-lease-semantics.md) Q6).
 - **Writing a guide or skill into the user's `~/.pi`.** Declined at
   [08](tickets/08-agent-guide.md): the guide has a served home and a docs home, and
   cang does not write into the user's own grafted directory.

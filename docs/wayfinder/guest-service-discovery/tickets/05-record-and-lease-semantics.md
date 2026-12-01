@@ -90,10 +90,11 @@ A guest holding generation 41 that receives 41 knows it is current; one that
 receives a number it cannot parse knows the registry is newer than its guide.
 
 **6. A down registry is a missing catalogue, said plainly**: connection refused,
-and the guide's snippet retries with backoff. **No cache in v1** - with `auto`
-start and a 30s TTL a cache would mostly serve staleness. A generation snapshot
-at a well-known path (the xDS file-delivery trick) is recorded as an *unscheduled
-option* on the map, not a v1 behaviour.
+and the guide's snippet retries with backoff. **No cache at all** - with `auto`
+start and a 30s TTL a cache would mostly serve staleness, and a snapshot file at a
+well-known path (the xDS file-delivery trick) is **ruled out of scope** on the
+map: a file outlives the process, so it would turn a missing catalogue into a
+confident stale answer.
 
 **7. The label travels as a query parameter**: `guest` is required on
 `/v1/register` and optional on `/v1/discover`, where absent means **unfiltered**
