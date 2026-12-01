@@ -1,0 +1,197 @@
+---
+label: wayfinder:map
+title: Service discovery across the cang guest boundary
+---
+
+## Destination
+
+cang owns the discovery half of the guest boundary: a host-side service registry
+that a service launched **outside** any guest (`foo`) registers into, naming which
+guest may see it by that guest's `cang-<slug>` label; an app **inside** a guest
+(`bar`) discovers `foo` over plain HTTP/JSON with DNS-SD-shaped names, and the
+registry serves a versioned guide that the in-guest agent fetches once and caches.
+No sidecar runs inside the guest.
+
+Reached when all five hold, on live guests:
+
+- **Reachability**: a default-mode launch with **no `-p`** resolves `foo` through
+  the registry and completes a real request against it, with the raw guest log
+  path recorded.
+- **Scoping**: `foo` registered for one label is advertised to a guest carrying
+  that label and not to a differently-labelled guest - or the map records, with
+  evidence, that scoping is advisory and why that is the honest answer.
+- **Lease**: `foo` is killed without deregistering and the catalogue drops it
+  within the stated TTL, on an arm that observes the expiry rather than assuming
+  it.
+- **Guide**: the guide is fetched in the guest, cached, and a second fetch is a
+  cache hit; the register contract and the shipped API cannot disagree.
+- **Surface**: the cang entry point that starts and inspects the registry is
+  documented in `README.md` and a `docs/` topic, and `cargo fmt --check`,
+  `clippy --all-targets --all-features -D warnings`, `cargo deny check`,
+  `cargo test` and the repository-invariant tests pass.
+
+"Reached" means live guests and a green gate, never a design document alone.
+
+## Notes
+
+- **Destination decisions (bob, 2026-12-01):**
+  - **cang owns it.** This is a cang feature, not a userspace demo: the registry
+    is started and inspected through cang, and its wiring lands in the Rust tree
+    with the usual one-pass discipline (CLI, config, guest env, docs, tests).
+  - **HTTP/JSON now, DNS-SD names always.** One endpoint pair (`/v1/register`,
+    `/v1/discover`) serving records shaped like PTR/SRV/TXT
+    (`_foo._tcp.svc.cang.internal`, port, target, metadata). A real DNS front can
+    be added later without renaming anything; the transport today is HTTP because
+    the guest's DNS is the host's resolvers and we do not own them.
+  - **Identity is the hostname label.** `foo` names a guest by the
+    `cang-<slug>` hostname cang already writes; no new `CANG_*` id is minted.
+    Two guests from one directory are therefore indistinguishable - accepted.
+  - **The guide is served, not shipped.** `GET /v1/guide` returns the versioned
+    contract; the guest fetches and caches it, so the doc cannot drift from the
+    API it documents.
+- **Standing facts that shape every ticket:**
+  - **No sidecar.** The guest needs no daemon: it asks, over an outbound HTTP
+    request, which needs nothing new from the network layer.
+  - **Rebuild the reachability contract before trusting it.** The guest reaches
+    host services at `169.254.1.2` (the host's assigned address), *not* at host
+    loopback, and the tree records only the negative half of that contract
+    ([02](tickets/02-transport-reality.md)). Every design ticket below assumes
+    [03](tickets/03-reachability-contract.md)'s live answer; if it fails, the
+    shape changes (per-guest bridge or sidecar) and they must be rewritten rather
+    than resolved.
+  - **Label scoping is policy, not addressing.** All guests on one host see the
+    same host address, so a catalogue entry can be *withheld* from a guest but
+    `foo` cannot be made unreachable by addressing. What "foo selects which
+    guest" can mean is bounded by [07](tickets/07-label-scoping-and-enforcement.md)
+    and must be documented as what it is.
+  - **Nothing in the guest may listen.** `-p/--publish` is launch-fixed and maps
+    host->guest; no runtime publish exists, so a port chosen after boot can never
+    be published. The design direction is guest-initiated, always.
+- **Tracker: local markdown**, this directory. Land through `main`.
+- **One ticket per session**, except research tickets, which may run in parallel.
+  A session claims a ticket by filling `claimed_by` before any work.
+- **Skills every session should consult**: `cang-live-guest-evidence-harness`
+  (boot, delegate an arm, fresh-log check, kill strays),
+  `evidence-capture-reliability` (arm discipline, counters vs causes),
+  `cang-feature-question-source-verdicts` (source verdicts without launching),
+  `cang-cli-flag-surface-migration` (a new CLI surface and its five wiring
+  layers), `cang-wayfinder-corpus-work` (this corpus).
+- **Starting facts (verified 2026-12-01, `bcaecc2c`, this worktree):**
+  - **The registry's address must be a host address, and the guest's view of it
+    is `169.254.1.2`.** pasta runs with `--no-map-gw` and `--map-guest-addr
+    169.254.1.2`; passt omits `--no-map-gw`, so the gateway default (translate
+    the host's default-route gateway to host loopback) is *on* in the default
+    mode - untested, and the only host-loopback path the tree has
+    (`runtime/vm/network/plan.rs:36-92`, `network/addresses.rs:3`; `passt(1)`
+    `--map-host-loopback` / `--map-guest-addr` semantics).
+  - **The guest's DNS is not ours.** `--dns-forward 169.254.1.1` forwards 53/853
+    to the *host's* nameservers, and the guest's `/etc/resolv.conf` is normalized
+    to that address (`plan.rs:13`; `cang-guest-init/.../components/net/dns.rs:4`).
+    There is no hook for a registry-served zone.
+  - **`/etc/hosts` is cang-composed** and always carries
+    `169.254.1.2 host.containers.internal host.docker.internal`
+    (`runtime/vm/prepared_root/etc.rs:11-12,153`; guest-init
+    `runtime/cang.rs:762-772`), which is the name `bar` can dial without knowing
+    an IP.
+  - **`-p/--publish` is launch-fixed**: baked into the pasta argv, the passt
+    argv, and the vsock forward list added before `krun_start`
+    (`plan.rs:46-54`, `launcher.rs:1025-1033`). TSI accepts only
+    `HOST_PORT:GUEST_PORT` TCP (`runtime/publish.rs:36-64`). No runtime publish
+    API exists.
+  - **Guest identity is a label, not an id**: hostname `cang-<workspace-slug>`
+    (`runtime/launch/plan.rs:514-516`); the unique `<slug>-<pid>-<nanos>` task id
+    stays host-side (`runtime/session/rootfs/task/mod.rs:451-458`) and no
+    `CANG_*` var carries it (`launch/config/model.rs:55-75`).
+  - **Only allowlisted image env reaches the guest** (`IMAGE_CANG_ENV_ALLOWLIST`,
+    `model.rs:83-112`, applied at `launch/config/guest_env.rs:8-32`), and there is
+    no `--env` flag, so a registry address reaches `bar` through a cang-authored
+    env const, an `/etc/hosts` line, or the record itself - never through the
+    user's shell.
+  - **`-v SOURCE:TARGET[:ro]` grafts one file or directory**
+    (`cli/mod.rs:385-393`, `launch/plan.rs:433-481`), and `~/.pi` is already a
+    default graft (`launch/components/mounts/pi.rs:19`), so a guide *could* be
+    shipped - bob chose to serve it instead.
+  - **Existing channels a registry could ride** ([02](notes/02-cang-transport-reality.md)
+    §E): exec, attach and the workspace relay all have the **guest** listen; the
+    Pulse bridge is the one existing guest->host-loopback transport (guest
+    connects out, the host dials a fixed `127.0.0.1` port -
+    `launcher.rs:922-937`), which is the precedent if the registry must not bind
+    `0.0.0.0`.
+
+## Decisions so far
+
+<!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
+
+- [What CNCF already solved here, and what not to adopt](tickets/01-cncf-prior-art.md):
+  **copy three patterns, adopt no project.** etcd's three-way lease (grant /
+  keepalive / delete-on-expiry, deletion is the deregistration event); DNS-SD's
+  PTR/SRV/TXT vocabulary as the record shape (RFC 6763/2782); xDS's "the control
+  plane may be a file at a well-known path" plus per-resource TTL, so a dead
+  registry leaves a guest stale-not-wrong. Rejected: Karmada, EndpointSlice
+  controllers, k8s ServiceImport (an API server per member, which we do not
+  have); Submariner/Skupper as components (they route across a boundary that
+  does not exist here - one host); NATS (a second daemon); Serf/mDNS/Avahi
+  (no shared datagram segment: every guest is behind its own user-mode NAT);
+  NATS-as-broker; Open Service Mesh (archived 2023-06-30); Consul (BUSL-1.1
+  since 1.17, unvendorable, though its HTTP-plus-DNS two-surface shape is the
+  right model). Statuses were verified against CNCF's own `landscape.yml`;
+  Skupper is genuinely absent from it. Detail: [notes/01](notes/01-cncf-prior-art.md).
+- [What the guest/host transport actually is today](tickets/02-transport-reality.md):
+  no sidecar is needed and the read path already exists - a host listener on
+  `0.0.0.0:PORT` is reachable from every guest as
+  `host.containers.internal:PORT` - while the *inbound* path does not exist at
+  all. `169.254.1.2` is not a generic loopback proxy (`--map-guest-addr` targets
+  the host's assigned address); pasta (`--tsi`) drops loopback by construction;
+  a port chosen after boot can never be published; and the guest has no unique
+  id, only the `cang-<slug>` hostname. The single falsifying assumption - that
+  the `0.0.0.0` listener really is reachable at `169.254.1.2` - is handed to
+  [03](tickets/03-reachability-contract.md). Detail:
+  [notes/02](notes/02-cang-transport-reality.md).
+
+## Not yet specified
+
+<!-- in-scope fog that cannot be pinned to a question yet; graduates as the frontier advances -->
+
+- **Where the lease table lives and what happens to it.** Under the cang state
+  root, in a task dir, or in memory only? Does it survive a host reboot, and does
+  `cang ps` grow a registration column? This is downstream of
+  [04](tickets/04-registry-placement-and-lifecycle.md)'s placement answer.
+- **Concurrency and port collisions.** Two `cang` processes racing to start one
+  registry, a stale pid file, a port already taken by something else - the shape
+  of the refusal is not yet visible.
+- **What the registry logs**, and whether anything can be asked of it after the
+  fact (a call log, a per-label census). Today the map only requires that
+  registrations and expiries are observable while the arm runs.
+- **Host-side authentication for `/v1/register`.** If the registry binds
+  `0.0.0.0` it is writable by anything on the LAN; the token or loopback-bridge
+  decision is [07](tickets/07-label-scoping-and-enforcement.md)'s, but the
+  *host*-side half (how `foo` proves itself, not how a guest does) has no shape
+  yet.
+- **Multi-user and multi-worktree hosts.** Whether one registry serves every
+  user on the machine or each state root gets its own, and what a guest launched
+  by user A sees of user B's services.
+- **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) fixes
+  the content; whether a guide version bump forces a docs/repository-test update
+  the way an env var does is not yet a question with an answer.
+- **Refresh and staleness on the client side.** [08](tickets/08-agent-guide.md)
+  caches the guide and [05](tickets/05-record-and-lease-semantics.md) caches a
+  catalogue; where those caches live *across launches* (the guest filesystem is
+  ephemeral apart from the grafts) is not settled.
+
+## Out of scope
+
+- **Guest-to-guest discovery.** Two guests cannot see each other at all; making
+  that true is a bridge or a switched segment, i.e. a different destination.
+- **Host-to-guest inbound calls.** `-p/--publish` is launch-fixed; a registry
+  that lets `foo` dial a service *inside* a guest after boot is a dynamic-publish
+  effort, not this one.
+- **Replacing or extending `-p/--publish`.** The registry must not become a
+  second publish mechanism.
+- **k8s/CNCF control planes as components.** etcd, CoreDNS, Envoy, Karmada and
+  the ServiceImport/EndpointSlice object graph are reference material only; no
+  API server, no controller manager, no CRDs on a single host.
+- **Consul.** BUSL-1.1 since 1.17 (IBM); unvendorable regardless of fit.
+- **mDNS/avahi/gossip discovery.** No shared datagram segment across the VM
+  boundary.
+- **Windows or macOS hosts.** cang's runtime here is Linux/libkrun.
+
