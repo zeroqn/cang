@@ -1,7 +1,7 @@
 ---
 label: wayfinder:grilling
 title: What "foo selects which guest" can actually enforce
-status: open
+status: closed
 blocked_by: ["05-record-and-lease-semantics"]
 claimed_by: ""
 ---
@@ -48,4 +48,42 @@ so `/v1/register` is **not** on the LAN and the only off-box writer is the
 explicit `[registry] bind = "0.0.0.0"` opt-in. Does that opt-in require a token or
 a shared secret from `cang.toml`, or nothing with the exposure named in the docs?
 Answer both halves together, because they use the same mechanism.
+
+
+
+## Resolution
+
+Decided with bob, 2026-12-01. Three decisions, and the point of them: the label
+stops being a hint and becomes a boundary, for about the cost 06 was already
+paying.
+
+**1. Enforcement is a stateless HMAC token.** The daemon keeps one secret in its
+status directory (`/tmp/cang-<uid>/registry/`, 0700); cang reads that secret at
+launch (same user, the file it created) and mints
+`token = base64(label) + "." + hmac_sha256(secret, label)` locally, handing it to
+the guest as `CANG_REGISTRY_TOKEN` beside `CANG_REGISTRY_ADDR`. Consequences that
+made this the choice over a daemon-minted stored token: **no HTTP round-trip per
+launch, no daemon-side token table, and a daemon restart does not 401 every live
+guest** (the secret outlives the process). Revocation is "rotate the secret",
+documented; per-launch revocation is deliberately not a v1 feature, because guests
+are ephemeral and a restart rotates the secret anyway.
+
+**2. The token gates `discover` only.** `register` stays loopback-local and
+unauthenticated: [06](06-registry-address-in-guest.md) bound the daemon to
+`127.0.0.1`, so only the owning user's processes can write, and a token there
+would protect a door that is already shut. The one configuration where another
+machine can write is the `[registry] bind = "0.0.0.0"` opt-in, and *that* requires
+a separate shared secret from `cang.toml` on `register`.
+
+**3. Unauthenticated callers get `401`, never a downgrade.**
+`{"error": {"code": "unauthenticated", "message": "..."}}` for a missing, unknown
+or rotated-out token alike. Advisory behaviour survives as an explicit operator
+setting, `[registry] auth = "token" | "none"`; only `none` returns the unfiltered
+catalogue, so a stale token can never masquerade as a working one.
+
+**What this buys, stated honestly**: two guests from one directory still share a
+label (bob's accepted limitation), so the token distinguishes *sessions holding a
+valid label*, not guests from each other. It also does not hide a service from
+someone who can read the process's own environment - that is a guest-local trust
+question this ticket does not pretend to solve.
 

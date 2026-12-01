@@ -135,6 +135,19 @@ Reached when all five hold, on live guests:
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [What "foo selects which guest" can actually enforce](tickets/07-label-scoping-and-enforcement.md):
+  **closed, the label becomes a boundary for the cost of one more env var.** The
+  daemon keeps one HMAC secret in `/tmp/cang-<uid>/registry/`; cang reads it at
+  launch and mints `base64(label).hmac_sha256(secret,label)` locally, handed over
+  as `CANG_REGISTRY_TOKEN` beside `CANG_REGISTRY_ADDR` - **no round-trip, no daemon
+  token table, and a daemon restart does not 401 every live guest**. The token
+  gates `discover` only: `register` stays loopback-local and unauthenticated,
+  while the `bind = "0.0.0.0"` opt-in requires a separate shared secret from
+  `cang.toml`. A missing, unknown or rotated-out token is `401`
+  (`{"error":{"code":"unauthenticated"}}`), never a silent downgrade; advisory
+  behaviour exists only as an explicit `[registry] auth = "none"`. Honest limit
+  kept on the record: two guests from one directory still share a label, so the
+  token distinguishes valid sessions, not guests from each other.
 - [How bar learns the registry's address, and how the registry stays safely bound](tickets/06-registry-address-in-guest.md):
   **closed, loopback by default, and the address always comes from the
   environment.** The daemon binds **`127.0.0.1`** - off every interface, so no LAN
@@ -234,15 +247,11 @@ Reached when all five hold, on live guests:
 - **What the registry logs**, and whether anything can be asked of it after the
   fact (a call log, a per-label census). Today the map only requires that
   registrations and expiries are observable while the arm runs.
-- **Host-side authentication for the `bind = "0.0.0.0"` opt-in.** With
-  [06](tickets/06-registry-address-in-guest.md)'s loopback default there is no LAN
-  exposure at all, so a token is needed only by the opt-in - and whether the opt-in
-  gets a shared secret from `cang.toml` or nothing (with the exposure documented)
-  follows [07](tickets/07-label-scoping-and-enforcement.md)'s answer for guests,
-  not a separate design.
-- **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) fixes
-  the content; whether a guide version bump forces a docs/repository-test update
-  the way an env var does is not yet a question with an answer.
+- **Whether the guide's version is gated.** [08](tickets/08-agent-guide.md) now
+  produces the guide as a prototype artifact; whether a guide version bump must
+  force a docs/repository-test update the way an env var does becomes answerable
+  once the guide's real shape is known, so it waits on 08 rather than being
+  decided blind.
 - **Whether the daemon should also write a generation snapshot to a well-known
   path**, so a client can answer lookups with the registry down (the xDS
   file-delivery pattern). Deliberately unscheduled by
