@@ -29,10 +29,13 @@ const ATTACH_SOCKET_MODE: u32 = 0o600;
 
 /// Readiness for the console-port arm (map `pty-on-console`, ticket 02's host
 /// half): the guest pump announces itself on the status channel, because this
-/// arm never binds the guest vsock attach socket.
+/// arm never binds the guest vsock attach socket. Once it has, the worker's relay
+/// socket is handed to the caller so the CLI can connect to it.
 fn wait_for_console_port_ready<F>(
     managed: &ManagedSessionConfig,
     timeout: Duration,
+    ops: &impl SocketOps,
+    identity_scope: &impl FilesystemIdentityScope,
     mut poll_worker: F,
 ) -> Result<()>
 where
@@ -49,6 +52,20 @@ where
             );
         }
         if console_port_status_ready(managed).is_some() {
+            let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(
+                managed
+                    .guest_kernel_console_log
+                    .parent()
+                    .unwrap_or(Path::new(".")),
+            );
+            identity_scope
+                .with_namespace_root(|| repair_console_port_socket(managed, &socket, ops))
+                .with_context(|| {
+                    format!(
+                        "failed to hand the console-port relay socket '{}' to the caller",
+                        socket.display()
+                    )
+                })?;
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -60,6 +77,21 @@ where
         }
         thread::sleep(READY_POLL);
     }
+}
+
+/// Hand the worker's relay socket to the caller: chown it to the attach socket's
+/// uid/gid and tighten it, exactly as the libkrun attach socket is handed over.
+/// The worker binds it as the guest's own uid, which the CLI cannot connect to.
+fn repair_console_port_socket(
+    managed: &ManagedSessionConfig,
+    socket: &Path,
+    ops: &impl SocketOps,
+) -> Result<()> {
+    ops.chown(socket, managed.attach_socket_uid, managed.attach_socket_gid)
+        .with_context(|| format!("failed to chown '{}'", socket.display()))?;
+    ops.chmod(socket, ATTACH_SOCKET_MODE)
+        .with_context(|| format!("failed to chmod '{}'", socket.display()))?;
+    Ok(())
 }
 
 /// Where a guest-written `/run/cang/pty-port.status` lands on the host.
@@ -105,11 +137,6 @@ pub(crate) fn wait_for_managed_attach_socket(
     exec: Option<&ExecConfig>,
     worker: &mut VmWorkerGuard,
 ) -> Result<()> {
-    if console_port_arm_active() {
-        return wait_for_console_port_ready(managed, managed_attach_ready_timeout()?, || {
-            worker.try_wait()
-        });
-    }
     wait_for_managed_attach_socket_with(
         managed,
         exec,
@@ -243,6 +270,18 @@ where
                 managed.attach_socket.display(),
                 socket_path_bytes(&managed.attach_socket),
                 LINUX_UNIX_SOCKET_PATH_LIMIT
+            );
+        }
+        if console_port_arm_active() {
+            // The port arm has no guest vsock attach socket to probe: the pump's
+            // status file is the readiness fact, and its relay socket is handed
+            // to the caller there.
+            return wait_for_console_port_ready(
+                managed,
+                options.timeout,
+                ops,
+                identity_scope,
+                &mut poll_worker,
             );
         }
         match prepare_attach_socket(managed, ops, identity_scope) {
@@ -940,6 +979,24 @@ mod tests {
 
     struct NoopIdentityScope;
 
+    /// Socket repairs are no-ops here: the real ones chown a socket to the
+    /// attach uid, which a test process cannot do.
+    struct NoopSocketOps;
+
+    impl SocketOps for NoopSocketOps {
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            std::fs::symlink_metadata(path)
+        }
+
+        fn chown(&self, _path: &Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn chmod(&self, _path: &Path, _mode: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     impl FilesystemIdentityScope for NoopIdentityScope {
         fn with_namespace_root<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
             operation()
@@ -1036,10 +1093,16 @@ mod tests {
         std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
         std::fs::write(&status_path, "state=ready\nport=cang-pty\n").expect("status file");
         let mut polls = 0;
-        wait_for_console_port_ready(&managed, Duration::from_secs(1), || {
-            polls += 1;
-            Ok(None)
-        })
+        wait_for_console_port_ready(
+            &managed,
+            Duration::from_secs(1),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || {
+                polls += 1;
+                Ok(None)
+            },
+        )
         .expect("a ready status file satisfies readiness");
         assert!(polls <= 1, "the first poll already saw the file");
     }
@@ -1052,10 +1115,16 @@ mod tests {
         std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
 
         let mut polls = 0;
-        let err = wait_for_console_port_ready(&managed, Duration::from_millis(50), || {
-            polls += 1;
-            Ok(None)
-        })
+        let err = wait_for_console_port_ready(
+            &managed,
+            Duration::from_millis(50),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || {
+                polls += 1;
+                Ok(None)
+            },
+        )
         .expect_err("an absent status file is not readiness");
         let message = format!("{err:#}");
         assert!(
@@ -1064,8 +1133,14 @@ mod tests {
         );
         assert!(polls > 1, "the gate polls until its deadline");
 
-        let err = wait_for_console_port_ready(&managed, Duration::from_millis(50), || Ok(Some(0)))
-            .expect_err("a dead worker is reported");
+        let err = wait_for_console_port_ready(
+            &managed,
+            Duration::from_millis(50),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || Ok(Some(0)),
+        )
+        .expect_err("a dead worker is reported");
         let message = format!("{err:#}");
         assert!(
             message.contains(

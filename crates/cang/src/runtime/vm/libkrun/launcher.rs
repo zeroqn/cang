@@ -453,7 +453,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         self.configure_nested_virt(builder)?;
         self.configure_transparent_huge_pages(builder)?;
         let console_log = self.configure_console(devices, config)?;
-        self.configure_proto_pty_console(devices)?;
+        self.configure_proto_pty_console(devices, config)?;
 
         let overlay = setup("krun_fs_overlay_new", self.api.fs_overlay_new())?;
         tracing::debug!(builder = *builder, "krun_payload_load_krunfw: begin");
@@ -704,11 +704,16 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
     ///
     /// Env-gated the way `CANG_PROTO_EXTRA_DISK` is, and a launch without the
     /// variable is unchanged.
-    fn configure_proto_pty_console(&mut self, devices: Handle) -> Result<()> {
+    fn configure_proto_pty_console(
+        &mut self,
+        devices: Handle,
+        config: &LaunchConfig,
+    ) -> Result<()> {
         const PROTO_PTY_CONSOLE_ENV: &str = "CANG_PROTO_PTY_CONSOLE";
         const PROTO_PTY_PORT_NAME: &str = "cang-pty";
         const PROTO_PTY_INPUT_FILE: &str = "cang-pty-in";
         const PROTO_PTY_OUTPUT_FILE: &str = "cang-pty-out";
+        const PROTO_PTY_RELAY_ENV: &str = "CANG_PROTO_PTY_RELAY";
         let Some(dir) = std::env::var_os(PROTO_PTY_CONSOLE_ENV) else {
             return Ok(());
         };
@@ -732,6 +737,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             .open(&input_path)
             .with_context(|| format!("failed to open '{}'", input_path.display()))?;
         let output = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&output_path)
@@ -745,20 +751,69 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             "krun_console_device_builder",
             self.api.console_device_builder(),
         )?;
-        setup(
-            "krun_console_builder_add_inout_port proto PTY",
-            self.api.console_builder_add_inout_port(
-                builder,
-                PROTO_PTY_PORT_NAME,
-                Some(input.as_raw_fd()),
-                Some(output.as_raw_fd()),
-            ),
-        )?;
+        // A relay launch hands the port the *peers* of two socketpairs and keeps
+        // the other ends for its own pump, so both directions behave like streams
+        // (a zero-length read means the far side closed). The file shape stays for
+        // the transport arms, which drive the port's bytes from outside the
+        // process.
+        let relay = std::env::var_os(PROTO_PTY_RELAY_ENV).is_some();
+        let relay_pair = match (&config.managed_session, relay) {
+            (Some(_), true) => {
+                let (port_in, host_writes) = std::os::unix::net::UnixStream::pair()
+                    .context("failed to create the console-port input pair")?;
+                let (port_out, host_reads) = std::os::unix::net::UnixStream::pair()
+                    .context("failed to create the console-port output pair")?;
+                Some((port_in, host_writes, port_out, host_reads))
+            }
+            _ => None,
+        };
+        match &relay_pair {
+            Some((port_in, _, port_out, _)) => setup(
+                "krun_console_builder_add_inout_port proto PTY",
+                self.api.console_builder_add_inout_port(
+                    builder,
+                    PROTO_PTY_PORT_NAME,
+                    Some(port_in.as_raw_fd()),
+                    Some(port_out.as_raw_fd()),
+                ),
+            )?,
+            None => setup(
+                "krun_console_builder_add_inout_port proto PTY",
+                self.api.console_builder_add_inout_port(
+                    builder,
+                    PROTO_PTY_PORT_NAME,
+                    Some(input.as_raw_fd()),
+                    Some(output.as_raw_fd()),
+                ),
+            )?,
+        };
         let device = setup(
             "krun_console_builder_build proto PTY",
             self.api.console_builder_build(builder),
         )?;
         add_device(&mut self.api, devices, device)?;
+        // The CLI reachability half (ticket 06): the worker owns the port's fds, so
+        // it publishes a listener and pumps `client <-> port` for the CLI's attach
+        // code. Without a task directory (an unmanaged launch) there is nobody to
+        // attach, so the relay is skipped.
+        if let (Some((_, host_writes, _, host_reads)), Some(managed)) =
+            (relay_pair, &config.managed_session)
+            && let Some(task_dir) = managed.guest_kernel_console_log.parent()
+        {
+            let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(task_dir);
+            crate::runtime::vm::libkrun::proto_pty_relay::spawn(
+                File::from(std::os::fd::OwnedFd::from(host_writes)),
+                File::from(std::os::fd::OwnedFd::from(host_reads)),
+                &socket,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to start the console-port relay for '{}'",
+                    socket.display()
+                )
+            })?;
+            tracing::debug!(path = %socket.display(), "krun_console_builder_add_inout_port: proto PTY relay ready");
+        }
         tracing::debug!("krun_console_builder_add_inout_port: proto PTY complete");
         Ok(())
     }

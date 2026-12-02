@@ -15,3 +15,18 @@ CLI) needs the same listener first, so the relay is the smaller step.
 
 Not done here because it is a new process-boundary component: its failure mode
 takes down the arm that works today, so it gets its own build-and-boot cycle.
+
+**Landed and measured, 2026-12-02.** The worker publishes `<task>/pty-port.sock`
+and pumps `client <-> port` byte-transparently (`proto_pty_relay`); the helper
+hands the socket to the caller once the pump's status says ready; and in the port
+arm the CLI's attach socket *is* that socket. One boot proves the chain: the CLI's
+own stdout carried the pump's PTY output (`bash-5.3# … logout`) and `cang` exited
+0, with no change to the CLI's attach code (`notes/06`).
+
+Left in this ticket's scope, deliberately un-finished:
+
+- `Busy` / `ForceAttach` / takeover at the relay (it currently lets a new client
+  take over silently, one client at a time).
+- Interactive input *through the CLI*: needs a terminal, so it is unproven here
+  (input on the port itself is proven in `notes/05`).
+- The client's initial size ([04](04-frame-delivery-parity.md)).
