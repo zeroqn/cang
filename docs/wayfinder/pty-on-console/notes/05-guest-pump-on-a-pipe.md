@@ -138,3 +138,46 @@ session ended; no `console-port-stall` episode (the sink was drained).
    before or with the first output (ticket [04](../../tickets/04-frame-delivery-parity.md)
    territory).
 
+## Fourth half (same day): the launch passes its readiness gate - `cang` exits 0
+
+Arm `pump-1`, re-run after two host fixes. Result: **`cang_exit=0`**, with the
+pump's frames intact in one boot:
+
+| host sent | decoded from the port |
+|---|---|
+| — | `Data`: `bash-5.3#` prompt |
+| `Data("stty size\r")` | `Data("24 80\n")` |
+| `Resize { rows: 40, cols: 120 }` | — |
+| `Data("stty size\r")` | **`Data("40 120\n")`** |
+| `Data("exit\r")` | `Data("logout\n")`, then `Exit { code: 0 }` |
+
+and the readiness fact on disk (preserved with `--preserve-debug`):
+
+```
+<task>/rootfs-btrfs-snapshot/status/pty-port.status
+state=ready
+port=cang-pty
+device=/dev/vport1p0
+pump=console-port
+```
+
+What changed to get there, and the two things it taught:
+
+1. **Readiness is the guest's status file** (`managed_ready::
+   wait_for_console_port_ready`). The guest writes it as soon as it opens the
+   port (`write_pty_port_status`); the helper polls it instead of the guest's
+   vsock attach socket, under the same worker-exit and deadline checks.
+2. **The file is not under `prepared-root/status`.** A block-root launch puts the
+   rendezvous share at `rootfs-btrfs-snapshot`, so the guest's `/run/cang`
+   appears at `<task>/rootfs-btrfs-snapshot/status/` - the first version of the
+   gate looked only at `prepared-root/status` and never saw it. The gate now
+   tries both share names, and the reason is recorded where it is read
+   (`console_port_status_paths`).
+3. **The CLI's own attach step still has no host side.** With readiness satisfied
+   the launch went on to the vsock attach handshake and died
+   `failed to attach … ready socket …: Permission denied`, which is the socket
+   the guest would have served. For the arm, a launch with the selector set now
+   waits for the helper like a launch with nothing attached, so the pump's
+   behaviour can be measured; **accepting attach clients on the port is ticket
+   06**, and the client's initial size (ticket 04) travels with that handshake.
+

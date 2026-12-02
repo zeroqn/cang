@@ -103,3 +103,19 @@ task-dir socket path.
   `ManagedSessionConfig::guest_port` - there is no guest attach port any more.
 - Consequence for [05](05-guest-pump-on-a-pipe.md): the pump needs no client
   identity and no in-band header, only the poll set and the `POLLHUP` handling.
+
+**Host half landed, 2026-12-02:** readiness for the port arm is now the guest's
+own announcement. The pump writes `pty-port.status`
+(`state=ready port=cang-pty device=/dev/vport1p0`) as soon as it opens the port,
+and the helper polls that file (`wait_for_console_port_ready`) under the same
+worker-exit and deadline checks as the socket gate. The file appears at
+`<task>/rootfs-btrfs-snapshot/status/pty-port.status` on a block root (measured),
+so the gate tries that share name and `prepared-root/status` for the other root
+mode. A launch with the selector set then waits for the helper instead of
+attempting the vsock attach, and **`cang` exits 0** (`notes/05` §fourth half).
+
+Still this ticket's work, for the real accept model: a listener the **CLI**
+reaches (the worker owns the port fds, so the CLI cannot be the port's host
+side), `Busy`/`ForceAttach` at that listener, a client socket close turned into
+`PORT_OPEN 0`, and the client's initial size carried at attach
+([04](04-frame-delivery-parity.md)).

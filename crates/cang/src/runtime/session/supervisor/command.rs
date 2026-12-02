@@ -165,7 +165,14 @@ pub(crate) fn run_helper_process(
                 "failed while waiting for managed cang attach readiness",
             ));
         }
-        if !initial_attach.attaches() {
+        // The console-port arm (map `pty-on-console`, ticket 05) has no guest-side
+        // vsock attach to complete: the guest pump serves the port instead, and
+        // the worker holds the port's host side. Accepting attach clients there
+        // is ticket 06, so for now this launch waits for the helper like a
+        // launch with nothing attached.
+        let console_port_arm =
+            crate::runtime::session::pty_console_port::guest_env_pair_from_process_env().is_some();
+        if !initial_attach.attaches() || console_port_arm {
             // No terminal is attached (a workspace server): the managed session
             // still exists - its readiness gate above repaired the exec socket
             // and captured the helper's logs - but nothing reads the guest's
