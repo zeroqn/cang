@@ -141,6 +141,16 @@ Reached when all five hold, on live guests:
 - [Which vport does the PTY port become, and how does the guest address it?](tickets/03-which-vport-does-the-port-become.md): the port id is the builder's zero-based index and the device index is the guest's global probe order (launch-mode dependent), so the only stable handle is a **named** port discovered at `/sys/class/virtio-ports/*/name`; recommendation is a dedicated console device with one port named `cang-pty` attached before the balloon.
 
 ## Not yet specified
+- **The data-port handshake itself is now the frontier, not the PTY**: a named
+  data port gets `PORT_READY` and a device->guest `PORT_OPEN` but not reliably
+  the guest's `PORT_OPEN`, and the guest-visible result differs by how many
+  console devices a launch attaches (blocked vs silent-success) -
+  [notes/01](notes/01-console-port-transport.md) §6. Either that is explained and
+  fixed in the fork's console device, or the PTY port becomes a **console
+  (`hvc`) port**, which never takes the gated data-port write path
+  (`virtio_console.c:747-756`) and so never blocks there. Both routes are now
+  candidates; which one the destination uses is a decision, not an assumption.
+
 - **Open lever question (measured 2026-12-02)**: the fork's console device is
   **not** enough as it is. Guest->host on a named data port blocks in
   `wait_port_writable` because the device->guest `PORT_OPEN` queued on

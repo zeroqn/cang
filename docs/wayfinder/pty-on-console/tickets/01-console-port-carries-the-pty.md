@@ -86,3 +86,18 @@ guest's `PORT_OPEN`), which retires §3's reasoning and narrows the block to the
 guest's `outvq_full` - a used buffer never comes back. Next arm: instrument the
 fork's console device (port start, control events, tx pops) and boot once with
 `--preserve-debug`. See [notes/01](../notes/01-console-port-transport.md) §5.
+
+
+**Third and fourth arms, 2026-12-02 (arms 7-10, instrumented):** the fork's
+console trace shows our port starting with both directions and receiving the
+guest's `PORT_READY`, but **no tx head from our port ever reaches the device** -
+the guest blocks before it hands a descriptor over. Removing the default console
+device to make the trace attributable (arm 10) changed the *result*: the port's
+threads never start, the guest never sends `PORT_OPEN`, nothing flows, and the
+guest's write returns `rc=0` with nobody draining it - a silent black hole.
+So the data-port handshake is **launch-dependent and not yet explained**, and
+§5's reasoning is not settled. See [notes/01](../notes/01-console-port-transport.md)
+§6, which states the open question. The next step is a handshake study, not more
+PTY plumbing: either the guest's `PORT_OPEN` delivery is understood and fixed, or
+the port becomes a console (`hvc`) port, which never takes the gated data-port
+write path.

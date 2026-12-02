@@ -1,0 +1,40 @@
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control cmd id=4294967295 event=0 value=1
+cang-proto-console: control rx done heads=2 payloads=1
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: queue kick idx=0
+cang-proto-console: control cmd id=0 event=3 value=1
+cang-proto-console: push open id=0 value=true
+cang-proto-console: control rx done heads=2 payloads=1
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control rx done heads=1 payloads=0
+cang-proto-console: control cmd id=4294967295 event=0 value=1

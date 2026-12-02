@@ -116,3 +116,59 @@ event, every tx pop/used-return) and boots once with `--preserve-debug`, instead
 of inferring a third time. The retry commit stays (it removes a genuine stranding
 path for a message pushed into an empty control queue) but it is **not** proven
 to be the fix for this arm, and it must not be presented as one.
+
+## 6. Arms 7-10: instrumented, and the handshake turns out to be launch-dependent
+
+The fork's console device now carries a temporary `CANG_PROTO_CONSOLE_TRACE`
+trace (port start, every control command, every control-rx outcome, every queue
+kick, every tx head) - fork commit `c6e786b6`, still on
+`wayfinder/console-rx-retry`, still **temporary**. The trace reaches the worker
+only because `helper_env` passes `CANG_PROTO_CONSOLE_TRACE` through, and the fork
+edit reaches the build only through the `--override-input libkrun-src` route
+(§5). Arm 7/8 (`--preserve-debug`, `--log-level trace`) read the fork's own
+log at `tasks/<task>/helper.stderr.log`.
+
+What the trace proved, with the default console still attached (arms 9/10):
+
+- Our port **does** start, both directions: `port start id=0 input=true
+  output=true` - the only port in the launch with both halves.
+- The guest's `PORT_READY` arrives (`control cmd id=0 event=3 value=1`) and the
+  device pushes the open (`push open id=0 value=true`), so the device side of the
+  handshake happens.
+- **No `tx head` and no `Tx add used` line ever belongs to our port** - the
+  guest's 23-byte write never enters the device; the guest blocks before it
+  hands a descriptor over (`wchan=wait_port_writable`).
+
+Then arm 10 removed the ambiguity the trace could not resolve - two console
+devices share one VMM process, so a control payload or tx head cannot be
+attributed to either - by attaching **only** the proto console device
+(`configure_console` returns early when `CANG_PROTO_PTY_CONSOLE` is set). That
+changed the result:
+
+- `port start`: **no line at all** - the port's I/O threads never start.
+- The guest **never sends `PORT_OPEN`**: the trace shows `DEVICE_READY` and
+  `PORT_READY` only, no `event=6`.
+- host->guest delivers **nothing** (the read returns no bytes).
+- and the guest's write **returns `rc=0`** with nothing drained: the guest is
+  told the host is connected, queues the bytes, and nobody ever serves the queue
+  - a silent black hole rather than the earlier block.
+
+So the same port code yields *three different* guest-visible behaviours
+(blocked / silent-success) depending on how many console devices the launch
+attaches, and the `PORT_OPEN` direction guest->host is not reliably delivered.
+That is the open question, stated as a question and not as a cause:
+
+> Why does a named data port on a dedicated console device get `PORT_READY` and
+> a device->guest `PORT_OPEN`, but not the guest's own `PORT_OPEN`, while the
+> same port on a launch that also carries the default console does get it?
+
+Nothing in §5's reasoning should be quoted as settled. What *is* settled across
+all four arms: a named port is addressable and unambiguous
+(`/sys/class/virtio-ports/*/name`, §2), the vport is `0600 root` and
+single-opener, and the guest's write path is gated on the guest's own
+`host_connected` flag - which is why a data port can block *or* silently drop
+depending on the handshake, whereas cang's existing console ports never can.
+
+Raw logs: `notes/01-assets/` (arms 2, 3, 6) and the preserved task dirs
+`/home/dev/disp/cang/cang-pty-console/tasks/cang-pty-console-{987079,987520,
+998536,1008801}/`.

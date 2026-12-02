@@ -811,6 +811,15 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             }
             None => None,
         };
+        if std::env::var_os("CANG_PROTO_PTY_CONSOLE").is_some() {
+            // Arm isolation: two console devices share one process, so the
+            // console trace cannot attribute a control payload or a tx head to
+            // either of them. A proto arm keeps only the port under test.
+            tracing::debug!(
+                "krun_console_device_builder: default console skipped (proto arm)"
+            );
+            return Ok(console_log);
+        }
         tracing::debug!("krun_console_device_builder: default console begin");
         let builder = setup(
             "krun_console_device_builder",
