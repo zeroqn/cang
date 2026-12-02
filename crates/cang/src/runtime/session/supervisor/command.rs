@@ -165,6 +165,17 @@ pub(crate) fn run_helper_process(
                 "failed while waiting for managed cang attach readiness",
             ));
         }
+        // The console-port arm (map `pty-on-console`, ticket 06) has no guest-side
+        // vsock attach port: the worker publishes `pty-port.sock` and relays it to
+        // the console port, so an attached terminal talks to that socket instead.
+        // The transport selector decides this, not an experiment flag: the console
+        // port is the default and `CANG_PTY_TRANSPORT=vsock` keeps the old path.
+        let console_port_arm = crate::runtime::session::pty_console_port::arm_active();
+        let attach_socket = if console_port_arm {
+            crate::runtime::vm::libkrun::proto_pty_relay::socket_path(&active_task.task_dir)
+        } else {
+            managed.attach_socket.clone()
+        };
         if !initial_attach.attaches() {
             // No terminal is attached (a workspace server): the managed session
             // still exists - its readiness gate above repaired the exec socket
@@ -185,7 +196,7 @@ pub(crate) fn run_helper_process(
             |code| managed_exit_marker::write_observed_guest_exit(&active_task.task_dir, code);
         let attach_result = profiler.measure_result("helper_initial_attach", || {
             attach::attach_to_ready_socket_with_input_policy_and_exit_observer(
-                &managed.attach_socket,
+                &attach_socket,
                 initial_attach.detaches_after_initial_output(),
                 attach_input_policy,
                 Some(&exit_observer),
@@ -845,6 +856,20 @@ fn helper_env(
     if let Some(fd) = managed_ready_fd {
         env.push((OsString::from(READY_FD_ENV), OsString::from(fd.to_string())));
     }
+    // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port lives
+    // in the launcher, so the directory has to survive the helper exec and the
+    // VM-worker fork. Passed through by value, the way the render-server fd is.
+    if let Some(value) = std::env::var_os("CANG_PROTO_PTY_CONSOLE") {
+        env.push((OsString::from("CANG_PROTO_PTY_CONSOLE"), value));
+    }
+    // Readiness for that arm is the guest pump's status file, so the helper
+    // has to know which arm it is serving (map `pty-on-console`, ticket 02).
+    if let Some(value) = std::env::var_os("CANG_PTY_TRANSPORT") {
+        env.push((OsString::from("CANG_PTY_TRANSPORT"), value));
+    }
+    if let Some(value) = std::env::var_os("CANG_PTY_CONSOLE_PORT") {
+        env.push((OsString::from("CANG_PTY_CONSOLE_PORT"), value));
+    }
     if let Some(_render_server) = render_server_env {
         // The runner child exports its own environment before exec; the helper
         // only needs the parent end of the socketpair, carried by fd number so
@@ -861,6 +886,17 @@ fn helper_env(
         // in-process vrend, not by the standalone render server, so this opt-in
         // has to reach the helper (and the VM worker forked from it).
         env.push((OsString::from(VREND_GBM_LAYOUT_ENV), OsString::from("1")));
+    }
+    // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port lives
+    // in the launcher, so its directory has to survive the helper exec and the
+    // VM-worker fork; the trace has to reach the VM worker, which is the process
+    // that owns the console device. Passed through by value, the way the
+    // render-server fd is.
+    if let Some(value) = std::env::var_os("CANG_PROTO_PTY_CONSOLE") {
+        env.push((OsString::from("CANG_PROTO_PTY_CONSOLE"), value));
+    }
+    if let Some(value) = std::env::var_os("CANG_PROTO_CONSOLE_TRACE") {
+        env.push((OsString::from("CANG_PROTO_CONSOLE_TRACE"), value));
     }
     env
 }

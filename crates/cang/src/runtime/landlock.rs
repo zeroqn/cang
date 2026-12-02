@@ -692,6 +692,20 @@ fn classify_fd(
         // the accepted descriptor did not already grant.
         return Some(RetainedFdClass::StdioDuplicate);
     }
+    // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port is
+    // backed by two files under `CANG_PROTO_PTY_CONSOLE`, opened by the
+    // launcher while the console device is built - before this inventory runs,
+    // like the managed console log. They are descriptors we asked for, not a
+    // leak, so they carry that class until the arm's transport is decided.
+    if let Some(dir) = std::env::var_os("CANG_PROTO_PTY_CONSOLE") {
+        let dir = PathBuf::from(dir);
+        if !dir.as_os_str().is_empty()
+            && (target == dir.join("cang-pty-in").display().to_string()
+                || target == dir.join("cang-pty-out").display().to_string())
+        {
+            return Some(RetainedFdClass::ManagedConsoleLog);
+        }
+    }
     if target.starts_with("anon_inode:")
         || target.starts_with("socket:")
         || target.starts_with("pipe:")

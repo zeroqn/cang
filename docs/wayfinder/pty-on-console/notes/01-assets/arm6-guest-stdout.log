@@ -1,0 +1,22 @@
+== id: uid=0(root) gid=0(root) groups=0(root)
+== sysfs for the port
+total 0
+-r--r--r-- 1 root root 4096 Dec  2 06:27 dev
+lrwxrwxrwx 1 root root    0 Dec  2 06:27 device -> ../../../virtio2
+-r--r--r-- 1 root root 4096 Dec  2 06:27 name
+lrwxrwxrwx 1 root root    0 Dec  2 06:27 subsystem -> ../../../../../../class/virtio-ports
+-rw-r--r-- 1 root root 4096 Dec  2 06:27 uevent
+== host -> guest (expect the 30 canned bytes)
+0000000   H   E   L   L   O   -   F   R   O   M   -   H   O   S   T   -
+0000020   I   N   P   U   T   -   1   2   3   4   5   6   7  \n
+0000036
+== guest -> host write, in the background so we can inspect it
+== writer state: pid=843
+wchan=wait_port_writable
+state=S
+Name:	probe-vport.sh
+State:	S (sleeping)
+== second attempt: separate write-only descriptor, 2s timeout
+sh: line 1: /dev/vport2p0: Device or resource busy
+RESULT: separate write-only descriptor still blocked (rc=1)
+/workspace/probe-vport.sh: line 29:   843 Killed                     ( printf 'GUEST-WROTE-ON-CANG-PTY' 1>&3; echo "WRITE-RETURNED $?" ) > /workspace/write.result 2>&1

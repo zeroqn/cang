@@ -1153,6 +1153,7 @@ fn managed_session_adds_vsock_listener_and_starts_before_host_socket_exists() {
     let (_dir, socket) = managed_attach_socket_path();
     let calls = Rc::new(RefCell::new(Vec::new()));
     DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
+        .with_pty_transport(false)
         .start_enter(&managed_config(&socket))
         .expect("managed launch should succeed");
 
@@ -1197,6 +1198,7 @@ fn managed_session_routes_the_kernel_console_to_a_file() {
     let (_dir, socket) = managed_attach_socket_path();
     let calls = Rc::new(RefCell::new(Vec::new()));
     DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
+        .with_pty_transport(false)
         .start_enter(&managed_config(&socket))
         .expect("managed launch should succeed");
 

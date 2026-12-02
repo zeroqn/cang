@@ -8,8 +8,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,10 @@ const CONNECT_RETRY: Duration = Duration::from_millis(50);
 const READY_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const READY_CONNECT_RETRY: Duration = Duration::from_millis(10);
 const IO_BUF_SIZE: usize = 16 * 1024;
+/// How many data frames may wait behind one blocked write before stdin parks.
+const INPUT_DATA_QUEUE_DEPTH: usize = 64;
+/// How long the input writer waits for a data frame before checking control.
+const INPUT_QUEUE_POLL_MS: u64 = 5;
 const ATTACH_IO_POLL_MS: i32 = 100;
 const DAEMON_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -406,20 +410,22 @@ fn attach_stream_after_hello(
     let initial_size = terminal_size(libc::STDIN_FILENO);
     let mut raw = RawTerminalMode::enter(libc::STDIN_FILENO)?;
     write_initial_attach_frames(&mut stream, initial_size)?;
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let (writer, writer_thread) = InputSink::spawn(stream.try_clone()?)?;
     let active = Arc::new(AtomicBool::new(true));
-    let stdin_writer = writer.clone();
+    let stdin_sink = writer.clone();
     let stdin_active = active.clone();
     let stdin_input_policy = input_policy.clone();
     let stdin_thread =
-        thread::spawn(move || proxy_stdin(stdin_writer, stdin_active, stdin_input_policy));
+        thread::spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy));
 
     let outcome = proxy_remote(stream, &input_policy, exit_observer);
     if let Some(raw) = raw.as_mut() {
         raw.restore_now();
     }
-    active.store(false, Ordering::Release);
     let _ = stdin_thread.join();
+    writer.report();
+    drop(writer);
+    let _ = writer_thread.join();
     outcome
 }
 
@@ -443,13 +449,13 @@ fn attach_stream_after_hello_daemon_with_tty_check(
     let initial_size = terminal_size(libc::STDIN_FILENO);
     let mut raw = RawTerminalMode::enter(libc::STDIN_FILENO)?;
     write_initial_attach_frames(&mut stream, initial_size)?;
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let (writer, writer_thread) = InputSink::spawn(stream.try_clone()?)?;
     let active = Arc::new(AtomicBool::new(true));
-    let stdin_writer = writer.clone();
+    let stdin_sink = writer.clone();
     let stdin_active = active.clone();
     let stdin_input_policy = input_policy.clone();
     let stdin_thread =
-        thread::spawn(move || proxy_stdin(stdin_writer, stdin_active, stdin_input_policy));
+        thread::spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy));
 
     let mut stdout = std::io::stdout().lock();
     let outcome = proxy_remote_until_daemon_idle(
@@ -466,6 +472,9 @@ fn attach_stream_after_hello_daemon_with_tty_check(
     }
     active.store(false, Ordering::Release);
     let _ = stdin_thread.join();
+    writer.report();
+    drop(writer);
+    let _ = writer_thread.join();
     outcome
 }
 
@@ -513,7 +522,7 @@ where
 }
 
 fn proxy_stdin(
-    writer: Arc<Mutex<UnixStream>>,
+    sink: InputSink,
     active: Arc<AtomicBool>,
     input_policy: AttachInputPolicy,
 ) -> Result<()> {
@@ -533,8 +542,8 @@ fn proxy_stdin(
                 ),
             );
             write_to_guest(
-                &writer,
-                &Frame::Resize {
+                &sink,
+                Frame::Resize {
                     rows: size.rows,
                     cols: size.cols,
                 },
@@ -545,7 +554,7 @@ fn proxy_stdin(
                 let mut output = Vec::new();
                 filter.flush_incomplete_escape_sequence(&mut output);
                 write_host_input_data_to_guest(
-                    &writer,
+                    &sink,
                     &input_policy,
                     "host-to-guest-stdin-flush",
                     output,
@@ -559,7 +568,7 @@ fn proxy_stdin(
                 let mut output = Vec::new();
                 filter.flush_pending(&mut output);
                 let _ = write_host_input_data_to_guest(
-                    &writer,
+                    &sink,
                     &input_policy,
                     "host-to-guest-stdin-eof",
                     output,
@@ -571,7 +580,7 @@ fn proxy_stdin(
                             "detach",
                             "direction=host-to-guest reason=stdin-eof",
                         );
-                        let _ = write_to_guest(&writer, &Frame::Detach);
+                        let _ = write_to_guest(&sink, Frame::Detach);
                     }
                     StdinEofAction::SendEndOfInput => {
                         trace_event_from_env(
@@ -584,7 +593,7 @@ fn proxy_stdin(
                         // end-of-input byte for a command that reads stdin to
                         // finish instead of waiting forever.
                         let _ = write_host_input_data_to_guest(
-                            &writer,
+                            &sink,
                             &input_policy,
                             "host-to-guest-stdin-end-of-input",
                             vec![PTY_END_OF_INPUT_BYTE],
@@ -606,7 +615,7 @@ fn proxy_stdin(
         let mut output = Vec::with_capacity(n);
         if filter.push(&buf[..n], &mut output) {
             write_host_input_data_to_guest(
-                &writer,
+                &sink,
                 &input_policy,
                 "host-to-guest-stdin-detach",
                 output,
@@ -616,16 +625,16 @@ fn proxy_stdin(
                 "detach",
                 "direction=host-to-guest reason=detach-key",
             );
-            write_to_guest(&writer, &Frame::Detach)?;
+            write_to_guest(&sink, Frame::Detach)?;
             return Ok(());
         }
-        write_host_input_data_to_guest(&writer, &input_policy, "host-to-guest-stdin", output)?;
+        write_host_input_data_to_guest(&sink, &input_policy, "host-to-guest-stdin", output)?;
     }
     Ok(())
 }
 
 fn write_host_input_data_to_guest(
-    writer: &Arc<Mutex<UnixStream>>,
+    sink: &InputSink,
     input_policy: &AttachInputPolicy,
     trace_label: &str,
     output: Vec<u8>,
@@ -635,7 +644,7 @@ fn write_host_input_data_to_guest(
         return Ok(());
     }
     trace_data_from_env("host", trace_label, &output);
-    write_to_guest(writer, &Frame::Data(output))
+    sink.data(Frame::Data(output))
 }
 
 fn strip_focus_input(input: &[u8]) -> Vec<u8> {
@@ -658,11 +667,132 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-fn write_to_guest(writer: &Arc<Mutex<UnixStream>>, frame: &Frame) -> Result<()> {
-    let mut writer = writer
-        .lock()
-        .map_err(|_| anyhow!("attach writer lock poisoned"))?;
-    write_frame(&mut *writer, frame)
+/// One writer thread for everything the CLI sends to the guest, so a blocked data
+/// write no longer holds the lock that `Resize` and `Detach` need (map
+/// `pty-on-console`, ticket 06).
+///
+/// Two lanes: `control` is unbounded and always drained first, `data` is bounded
+/// and is what a stalled socket parks. The counters say what the terminal
+/// experienced - the deepest data backlog and the time the writer spent blocked -
+/// instead of leaving it implicit.
+#[derive(Clone)]
+struct InputSink {
+    control: mpsc::Sender<Frame>,
+    data: mpsc::SyncSender<Frame>,
+    queued: Arc<AtomicUsize>,
+    high_water: Arc<AtomicUsize>,
+    blocked_micros: Arc<AtomicU64>,
+}
+
+impl InputSink {
+    /// Start the writer on `stream`'s write half. The caller keeps the handle to
+    /// join it once stdin stops feeding.
+    fn spawn(stream: UnixStream) -> std::io::Result<(Self, thread::JoinHandle<()>)> {
+        let (control_tx, control_rx) = mpsc::channel::<Frame>();
+        let (data_tx, data_rx) = mpsc::sync_channel::<Frame>(INPUT_DATA_QUEUE_DEPTH);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let blocked_micros = Arc::new(AtomicU64::new(0));
+        let writer_queued = queued.clone();
+        let writer_high_water = high_water.clone();
+        let writer_blocked = blocked_micros.clone();
+        let mut writer = stream;
+        let handle = thread::spawn(move || {
+            drain_input_frames(
+                &control_rx,
+                &data_rx,
+                &mut writer,
+                &writer_queued,
+                &writer_high_water,
+                &writer_blocked,
+            );
+        });
+        Ok((
+            Self {
+                control: control_tx,
+                data: data_tx,
+                queued,
+                high_water,
+                blocked_micros,
+            },
+            handle,
+        ))
+    }
+
+    fn control(&self, frame: Frame) {
+        let _ = self.control.send(frame);
+    }
+
+    fn data(&self, frame: Frame) -> Result<()> {
+        let depth = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+        let high = self.high_water.load(Ordering::Relaxed);
+        if depth > high {
+            self.high_water.store(depth, Ordering::Relaxed);
+        }
+        self.data
+            .send(frame)
+            .map_err(|_| anyhow!("attach input writer stopped"))
+    }
+
+    fn report(&self) {
+        trace_event_from_env(
+            "host",
+            "input_writer",
+            &format!(
+                "data_high_water={} writer_blocked_ms={}",
+                self.high_water.load(Ordering::Relaxed),
+                self.blocked_micros.load(Ordering::Relaxed) / 1000
+            ),
+        );
+    }
+}
+
+/// Drain the two input lanes into `writer`: control first, every time round, so a
+/// resize or a detach is never behind a data backlog. Returns when both lanes are
+/// closed (stdin stopped) or the writer fails.
+fn drain_input_frames<W: Write>(
+    control: &mpsc::Receiver<Frame>,
+    data: &mpsc::Receiver<Frame>,
+    writer: &mut W,
+    queued: &AtomicUsize,
+    high_water: &AtomicUsize,
+    blocked_micros: &AtomicU64,
+) {
+    loop {
+        while let Ok(frame) = control.try_recv() {
+            let started = Instant::now();
+            if write_frame(writer, &frame).is_err() {
+                return;
+            }
+            let elapsed = started.elapsed();
+            if elapsed > Duration::from_micros(500) {
+                blocked_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+        match data.recv_timeout(Duration::from_millis(INPUT_QUEUE_POLL_MS)) {
+            Ok(frame) => {
+                let started = Instant::now();
+                if write_frame(writer, &frame).is_err() {
+                    return;
+                }
+                let elapsed = started.elapsed();
+                if elapsed > Duration::from_micros(500) {
+                    blocked_micros.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                }
+                queued.fetch_sub(1, Ordering::Relaxed);
+                let depth = queued.load(Ordering::Relaxed);
+                if depth > high_water.load(Ordering::Relaxed) {
+                    high_water.store(depth, Ordering::Relaxed);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+fn write_to_guest(sink: &InputSink, frame: Frame) -> Result<()> {
+    sink.control(frame);
+    Ok(())
 }
 
 enum StdinReadiness {
@@ -1296,7 +1426,7 @@ fn handle_remote_control_frame(
 
 fn proxy_remote_until_daemon_idle<W: Write>(
     stream: &mut UnixStream,
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &InputSink,
     stdout: &mut W,
     startup_timeout: Duration,
     idle_timeout: Duration,
@@ -1329,7 +1459,7 @@ struct DaemonIdleTimeouts {
 
 fn proxy_remote_until_daemon_idle_with_profile<W: Write, E: Write>(
     stream: &mut UnixStream,
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &InputSink,
     stdout: &mut W,
     stderr: &mut E,
     timeouts: DaemonIdleTimeouts,
@@ -1354,7 +1484,7 @@ fn proxy_remote_until_daemon_idle_with_profile<W: Write, E: Write>(
 
 fn proxy_remote_until_daemon_idle_loop<W: Write>(
     stream: &mut UnixStream,
-    writer: &Arc<Mutex<UnixStream>>,
+    writer: &InputSink,
     stdout: &mut W,
     timeouts: DaemonIdleTimeouts,
     profiler: &mut HostAttachProfiler,
@@ -1373,7 +1503,7 @@ fn proxy_remote_until_daemon_idle_loop<W: Write>(
         };
         match wait_for_remote_frame(stream.as_raw_fd(), timeout)? {
             RemoteReadiness::TimedOut if saw_output => {
-                write_to_guest(writer, &Frame::Detach)?;
+                write_to_guest(writer, Frame::Detach)?;
                 return Ok(AttachOutcome::Detached);
             }
             RemoteReadiness::TimedOut => {
@@ -1832,7 +1962,7 @@ mod tests {
     #[test]
     fn daemon_remote_proxy_detaches_after_first_output_idle() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let writer = Arc::new(Mutex::new(client.try_clone().unwrap()));
+        let (writer, _writer_thread) = InputSink::spawn(client.try_clone().unwrap()).unwrap();
         let server_thread = thread::spawn(move || {
             write_frame(&mut server, &Frame::Data(b"fish> ".to_vec())).unwrap();
             assert_eq!(read_frame(&mut server).unwrap(), Some(Frame::Detach));
@@ -1859,7 +1989,7 @@ mod tests {
     fn daemon_remote_proxy_observes_focus_enable_for_report_guard() {
         let policy = AttachInputPolicy::new(false, true);
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let writer = Arc::new(Mutex::new(client.try_clone().unwrap()));
+        let (writer, _writer_thread) = InputSink::spawn(client.try_clone().unwrap()).unwrap();
         let server_thread = thread::spawn(move || {
             write_frame(&mut server, &Frame::Data(b"\x1b[?1004h".to_vec())).unwrap();
             assert_eq!(read_frame(&mut server).unwrap(), Some(Frame::Detach));
@@ -1886,7 +2016,7 @@ mod tests {
     #[test]
     fn daemon_remote_proxy_returns_exit_before_idle_detach() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let writer = Arc::new(Mutex::new(client.try_clone().unwrap()));
+        let (writer, _writer_thread) = InputSink::spawn(client.try_clone().unwrap()).unwrap();
         let server_thread = thread::spawn(move || {
             write_frame(&mut server, &Frame::Data(b"booting".to_vec())).unwrap();
             write_frame(&mut server, &Frame::Exit { code: 9 }).unwrap();
@@ -1912,7 +2042,7 @@ mod tests {
     #[test]
     fn daemon_remote_proxy_times_out_without_initial_output() {
         let (mut client, _server) = UnixStream::pair().unwrap();
-        let writer = Arc::new(Mutex::new(client.try_clone().unwrap()));
+        let (writer, _writer_thread) = InputSink::spawn(client.try_clone().unwrap()).unwrap();
         let mut output = Vec::new();
 
         let err = proxy_remote_until_daemon_idle(
@@ -2380,7 +2510,7 @@ mod tests {
     #[test]
     fn daemon_attach_profile_reports_output_path() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let writer = Arc::new(Mutex::new(client.try_clone().unwrap()));
+        let (writer, _writer_thread) = InputSink::spawn(client.try_clone().unwrap()).unwrap();
         let server_thread = thread::spawn(move || {
             write_frame(&mut server, &Frame::Data(b"ready".to_vec())).unwrap();
             assert_eq!(read_frame(&mut server).unwrap(), Some(Frame::Detach));
@@ -2540,5 +2670,132 @@ mod outbound_tests {
         filler.join().expect("filler ends");
         let stats = queued.finish();
         assert!(stats.blocked_total > Duration::ZERO || stats.pending_max_bytes > 0);
+    }
+
+    /// A writer that records frames and blocks its first `write` until released,
+    /// so a test can queue a control frame while a data write is in flight.
+    struct GatedWriter {
+        log: Arc<Mutex<Vec<u8>>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        blocked_once: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.blocked_once.swap(true, Ordering::SeqCst) {
+                let (lock, cond) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cond.wait(released).unwrap();
+                }
+            }
+            self.log.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_control_frame_jumps_a_data_backlog() {
+        // Ticket 06: with a data write parked in the writer, a `Resize` queued
+        // afterwards must still go out before the rest of the data backlog.
+        let (control_tx, control_rx) = mpsc::channel::<Frame>();
+        let (data_tx, data_rx) = mpsc::sync_channel::<Frame>(64);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocked_once = Arc::new(AtomicBool::new(false));
+        let writer = GatedWriter {
+            log: log.clone(),
+            gate: gate.clone(),
+            blocked_once: blocked_once.clone(),
+        };
+        let queued = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let blocked_micros = Arc::new(AtomicU64::new(0));
+        let (queued_w, high_w, blocked_w) =
+            (queued.clone(), high_water.clone(), blocked_micros.clone());
+        let thread = std::thread::spawn(move || {
+            let mut writer = writer;
+            drain_input_frames(
+                &control_rx,
+                &data_rx,
+                &mut writer,
+                &queued_w,
+                &high_w,
+                &blocked_w,
+            );
+        });
+
+        // The writer parks on the first data frame.
+        queued.fetch_add(1, Ordering::Relaxed);
+        data_tx
+            .send(Frame::Data(b"first".to_vec()))
+            .expect("queue data");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !blocked_once.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            blocked_once.load(Ordering::SeqCst),
+            "the writer never parked"
+        );
+
+        // While it is parked, queue more data and then a control frame.
+        for _ in 0..4 {
+            queued.fetch_add(1, Ordering::Relaxed);
+            data_tx
+                .send(Frame::Data(b"later".to_vec()))
+                .expect("queue data");
+        }
+        control_tx
+            .send(Frame::Resize {
+                rows: 40,
+                cols: 120,
+            })
+            .expect("queue control");
+
+        // Release the parked write and let the lanes drain.
+        {
+            let (lock, cond) = &*gate;
+            *lock.lock().unwrap() = true;
+            cond.notify_all();
+        }
+        drop(data_tx);
+        drop(control_tx);
+        let _ = thread.join();
+
+        let bytes = log.lock().unwrap().clone();
+        let mut frames = Vec::new();
+        let mut remaining: &[u8] = &bytes;
+        while let Ok(Some(frame)) = cang_attach_protocol::read_frame(&mut remaining) {
+            frames.push(frame);
+        }
+        assert_eq!(
+            frames.len(),
+            6,
+            "one first data frame, four more and one resize: {frames:?}"
+        );
+        assert!(matches!(frames[0], Frame::Data(_)));
+        assert!(
+            matches!(
+                frames[1],
+                Frame::Resize {
+                    rows: 40,
+                    cols: 120
+                }
+            ),
+            "the resize must be the very next frame after the in-flight write: {frames:?}"
+        );
+        assert_eq!(
+            frames[2..]
+                .iter()
+                .filter(|f| matches!(f, Frame::Data(_)))
+                .count(),
+            4,
+            "the remaining data follows the resize"
+        );
     }
 }

@@ -1,0 +1,7 @@
+== id: uid=0(root) gid=0(root) groups=0(root)
+== host -> guest: expect the 30 canned bytes
+0000000
+== guest -> host: bounded write, then report what it did
+write.result: WRITE-RETURNED rc=0
+wchan=
+RESULT: done

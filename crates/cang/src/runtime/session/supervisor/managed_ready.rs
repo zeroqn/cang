@@ -7,12 +7,13 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::runtime::launch::config::{ExecConfig, ManagedSessionConfig};
 use crate::runtime::session::managed_attach_socket::LINUX_UNIX_SOCKET_PATH_LIMIT;
+use crate::runtime::session::pty_console_port;
 use crate::runtime::session::supervisor::identity::{
     FilesystemIdentityScope, RealFilesystemIdentityScope,
 };
@@ -26,6 +27,109 @@ const READY_POLL: Duration = Duration::from_millis(25);
 const HANDSHAKE_PROBE_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const ATTACH_SOCKET_MODE: u32 = 0o600;
 
+/// Readiness for the console-port arm (map `pty-on-console`, ticket 02's host
+/// half): the guest pump announces itself on the status channel, because this
+/// arm never binds the guest vsock attach socket. Once it has, the worker's relay
+/// socket is handed to the caller so the CLI can connect to it.
+fn wait_for_console_port_ready<F>(
+    managed: &ManagedSessionConfig,
+    timeout: Duration,
+    ops: &impl SocketOps,
+    identity_scope: &impl FilesystemIdentityScope,
+    mut poll_worker: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<Option<i32>>,
+{
+    let candidates = console_port_status_paths(managed);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = poll_worker()? {
+            bail!(
+                "vm-worker-exited-before-ready while waiting for the console-port pump status '{}': {}",
+                candidates[0].display(),
+                status_description(status)
+            );
+        }
+        if console_port_status_ready(managed).is_some() {
+            let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(
+                managed
+                    .guest_kernel_console_log
+                    .parent()
+                    .unwrap_or(Path::new(".")),
+            );
+            identity_scope
+                .with_namespace_root(|| repair_console_port_socket(managed, &socket, ops))
+                .with_context(|| {
+                    format!(
+                        "failed to hand the console-port relay socket '{}' to the caller",
+                        socket.display()
+                    )
+                })?;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for the console-port pump status (tried '{}' and '{}'; the guest never announced its pump)",
+                candidates[0].display(),
+                candidates[1].display()
+            );
+        }
+        thread::sleep(READY_POLL);
+    }
+}
+
+/// Hand the worker's relay socket to the caller: chown it to the attach socket's
+/// uid/gid and tighten it, exactly as the libkrun attach socket is handed over.
+/// The worker binds it as the guest's own uid, which the CLI cannot connect to.
+fn repair_console_port_socket(
+    managed: &ManagedSessionConfig,
+    socket: &Path,
+    ops: &impl SocketOps,
+) -> Result<()> {
+    ops.chown(socket, managed.attach_socket_uid, managed.attach_socket_gid)
+        .with_context(|| format!("failed to chown '{}'", socket.display()))?;
+    ops.chmod(socket, ATTACH_SOCKET_MODE)
+        .with_context(|| format!("failed to chmod '{}'", socket.display()))?;
+    Ok(())
+}
+
+/// Where a guest-written `/run/cang/pty-port.status` lands on the host.
+///
+/// The guest binds `/run/cang` onto the rendezvous share's `status` directory
+/// (`cang-guest-init` `runtime::cang::ensure_status_channel_mounted`), and the
+/// share is the rootfs snapshot on a block root and the prepared root otherwise
+/// (`docs/adr/0010`), so the file appears under one of those two names next to
+/// the task directory the kernel console log already names. Measured: a
+/// block-root launch writes it at `rootfs-btrfs-snapshot/status/pty-port.status`.
+fn console_port_status_paths(managed: &ManagedSessionConfig) -> Vec<PathBuf> {
+    let task_dir = managed
+        .guest_kernel_console_log
+        .parent()
+        .unwrap_or(Path::new("."));
+    ["rootfs-btrfs-snapshot", "prepared-root"]
+        .iter()
+        .map(|share| task_dir.join(share).join("status").join("pty-port.status"))
+        .collect()
+}
+
+fn console_port_status_ready(managed: &ManagedSessionConfig) -> Option<PathBuf> {
+    console_port_status_paths(managed).into_iter().find(|path| {
+        fs::read_to_string(path)
+            .map(|body| status_is_ready(&body))
+            .unwrap_or(false)
+    })
+}
+
+fn status_is_ready(body: &str) -> bool {
+    body.lines().any(|line| line.trim() == "state=ready")
+}
+
+/// Whether this launch serves the PTY over a virtio-console port (the arm's
+/// host-side selector, forwarded to the helper by `helper_env`).
+fn console_port_arm_active() -> bool {
+    pty_console_port::arm_active()
+}
 pub(crate) fn wait_for_managed_attach_socket(
     managed: &ManagedSessionConfig,
     exec: Option<&ExecConfig>,
@@ -78,6 +182,9 @@ fn parse_positive_duration_secs(name: &str, value: &str) -> Result<Duration> {
 struct ReadyOptions {
     timeout: Duration,
     poll: Duration,
+    /// Whether this launch serves the PTY over the console port, which replaces
+    /// the vsock attach socket with the guest pump's status file.
+    console_port_arm: bool,
 }
 
 impl ReadyOptions {
@@ -85,6 +192,7 @@ impl ReadyOptions {
         Ok(Self {
             timeout: managed_attach_ready_timeout()?,
             poll: READY_POLL,
+            console_port_arm: console_port_arm_active(),
         })
     }
 }
@@ -164,6 +272,18 @@ where
                 managed.attach_socket.display(),
                 socket_path_bytes(&managed.attach_socket),
                 LINUX_UNIX_SOCKET_PATH_LIMIT
+            );
+        }
+        if options.console_port_arm {
+            // The port arm has no guest vsock attach socket to probe: the pump's
+            // status file is the readiness fact, and its relay socket is handed
+            // to the caller there.
+            return wait_for_console_port_ready(
+                managed,
+                options.timeout,
+                ops,
+                identity_scope,
+                &mut poll_worker,
             );
         }
         match prepare_attach_socket(managed, ops, identity_scope) {
@@ -552,6 +672,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -580,6 +701,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -602,6 +724,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_millis(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -630,6 +753,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_millis(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -652,6 +776,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -686,6 +811,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -738,6 +864,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &scope,
@@ -767,6 +894,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -861,6 +989,24 @@ mod tests {
 
     struct NoopIdentityScope;
 
+    /// Socket repairs are no-ops here: the real ones chown a socket to the
+    /// attach uid, which a test process cannot do.
+    struct NoopSocketOps;
+
+    impl SocketOps for NoopSocketOps {
+        fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+            std::fs::symlink_metadata(path)
+        }
+
+        fn chown(&self, _path: &Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn chmod(&self, _path: &Path, _mode: u32) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     impl FilesystemIdentityScope for NoopIdentityScope {
         fn with_namespace_root<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
             operation()
@@ -924,6 +1070,20 @@ mod tests {
         }
     }
 
+    /// A managed config whose `guest_kernel_console_log` parent is `task_dir`,
+    /// which is how the console-port arm finds its status file.
+    fn console_port_managed_config(task_dir: &Path) -> ManagedSessionConfig {
+        ManagedSessionConfig {
+            attach_socket: task_dir.join("attach.sock"),
+            guest_port: 50_426,
+            protocol_version: PROTOCOL_VERSION,
+            attach_socket_uid: 1000,
+            attach_socket_gid: 1000,
+            cleanup_task_rootfs_on_exit: false,
+            guest_kernel_console_log: task_dir.join("guest-kernel-console.log"),
+        }
+    }
+
     fn managed_config(socket_path: &Path) -> ManagedSessionConfig {
         ManagedSessionConfig {
             attach_socket: socket_path.to_path_buf(),
@@ -934,5 +1094,77 @@ mod tests {
             cleanup_task_rootfs_on_exit: false,
             guest_kernel_console_log: socket_path.join("guest-kernel-console.log"),
         }
+    }
+    #[test]
+    fn console_port_arm_readiness_is_the_guest_pump_status_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = console_port_managed_config(temp.path());
+        let status_path = console_port_status_paths(&managed)[0].clone();
+        std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
+        std::fs::write(&status_path, "state=ready\nport=cang-pty\n").expect("status file");
+        let mut polls = 0;
+        wait_for_console_port_ready(
+            &managed,
+            Duration::from_secs(1),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || {
+                polls += 1;
+                Ok(None)
+            },
+        )
+        .expect("a ready status file satisfies readiness");
+        assert!(polls <= 1, "the first poll already saw the file");
+    }
+
+    #[test]
+    fn console_port_arm_readiness_waits_for_the_file_and_reports_a_dead_worker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = console_port_managed_config(temp.path());
+        let status_path = console_port_status_paths(&managed)[0].clone();
+        std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
+
+        let mut polls = 0;
+        let err = wait_for_console_port_ready(
+            &managed,
+            Duration::from_millis(50),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || {
+                polls += 1;
+                Ok(None)
+            },
+        )
+        .expect_err("an absent status file is not readiness");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("timed out waiting for the console-port pump status"),
+            "unexpected message: {message}"
+        );
+        assert!(polls > 1, "the gate polls until its deadline");
+
+        let err = wait_for_console_port_ready(
+            &managed,
+            Duration::from_millis(50),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || Ok(Some(0)),
+        )
+        .expect_err("a dead worker is reported");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(
+                "vm-worker-exited-before-ready while waiting for the console-port pump status"
+            ),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn a_partial_status_file_is_not_readiness() {
+        assert!(!status_is_ready("state=starting\n"));
+        assert!(!status_is_ready(""));
+        assert!(status_is_ready("state=ready\n"));
+        assert!(status_is_ready("port=cang-pty\nstate=ready\n"));
     }
 }

@@ -1,0 +1,23 @@
+== id: uid=0(root) gid=0(root) groups=0(root)
+== census
+vport1p0 = cang-pty
+== devices
+virtio0 device=0x0003
+virtio1 device=0x0003
+virtio2 device=0x001a
+virtio3 device=0x0002
+virtio4 device=0x0002
+virtio5 device=0x0002
+virtio6 device=0x0013
+virtio7 device=0x0001
+virtio8 device=0x0011
+virtio9 device=0x0005
+RESULT: vport=vport1p0
+RESULT: open ok
+== read (expect the canned bytes)
+0000000   H   E   L   L   O   -   F   R   O   M   -   H   O   S   T   -
+0000020   I   N   P   U   T   -   1   2   3   4   5   6   7  \n
+== write
+write.result: WRITE-RETURNED rc=0
+wchan=
+RESULT: done

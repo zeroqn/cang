@@ -39,6 +39,9 @@ pub(in crate::guest_init) mod cpu_bound;
 mod exec;
 mod exit_status;
 mod priority;
+/// Prototype transport for the guest PTY pump (map `pty-on-console`, ticket 05).
+#[allow(dead_code)] // wired into `serve_attached_client` by the next step of ticket 05
+mod pty_port;
 mod session;
 pub(in crate::guest_init) mod vsock;
 
