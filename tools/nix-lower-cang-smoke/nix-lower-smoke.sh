@@ -113,6 +113,10 @@ if [ -n "$container_ref" ] && [ -f "$container_ref" ]; then
   : "${CONTAINERS_STORAGE_CONF:=}"
   if [ -z "$CONTAINERS_STORAGE_CONF" ]; then
     container_storage_dir="$out_dir/container-storage"
+    # A failed run leaves its btrfs graphroot behind, and the next run at this
+    # key cannot create the same layer subvolume ("file exists"), so clear it
+    # before reuse. Nothing in it is from a passing run.
+    podman unshare rm -rf "$container_storage_dir" 2>/dev/null || true
     mkdir -p "$container_storage_dir/graph" "$container_storage_dir/run" "$container_storage_dir/tmp"
     cat > "$container_storage_dir/storage.conf" <<EOF
 [storage]
