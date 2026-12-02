@@ -212,3 +212,42 @@ kernel-log console device **and** (`guest-kernel-console.log` in every task dir,
 `device=0x0003` entries (`virtio0`, `virtio1`) and our port is `vport1p0`. The
 next arm therefore has to label the trace per console device (pass the device's
 port count or an index into `Console`/`ConsoleControl`), not remove devices.
+
+## 8. Solved: the guest->host block was the fork mapping input EOF to `PORT_OPEN 0`
+
+With the control trace tagged per console device (`dev=cang-pty:in=true:out=true`
+vs the kernel-log device's `dev=<none>:in=false:out=true`), the ambiguous
+`event=6` pair resolves: **it is ours** - the guest opens the port (value 1) and
+later closes it (value 0). And one further change settled the whole thing: the
+arm's input became a **FIFO held open by a writer** instead of a regular file.
+
+| arm | input | `port start` | guest write | bytes in `cang-pty-out` |
+|---|---|---|---|---|
+| tag-1 | regular file | absent | blocked, `wait_port_writable` | 0 |
+| fifo-1 | FIFO (writer held open) | **present** | **`rc=0`** | **`GUEST-WROTE-ON-CANG-PTY` (23 bytes)** |
+
+Mechanism, from the fork's own code: the rx thread treats a host input read that
+returns 0 as **EOF** and, after signalling, pushes `control.port_open(port_id,
+false)` and returns (`console/process_rx.rs:59-70`). The guest honours that
+(`virtio_console.c:1665-1673` sets `host_connected` from the message), so
+`will_write_block()` becomes true (`:747-756`) and the guest's next write parks in
+`wait_port_writable` - which is exactly what every file-backed arm measured.
+A regular file always EOFs once its bytes are consumed, so the port was
+"closed" by the host before the guest ever wrote. A FIFO with a writer alive
+never EOFs, the port stays open, and the tx thread drains the guest's bytes into
+the output fd.
+
+So: **the transport is green in both directions, and the earlier block was an
+arm defect (a file for a live channel), not a device defect.** Two consequences
+worth carrying:
+
+- The product's host side must be a long-lived duplex channel (unix socketpair /
+  PTY / FIFO), never a file. That was always going to be true of a PTY carrier,
+  and now it is measured rather than assumed.
+- The EOF->`PORT_OPEN 0` mapping is *correct semantics* for a closed peer, so an
+  attach client dying will close the guest port cleanly - which is the behaviour
+  ticket 02 has to design around (close-as-detach becomes close-port-as-detach).
+
+Unreproduced and out of scope for this conclusion: arm 10's `rc=0`-with-no-drain
+(silent black hole) - its launch had no `port start` and its write never reached
+the device, i.e. the same EOF close seen from the other side.

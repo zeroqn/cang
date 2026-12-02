@@ -101,3 +101,20 @@ So the data-port handshake is **launch-dependent and not yet explained**, and
 PTY plumbing: either the guest's `PORT_OPEN` delivery is understood and fixed, or
 the port becomes a console (`hvc`) port, which never takes the gated data-port
 write path.
+
+
+**Fifth arm, 2026-12-02 (transport green):** with the trace tagged per console
+device and the arm's input changed from a regular file to a **FIFO held open by a
+writer**, the port starts, the guest's write returns `rc=0`, and its bytes land in
+the host output fd (23 bytes, `notes/01-assets/fifo-1-output-bytes.txt`).
+Both directions are now proven, and the long-standing guest->host block is
+explained: the fork's rx thread maps a host input **EOF** to `PORT_OPEN 0`
+(`console/process_rx.rs:59-70`), which the guest honours by refusing further
+writes (`wait_port_writable`). A file-backed input always EOFs, so every earlier
+arm measured an arm defect, not a device defect.
+
+Remaining for this ticket: the **freeze half** - a host consumer that can stop
+draining (so backpressure is real) plus the guest session pump on the port,
+compared against the vsock attach path. That needs the pump on the port, which
+is [02](02-who-accepts-the-host-clients.md)/[05](05-guest-pump-on-a-pipe.md)
+territory; see [notes/01](../notes/01-console-port-transport.md) §8.
