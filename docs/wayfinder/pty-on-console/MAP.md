@@ -192,4 +192,5 @@ Reached when all five hold, on live guests:
   guest pump stays byte-transparent (no attach-protocol header change);
   `CANG_ATTACH_PORT` / `DEFAULT_ATTACH_PORT = 50 426` / `guest_port` retire.
   Measured basis: the port is single-opener (`-EBUSY`, live `ebusy-4`) and
-  detach is only visible as `POLLHUP` (`virtio_console.c:1012-1013`).
+  detach shows up as a zero-length read (`:782-792`) and as `POLLHUP`
+  (`virtio_console.c:1012-1013`).

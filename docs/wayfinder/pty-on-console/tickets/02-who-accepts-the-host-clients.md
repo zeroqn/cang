@@ -53,13 +53,14 @@ Do not decide the vport's device index here - that is
   `-EBUSY` when `guest_connected` (`virtio_console.c:1078-1086`) and `-ENXIO` for a
   console port (`:1072-1074`). So *any* multi-client story needs a demultiplexer
   somewhere; the only question is on which side.
-- **Close-as-detach is observable in the guest - as `POLLHUP`, not as read EOF.**
-  When the host sends `PORT_OPEN 0`, the guest sets `host_connected=0`,
-  wakes the waitqueue and `port_fops_poll` returns `EPOLLHUP`
-  (`virtio_console.c:1665-1684`, `:1012-1013`), plus `SIGIO` if the fd is
-  `O_ASYNC` (`:1379-1383`). `read()` does **not** return 0 - it blocks or
-  `-ENODEV` only once the guest itself closes. So a pump must poll for `HUP`
-  rather than rely on EOF.
+- **Close-as-detach is observable in the guest in two ways.** When the host
+  sends `PORT_OPEN 0`, the guest sets `host_connected=0`, wakes the waitqueue,
+  `port_fops_poll` returns `EPOLLHUP` (`virtio_console.c:1665-1684`,
+  `:1012-1013`) - and, once no data is queued, `read()` returns **0**
+  (`:782-792`), because the read path stops waiting when the host is gone.
+  `SIGIO` is the third (`:1379-1383`, needs `O_ASYNC`). So a pump reads
+  detach as a zero-length read (simplest) or as `POLLHUP`, never as `-ENODEV`,
+  which is the guest closing its own fd.
 - **The fork sends that `PORT_OPEN 0` only when its host input reaches EOF**
   (`console/process_rx.rs:59-70`, measured in [notes/01](../notes/01-console-port-transport.md) §8).
   A pipe/socketpair that the *client* owns gives exactly that EOF when the client
