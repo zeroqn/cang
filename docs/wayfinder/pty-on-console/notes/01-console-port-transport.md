@@ -251,3 +251,44 @@ worth carrying:
 Unreproduced and out of scope for this conclusion: arm 10's `rc=0`-with-no-drain
 (silent black hole) - its launch had no `port start` and its write never reached
 the device, i.e. the same EOF close seen from the other side.
+
+## 9. The freeze half: a console port stalls per direction, not per session
+
+Arm `stall-3`, 2026-12-02. The host held the port's **output** end open but never
+read it (fd kept, no `read()`), and the input end was a FIFO held by a writer
+(§8's rule). The guest ran `probe-freeze.sh`: one long-lived `cat <&4` reader
+logging into `/workspace`, a heartbeat process, and a writer pushing 4 KiB
+chunks.
+
+| phase | chunks the writer got through | guest heartbeat | markers delivered to the guest reader |
+|---|---|---|---|
+| 25 s with the sink undrained | **24** (~98 KiB, then parked) | 16 lines | `MARKER-1` (queued before launch) |
+| `MARKER-2` written **while the writer was parked** | 24 (no progress) | ~22 lines | **`MARKER-2` arrived** |
+| after the host drained **153,563 bytes** | **61** and continuing | alive | `MARKER-3` arrived |
+
+So on a console data port:
+
+- **Backpressure is real and per-port.** An undrained host sink parks the guest
+  writer at ~98 KiB - the host FIFO (64 KiB) plus the in-flight tx descriptors -
+  and the same writer resumes when the host drains. Nothing is dropped silently
+  in this regime (contrast arm 10).
+- **A parked writer does not park the guest.** The heartbeat process kept
+  ticking through the stall; the VM and every other guest process ran.
+- **A parked writer does not park the read direction.** `MARKER-2` was written
+  into the host input *while the guest's writer was blocked* and the guest's
+  reader received it. The two directions are separate guest queues driven by
+  separate fork threads, so one direction's stall cannot back-pressure the
+  other.
+- Device side, same boot: `PORT_OPEN` arrives once and **no close** follows while
+  the host input stays open (the §8 EOF rule, seen from the other side), the
+  port starts, and the tx thread popped 215 descriptors across the stall and the
+  drain - i.e. it retried and re-queued rather than dropping.
+
+**Why this matters for the map:** the attach path's freeze is a property of *one
+shared stream* (control and 60 fps frames multiplexed on the vsock connection's
+`FrameSink`/`ControlSink`, notes 02/03), where one blocked hop stops everything.
+A console port gives each direction its own virtqueue and its own fork thread
+per port, so the coupling that makes the vsock path freeze whole-frame is
+structurally absent. What is *not* measured yet is the vsock A/B under the same
+stall arm - that needs the pump on the port (tickets 02/05) and is the honest
+remaining gap, not a claim.

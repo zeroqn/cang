@@ -118,3 +118,17 @@ draining (so backpressure is real) plus the guest session pump on the port,
 compared against the vsock attach path. That needs the pump on the port, which
 is [02](02-who-accepts-the-host-clients.md)/[05](05-guest-pump-on-a-pipe.md)
 territory; see [notes/01](../notes/01-console-port-transport.md) §8.
+
+**Freeze half, 2026-12-02 (arm `stall-3`):** with the host output held undrained,
+the guest writer parks at ~98 KiB after 24 chunks and resumes to 61 once the host
+drains 153,563 bytes; a guest heartbeat keeps ticking throughout and a marker
+written into the host input **while the writer is parked** still reaches the
+guest's reader. So a console port stalls **per direction and per port**, and a
+parked writer parks neither the VM nor the read direction - the coupling that
+freezes the vsock attach path whole-frame is structurally absent here. Device
+side: one `PORT_OPEN`, no close while the host input stays open, and the tx
+thread popped 215 descriptors across stall+drain (retry, no drop). See
+[notes/01](../notes/01-console-port-transport.md) §9.
+
+Not yet measured: the **vsock control arm** under the same stall (needs the
+pump, [02](02-who-accepts-the-host-clients.md)/[05](05-guest-pump-on-a-pipe.md)).
