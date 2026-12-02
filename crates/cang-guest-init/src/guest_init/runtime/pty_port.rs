@@ -57,6 +57,8 @@ pub(in crate::guest_init) enum PortFlush {
 pub(in crate::guest_init) struct PortTransport {
     fd: RawFd,
     file: File,
+    /// The path this transport was opened from, when it was opened by name.
+    device: Option<std::path::PathBuf>,
     /// `O_NONBLOCK` as we found it, restored on drop: the flag lives on the open
     /// file description, so leaving it set would follow the fd into whoever
     /// inherits it.
@@ -80,7 +82,9 @@ impl PortTransport {
             .write(true)
             .open(&path)
             .with_context(|| format!("failed to open console port '{}'", path.display()))?;
-        Self::from_file(file)
+        let mut transport = Self::from_file(file)?;
+        transport.device = Some(path);
+        Ok(transport)
     }
 
     pub(in crate::guest_init) fn from_file(file: File) -> Result<Self> {
@@ -100,6 +104,7 @@ impl PortTransport {
         Ok(Self {
             fd,
             file,
+            device: None,
             nonblocking_was_set,
             incoming: Vec::new(),
             outgoing: Vec::new(),
@@ -110,6 +115,11 @@ impl PortTransport {
 
     pub(in crate::guest_init) fn as_raw_fd(&self) -> RawFd {
         self.fd
+    }
+
+    /// The device node this transport serves, when it was opened by name.
+    pub(in crate::guest_init) fn device_path(&self) -> Option<&std::path::Path> {
+        self.device.as_deref()
     }
 
     /// The `poll` mask for this transport: readable, a hangup once the host is

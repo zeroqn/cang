@@ -704,6 +704,10 @@ fn run_console_port_session(
         "console-port-open",
         &format!("port={port_name} direction=guest-to-host"),
     );
+    // Readiness for this arm is this file, not the vsock attach socket.
+    if let Some(device) = port.device_path() {
+        write_pty_port_status(port_name, device);
+    }
     let pty = Pty::open().context("failed to open the console-port session PTY")?;
     apply_launcher_terminfo(pty.master.as_raw_fd(), modes.launcher_terminfo)?;
     let effective_size = apply_initial_winsize(pty.master.as_raw_fd(), None)?;
@@ -726,6 +730,33 @@ fn run_console_port_session(
             attach_profile,
             modes.pty_forwarding,
         ),
+    }
+}
+
+/// Announce the console-port pump on the status channel, so the host's readiness
+/// gate has a fact to read instead of a guest vsock socket that this arm never
+/// binds (map `pty-on-console`, ticket 02's host half).
+fn write_pty_port_status(port_name: &str, device: &std::path::Path) {
+    let path =
+        std::path::Path::new(crate::guest_init::components::env::RUN_DIR).join("pty-port.status");
+    if let Some(parent) = path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "cang-guest-init: failed to create '{}': {err}",
+            parent.display()
+        );
+        return;
+    }
+    let body = format!(
+        "state=ready\nport={port_name}\ndevice={}\npump=console-port\n",
+        device.display()
+    );
+    if let Err(err) = std::fs::write(&path, body) {
+        eprintln!(
+            "cang-guest-init: failed to write '{}': {err}",
+            path.display()
+        );
     }
 }
 

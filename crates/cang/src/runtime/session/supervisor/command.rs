@@ -851,6 +851,11 @@ fn helper_env(
     if let Some(value) = std::env::var_os("CANG_PROTO_PTY_CONSOLE") {
         env.push((OsString::from("CANG_PROTO_PTY_CONSOLE"), value));
     }
+    // Readiness for that arm is the guest pump's status file, so the helper
+    // has to know which arm it is serving (map `pty-on-console`, ticket 02).
+    if let Some(value) = std::env::var_os("CANG_PTY_CONSOLE_PORT") {
+        env.push((OsString::from("CANG_PTY_CONSOLE_PORT"), value));
+    }
     if let Some(_render_server) = render_server_env {
         // The runner child exports its own environment before exec; the helper
         // only needs the parent end of the socketpair, carried by fd number so
