@@ -3,7 +3,7 @@ label: wayfinder:grilling
 title: Who accepts the host clients, and what replaces a closed connection as detach
 status: open
 blocked_by: ["01-console-port-carries-the-pty"]
-claimed_by: ""
+claimed_by: "pty-on-console-01"
 ---
 
 ## Question
@@ -43,3 +43,40 @@ out-of-band answer; and whether `CANG_ATTACH_PORT`,
 Do not decide the vport's device index here - that is
 [03](03-which-vport-does-the-port-become.md).
 
+
+
+## Evidence gathered for this decision (2026-12-02)
+
+- **The port genuinely has no `accept()` and exactly one opener.** Live arm
+  `ebusy-4`: the first `open()` succeeds, the second and third fail with
+  `Device or resource busy` (`/dev/vport1p0`). Source: `port_fops_open` returns
+  `-EBUSY` when `guest_connected` (`virtio_console.c:1078-1086`) and `-ENXIO` for a
+  console port (`:1072-1074`). So *any* multi-client story needs a demultiplexer
+  somewhere; the only question is on which side.
+- **Close-as-detach is observable in the guest - as `POLLHUP`, not as read EOF.**
+  When the host sends `PORT_OPEN 0`, the guest sets `host_connected=0`,
+  wakes the waitqueue and `port_fops_poll` returns `EPOLLHUP`
+  (`virtio_console.c:1665-1684`, `:1012-1013`), plus `SIGIO` if the fd is
+  `O_ASYNC` (`:1379-1383`). `read()` does **not** return 0 - it blocks or
+  `-ENODEV` only once the guest itself closes. So a pump must poll for `HUP`
+  rather than rely on EOF.
+- **The fork sends that `PORT_OPEN 0` only when its host input reaches EOF**
+  (`console/process_rx.rs:59-70`, measured in [notes/01](../notes/01-console-port-transport.md) §8).
+  A pipe/socketpair that the *client* owns gives exactly that EOF when the client
+  dies; a launcher-held writer does not (that is what the FIFO arms did on purpose).
+  So the detach signal exists only if the host does not keep its own writer open
+  - a constraint on the host half, not on the transport.
+- **Today's readiness gate** opens the vsock port, reads `Hello`, closes
+  (`crates/cang/src/runtime/session/supervisor/managed_ready.rs:145-201`); with
+  host-side accept it becomes one client of the same host listener, and with
+  guest-side accept it would have to travel through the port.
+
+**Recommendation (needs bob): option 1, host-side accept**, because the port is
+provably single-opener (so a demux is unavoidable), the guest pump then stays
+byte-transparent exactly like today's stream (no attach-protocol header change,
+no CLI surface change), and close-as-detach survives end to end: the worker
+notices its client socket close and turns it into the port's `PORT_OPEN 0`,
+which the guest pump sees as `POLLHUP`. `Busy`/`ForceAttach` move to the host
+where the sockets already are. Cost: a host listener + per-client state, and
+retiring `CANG_ATTACH_PORT`/`DEFAULT_ATTACH_PORT`/`guest_port` in favour of the
+task-dir socket path.

@@ -1,0 +1,6 @@
+RESULT: vport=vport1p0
+RESULT: first open ok
+/workspace/probe-ebusy.sh: line 13: /dev/vport1p0: Device or resource busy
+/workspace/probe-ebusy.sh: line 14: /dev/vport1p0: Device or resource busy
+crw------- 1 root root 246, 0 Dec  2 11:11 /dev/vport1p0
+RESULT: done
