@@ -180,7 +180,11 @@ run_boot() {
   rm -rf "$out_dir/$label"
   mkdir -p "$ws" "$out_dir/workspaces" "$out_dir/logs"
 
-  local args=(--mem "$mem_gib" --alloc hardened --seccomp=off --landlock=off --root)
+  # `--registry off`: this smoke scores /nix's transport, and the default `auto`
+  # leaves a registry daemon serving the arm's state root after the VM exits. One
+  # of those holds 127.0.0.1:47311, and the release driver runs the registry smoke
+  # right after this one, where every arm that needs the port then fails.
+  local args=(--mem "$mem_gib" --alloc hardened --seccomp=off --landlock=off --root --registry off)
   [ -n "$guest_init" ] && args+=(--guest-init "$guest_init")
   # Extra args are appended one at a time: a block arm needs `--workspace-disk`
   # and its creation size as two words, and an image inside the launch directory
@@ -330,6 +334,13 @@ echo
 if [ "$fail" -eq 0 ]; then
   echo "VERDICT: PASS"
   echo "  evidence: $out_dir"
+  # Give the disk back the way the registry smoke does: every arm is scored from
+  # `logs`, so the boots' state, container storage and workspace images are
+  # re-creatable. A release driver runs this smoke and the registry smoke back to
+  # back on one btrfs filesystem, and the registry smoke's free-space gate is the
+  # one that would otherwise read this run's leftovers.
+  podman unshare rm -rf "$out_dir/container-storage" "$out_dir/state" \
+    "$out_dir/workspaces" "$out_dir/block" "$out_dir/host" 2>/dev/null || true
   exit 0
 fi
 echo "VERDICT: FAIL"
