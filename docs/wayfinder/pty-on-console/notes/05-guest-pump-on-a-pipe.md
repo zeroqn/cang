@@ -59,3 +59,43 @@ console-port transport with framing built in. Seven unit tests, no VM needed:
   port, plus the measured stall behaviour of the wired pump (the earlier
   `stall-3` numbers are the transport's, not the pump's).
 
+
+## Second half (same day): the pump is wired
+
+`serve_attached_client_over_port` in `session.rs` now runs the attached session
+over the port: one poll set over the port fd (`POLLIN`, `POLLOUT` only while
+something is queued, `POLLHUP`/`POLLERR`), the PTY reader keeps its own thread
+and the **depth-4 queue is unchanged**. What the wiring changed, per the ticket:
+
+- **The input thread is folded in**: frames are decoded in the loop
+  (`read_frames`), `Data` goes to the PTY, `Resize` calls `set_winsize` **and**
+  `terminal_state.resize` before the next output batch, `Detach` ends the
+  session. There is no per-client socket to stop, so the old
+  `stop_client_input` path is not used.
+- **Stalls are named**: one `flush_queued` per round; a `Stalled` result emits
+  `console-port-stall` with `stalls=` and `queued=` and the poll waits for
+  `POLLOUT`. The transport counts episodes, so a wedged pipe is a number, not a
+  silent park.
+- **Detach**: `HostGone` from a zero-length read (or `POLLHUP`).
+- **Entry**: `CANG_PTY_CONSOLE_PORT=<name>` makes the managed session skip the
+  vsock pre-start handshake, start the payload immediately and serve it over the
+  port (`run_console_port_session` → `run_port_event_loop`). Unset means the
+  existing path, byte for byte.
+- The two output helpers now take `&mut impl Write` and `PortTransport`
+  implements `Write` (queue on `write`, attempt the device on `flush`), so the
+  normalisation, coalescing, profile accounting and final drain are the same
+  code on both transports.
+
+Green: `cargo test -p cang-guest-init` 455 passed, clippy `-D warnings` clean,
+`cargo fmt --check` clean.
+
+### Still owed
+
+- **Host plumbing for a live arm**: the guest only sees
+  `CANG_PTY_CONSOLE_PORT` if the env allowlist forwards it, and the launch must
+  use a guest-init built from this tree (`--guest-init`), plus the port already
+  attached (`CANG_PROTO_PTY_CONSOLE`). Then: keys through a real PTY, a resize
+  mid-burst, and one stall read-out from the pump (not just the transport).
+- **The vsock arm must be re-run** after this change (it should be untouched:
+  the gate is one env var and the wrappers gained a generic parameter).
+

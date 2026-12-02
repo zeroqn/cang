@@ -163,7 +163,7 @@ impl PortTransport {
     }
 
     /// Push queued bytes at the device until it stops accepting them.
-    pub(in crate::guest_init) fn flush(&mut self) -> Result<PortFlush> {
+    pub(in crate::guest_init) fn flush_queued(&mut self) -> Result<PortFlush> {
         while !self.outgoing.is_empty() {
             match self.file.write(&self.outgoing) {
                 // A full tx ring frees the buffer and reports zero bytes
@@ -212,6 +212,23 @@ impl Drop for PortTransport {
         if flags >= 0 {
             let _ = unsafe { libc::fcntl(self.fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
         }
+    }
+}
+
+impl Write for PortTransport {
+    /// Queue bytes in order. The attach protocol encodes one frame as
+    /// tag + length + payload, so a byte-at-a-time write here still lands a
+    /// whole frame in the queue before anything is pushed at the device.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.outgoing.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    /// Attempt the device write. A stall is not an error: the bytes stay
+    /// queued, the caller polls `POLLOUT` and tries again.
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_queued().map_err(std::io::Error::other)?;
+        Ok(())
     }
 }
 
@@ -382,10 +399,10 @@ mod tests {
         let mut peer = peer;
         let payload = 1024 * 1024;
         transport.queue_frame(&data_frame(payload)).expect("queue");
-        assert_eq!(transport.flush().expect("flush"), PortFlush::Stalled);
+        assert_eq!(transport.flush_queued().expect("flush"), PortFlush::Stalled);
         assert_eq!(transport.stalls(), 1);
         assert_eq!(
-            transport.flush().expect("flush again"),
+            transport.flush_queued().expect("flush again"),
             PortFlush::Stalled,
             "the second attempt is the same episode"
         );
@@ -397,7 +414,7 @@ mod tests {
         let mut rounds = 0;
         while transport.queued_bytes() > 0 && rounds < 200 {
             drain_available(&mut peer, &mut received);
-            let flush = transport.flush().expect("flush");
+            let flush = transport.flush_queued().expect("flush");
             if flush == PortFlush::Drained {
                 break;
             }
@@ -408,7 +425,10 @@ mod tests {
             0,
             "queue drained in {rounds} rounds"
         );
-        assert_eq!(transport.flush().expect("final flush"), PortFlush::Drained);
+        assert_eq!(
+            transport.flush_queued().expect("final flush"),
+            PortFlush::Drained
+        );
         drain_available(&mut peer, &mut received);
         assert_eq!(received.len(), FRAME_HEADER_LEN + payload);
         let mut bytes = &received[..];

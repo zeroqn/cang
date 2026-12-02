@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest_init::runtime::attach_profile::{self, GuestAttachProfiler};
 use crate::guest_init::runtime::exit_status;
+use crate::guest_init::runtime::pty_port::{PortFlush, PortRead, PortTransport};
 use crate::guest_init::runtime::vsock::VsockListener;
 
 use crate::guest_init::components::env::GuestPermissions;
@@ -189,6 +190,22 @@ fn run_pre_start_event_loop(
 ) -> Result<()> {
     let pty_forwarding_mode = modes.pty_forwarding;
     let launcher_terminfo = modes.launcher_terminfo;
+    if let Some(port_name) = pty_console_port_from_env() {
+        // The console-port arm (map `pty-on-console`, ticket 05) has no vsock
+        // pre-start handshake: the host worker owns the listener and the
+        // readiness gate, so the guest starts the payload straight away and
+        // serves it over the port.
+        return run_console_port_session(
+            command,
+            identity,
+            permissions,
+            drop_to_identity,
+            &port_name,
+            attach_profile,
+            modes,
+        );
+    }
+
     loop {
         managed_debug("pre-start accept begin");
         let client = listener.accept()?;
@@ -656,6 +673,286 @@ where
                 )?;
                 return Ok(PreStartClientResult::Wait);
             }
+        }
+    }
+}
+
+/// The console-port arm's transport selector: a virtio-console port name.
+const PROTO_PTY_CONSOLE_PORT_ENV: &str = "CANG_PTY_CONSOLE_PORT";
+
+fn pty_console_port_from_env() -> Option<String> {
+    let value = std::env::var_os(PROTO_PTY_CONSOLE_PORT_ENV)?;
+    let name = value.to_string_lossy().into_owned();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Start the payload and serve it over a console port, without the vsock
+/// pre-start handshake (map `pty-on-console`, ticket 05 prototype).
+fn run_console_port_session(
+    command: &[String],
+    identity: &DevIdentity,
+    permissions: GuestPermissions,
+    drop_to_identity: bool,
+    port_name: &str,
+    attach_profile: bool,
+    modes: SessionModes,
+) -> Result<()> {
+    let mut port = PortTransport::open_by_name(port_name)
+        .with_context(|| format!("failed to open the console port '{port_name}'"))?;
+    trace_event_from_env(
+        "guest",
+        "console-port-open",
+        &format!("port={port_name} direction=guest-to-host"),
+    );
+    let pty = Pty::open().context("failed to open the console-port session PTY")?;
+    apply_launcher_terminfo(pty.master.as_raw_fd(), modes.launcher_terminfo)?;
+    let effective_size = apply_initial_winsize(pty.master.as_raw_fd(), None)?;
+    let child = spawn_pty_child(&pty, command, identity, permissions, drop_to_identity)?;
+    let mut terminal_state = TerminalState::new(effective_size);
+    match serve_attached_client_over_port(
+        &pty.master,
+        child,
+        &mut port,
+        &mut terminal_state,
+        attach_profile,
+        modes.pty_forwarding,
+    )? {
+        ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
+        _ => run_port_event_loop(
+            pty.master,
+            child,
+            port,
+            terminal_state,
+            attach_profile,
+            modes.pty_forwarding,
+        ),
+    }
+}
+
+/// Wait on the console port alone: the host owns the listener, so the only
+/// thing to wait for is the port waking up or the host going away.
+fn run_port_event_loop(
+    master: File,
+    child: libc::pid_t,
+    mut port: PortTransport,
+    mut terminal_state: TerminalState,
+    attach_profile: bool,
+    pty_forwarding_mode: PtyForwardingMode,
+) -> Result<()> {
+    let fd_env = fdwatch::ProcFdEnv;
+    let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
+    loop {
+        if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
+            fdwatch::record_and_warn(&tick);
+        }
+        if let Some(code) = reap_child(child)? {
+            exit_status::report_and_exit(code);
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: port.as_raw_fd(),
+                events: port.poll_events(),
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc =
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("console port session poll failed");
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            drain_detached_pty_output(master.as_raw_fd(), &mut terminal_state)?;
+        }
+        if fds[0].revents != 0 {
+            let result = serve_attached_client_over_port(
+                &master,
+                child,
+                &mut port,
+                &mut terminal_state,
+                attach_profile,
+                pty_forwarding_mode,
+            )?;
+            match result {
+                ClientResult::Detached => continue,
+                ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
+                ClientResult::Takeover(_) => {
+                    unreachable!("the console port has no takeover path")
+                }
+            }
+        }
+    }
+}
+
+/// The attached session over a console port: one poll set over the port, the
+/// PTY reader channel keeps its own thread and the depth-4 queue.
+fn serve_attached_client_over_port(
+    master: &File,
+    child: libc::pid_t,
+    port: &mut PortTransport,
+    terminal_state: &mut TerminalState,
+    attach_profile: bool,
+    pty_forwarding_mode: PtyForwardingMode,
+) -> Result<ClientResult> {
+    crate::guest_init::runtime::priority::prioritise_current_thread(
+        "session-pty-port-pump",
+        crate::guest_init::runtime::priority::INTERACTIVE_NICE,
+    );
+    let mut profiler = GuestAttachProfiler::new(attach_profile);
+    let reader_stats = Arc::new(attach_profile::PtyReaderStats::new());
+    let (chunk_sender, chunk_receiver) = mpsc::sync_channel(ATTACHED_PTY_READER_QUEUE_DEPTH);
+    let reader =
+        AttachedPtyReader::spawn(duplicate_file(master)?, chunk_sender, reader_stats.clone())?;
+    let mut pty_writer = duplicate_file(master)?;
+    let fd_env = fdwatch::ProcFdEnv;
+    let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut host_gone = false;
+    loop {
+        if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
+            fdwatch::record_and_warn(&tick);
+        }
+        // Input first: a resize must land before the next output batch.
+        frames.clear();
+        match port.read_frames(&mut frames)? {
+            PortRead::HostGone => host_gone = true,
+            PortRead::Frames | PortRead::WouldBlock => {}
+        }
+        for frame in frames.drain(..) {
+            match frame {
+                Frame::Data(data) => {
+                    trace_data_from_env("guest", "host-to-guest-pty-input", &data);
+                    write_all_retrying_would_block(&mut pty_writer, &data)?;
+                }
+                Frame::Resize { rows, cols } => {
+                    trace_event_from_env(
+                        "guest",
+                        "resize",
+                        &format!("direction=host-to-guest-attached rows={rows} cols={cols}"),
+                    );
+                    set_winsize(pty_writer.as_raw_fd(), rows, cols)?;
+                    terminal_state.resize(PtySize { rows, cols });
+                }
+                Frame::Detach => {
+                    trace_event_from_env("guest", "detach", "direction=host-to-guest");
+                    host_gone = true;
+                }
+                Frame::Attach => {
+                    trace_event_from_env("guest", "console-port-attach", "direction=host-to-guest");
+                }
+                other => trace_event_from_env(
+                    "guest",
+                    "console-port-unexpected-frame",
+                    &format!("frame={other:?}"),
+                ),
+            }
+        }
+        if host_gone {
+            let _ = profiler.report_to(&mut std::io::stderr().lock());
+            finish_attach_profile(&mut profiler, &reader_stats);
+            reader.shutdown(chunk_receiver);
+            return Ok(ClientResult::Detached);
+        }
+
+        let first_chunk =
+            match chunk_receiver.recv_timeout(Duration::from_millis(POLL_TIMEOUT_MS as u64)) {
+                Ok(chunk) => {
+                    profiler.record_pty_readable();
+                    Some(chunk)
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Some(AttachedPtyChunk::Eof),
+            };
+        let batch = coalesce_attached_pty_output(
+            &chunk_receiver,
+            first_chunk,
+            ATTACHED_PTY_COALESCE_MAX_BYTES,
+        );
+        let drained = batch.chunks > 0;
+        if drained {
+            profiler.record_pty_drain(
+                batch.chunks,
+                batch.stop == AttachedPtyCoalesceStop::Empty,
+                batch.stop == AttachedPtyCoalesceStop::ByteBound,
+            );
+        }
+
+        if let Some(code) = reap_child(child)? {
+            forward_attached_pty_batch(
+                &batch,
+                port,
+                terminal_state,
+                &mut profiler,
+                pty_forwarding_mode,
+            );
+            final_drain_attached_pty_output(
+                &chunk_receiver,
+                port,
+                terminal_state,
+                &mut profiler,
+                pty_forwarding_mode,
+            );
+            let _ = write_frame(port, &Frame::Exit { code });
+            let _ = port.flush_queued();
+            finish_attach_profile(&mut profiler, &reader_stats);
+            reader.shutdown(chunk_receiver);
+            return Ok(ClientResult::ChildExited(code));
+        }
+
+        if drained {
+            trace_event_from_env(
+                "guest",
+                "pty_burst",
+                &format!(
+                    "direction=pty-to-guest-init bytes={} chunks={} stop={}",
+                    batch.bytes.len(),
+                    batch.chunks,
+                    batch.stop.as_trace_value()
+                ),
+            );
+            forward_attached_pty_batch(
+                &batch,
+                port,
+                terminal_state,
+                &mut profiler,
+                pty_forwarding_mode,
+            );
+        }
+        // One attempt per round; a stall is counted by the transport and the
+        // poll below waits for POLLOUT to retry it.
+        let flushed = port.flush_queued()?;
+        if flushed == PortFlush::Stalled {
+            trace_event_from_env(
+                "guest",
+                "console-port-stall",
+                &format!(
+                    "direction=guest-to-host stalls={} queued={}",
+                    port.stalls(),
+                    port.queued_bytes()
+                ),
+            );
+        }
+
+        let mut fds = [libc::pollfd {
+            fd: port.as_raw_fd(),
+            events: port.poll_events(),
+            revents: 0,
+        }];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, POLL_TIMEOUT_MS) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("console port session poll failed");
         }
     }
 }
@@ -1229,7 +1526,7 @@ fn coalesce_attached_pty_output(
 
 fn forward_attached_pty_batch(
     batch: &AttachedPtyBatch,
-    client: &mut File,
+    client: &mut impl Write,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
     mode: PtyForwardingMode,
@@ -1248,7 +1545,7 @@ fn forward_attached_pty_batch(
 /// before the `Exit` frame goes out.
 fn final_drain_attached_pty_output(
     chunks: &mpsc::Receiver<AttachedPtyChunk>,
-    client: &mut File,
+    client: &mut impl Write,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
     mode: PtyForwardingMode,
