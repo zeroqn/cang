@@ -200,5 +200,5 @@ Reached when all five hold, on live guests:
   code is unchanged. One boot measured the whole chain (the CLI's stdout carried
   the pump's `bash-5.3# … logout`, `cang` exited 0) - see
   [08](tickets/08-host-listener-the-cli-can-reach.md) and
-  `notes/06`. Still open at that layer: `Busy`/`ForceAttach`/takeover, and
+  `notes/08`. Still open at that layer: `Busy`/`ForceAttach`/takeover, and
   interactive input through the CLI (needs a terminal).

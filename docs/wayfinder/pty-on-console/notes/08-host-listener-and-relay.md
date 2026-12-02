@@ -43,7 +43,7 @@ Launch: `CANG_PTY_CONSOLE_PORT=cang-pty CANG_PROTO_PTY_RELAY=1`, guest-init from
 | worker log | `proto PTY relay ready path=<task>/pty-port.sock`, then `client attached` |
 | socket owner | the worker binds as `165536`, then the helper hands it to the caller (`srw------- 1 dev dev`) |
 | relay's client | the **CLI** (`cang: client attached` in the worker log) |
-| CLI's stdout | `ESC[?2004h bash-5.3# ESC[?2004l`, `\r\n`, `logout\n` (`notes/06-assets/relay-1-cli-stdout.bin`, 35 bytes) |
+| CLI's stdout | `ESC[?2004h bash-5.3# ESC[?2004l`, `\r\n`, `logout\n` (`notes/08-assets/relay-1-cli-stdout.bin`, 35 bytes) |
 | exit | `cang_exit=0` |
 
 So one boot proves the chain end to end: the pump's `Hello`, the attach frames,

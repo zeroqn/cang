@@ -21,7 +21,7 @@ byte-transparently (`crates/cang/src/runtime/vm/libkrun/proto_pty_relay.rs`);
 port arm the CLI's attach socket *is* that socket. One boot proves the chain: the
 CLI's own stdout carried the pump's PTY output (`bash-5.3# … logout`) and `cang`
 exited 0, with no change to the CLI's attach code. Evidence:
-[notes/06](../notes/06-host-listener-and-relay.md), assets under `notes/06-assets/`.
+[notes/08](../notes/08-host-listener-and-relay.md), assets under `notes/08-assets/`.
 
 Left open in this ticket's scope: `Busy`/`ForceAttach`/takeover at the relay (a
 second client currently takes over silently, one at a time), and interactive
@@ -50,7 +50,7 @@ and pumps `client <-> port` byte-transparently (`proto_pty_relay`); the helper
 hands the socket to the caller once the pump's status says ready; and in the port
 arm the CLI's attach socket *is* that socket. One boot proves the chain: the CLI's
 own stdout carried the pump's PTY output (`bash-5.3# … logout`) and `cang` exited
-0, with no change to the CLI's attach code (`notes/06`).
+0, with no change to the CLI's attach code (`notes/08`).
 
 Left in this ticket's scope, deliberately un-finished:
 
