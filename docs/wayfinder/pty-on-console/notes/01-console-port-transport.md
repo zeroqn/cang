@@ -172,3 +172,43 @@ depending on the handshake, whereas cang's existing console ports never can.
 Raw logs: `notes/01-assets/` (arms 2, 3, 6) and the preserved task dirs
 `/home/dev/disp/cang/cang-pty-console/tasks/cang-pty-console-{987079,987520,
 998536,1008801}/`.
+
+## 7. A repeat pair, and why the trace still cannot say who sent what
+
+Two more boots (`ctl-A`, `ctl-B`, 2026-12-02 16:56, one binary,
+`CANG_PROTO_PTY_CONSOLE` set, `CANG_PROTO_KEEP_DEFAULT_CONSOLE` **not** in that
+binary yet, so both ran the skip shape):
+
+| read-out | ctl-A | ctl-B |
+|---|---|---|
+| named port | `vport1p0 = cang-pty` | identical |
+| host->guest 30 bytes | delivered | delivered |
+| guest->host write | **blocked**, `wchan=wait_port_writable` | **blocked**, same |
+| fork `port start id=0 input=true output=true` | present | present |
+| `tx head` / `Tx add used` for our port | 0 / 0 | 0 / 0 |
+| output file | 0 bytes | 0 bytes |
+
+**So the guest->host block is reproducible, not flaky**: two consecutive boots
+agree byte for byte on every read-out. The single divergence on record is arm 10
+(`port start` absent, write returned `rc=0`), and two later boots of the same
+shape did not reproduce it - one unreproduced anomaly, not a reliability story.
+
+**But attribution is still impossible, and this is the thing to fix next.** Two
+readings of the trace are equally consistent and only a per-device tag separates
+them:
+
+1. the `event=6 value=1` / `value=0` pair in the trace is **ours**, the guest
+   opened our port (so `port start`) and then closed it - `host_connected`
+   returns to false, `will_write_block()` is true, and the block is explained
+   entirely inside the guest; or
+2. that pair belongs to the **managed kernel-log console device**, which shares
+   the process and also has a port 0 whose `hvc` guest side opens and closes it -
+   in which case `host_connected` never changed and the block is `outvq_full`
+   with the fork's tx thread never seeing a descriptor.
+
+The skip arm never gave isolation either: a managed launch attaches the
+kernel-log console device **and** (`guest-kernel-console.log` in every task dir,
+`launcher.rs:706-739`) that device survives the skip, so the census shows two
+`device=0x0003` entries (`virtio0`, `virtio1`) and our port is `vport1p0`. The
+next arm therefore has to label the trace per console device (pass the device's
+port count or an index into `Console`/`ConsoleControl`), not remove devices.
