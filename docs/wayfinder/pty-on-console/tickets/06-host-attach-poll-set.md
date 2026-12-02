@@ -1,9 +1,9 @@
 ---
 label: wayfinder:prototype
 title: The host attach path as one poll set, with control frames ahead of data
-status: open
+status: closed
 blocked_by: ["01-console-port-carries-the-pty"]
-claimed_by: ""
+claimed_by: "pty-on-console-01"
 ---
 
 ## Question
@@ -36,3 +36,14 @@ with the before/after counters on the pressure arm, and an explicit line on
 whether this fixes a *slow* terminal freezing input while leaving a *wedged* one
 as a named condition.
 
+
+**Landed (mechanism), 2026-12-02.** One writer thread with two lanes replaces the
+input mutex: control frames are drained first on every pass, data parks on a
+bounded queue, and the session reports `data_high_water` / `writer_blocked_ms`.
+Pinned by `a_control_frame_jumps_a_data_backlog` (a writer parked on its first
+write, a `Resize` queued behind four data frames, and the resize arriving next).
+See [notes/06](../notes/06-host-attach-poll-set.md).
+
+Deliberately not done here, and named in the note: the single `poll` set over
+stdin + attach fd + writer, and the pressure-arm counters, which need a terminal
+this harness does not have.
