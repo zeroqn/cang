@@ -3,7 +3,7 @@ label: wayfinder:task
 title: Does a console data port carry the PTY frames, and does the freeze change?
 status: open
 blocked_by: []
-claimed_by: ""
+claimed_by: "pi (agent, 2026-12-02)"
 ---
 
 ## Question
