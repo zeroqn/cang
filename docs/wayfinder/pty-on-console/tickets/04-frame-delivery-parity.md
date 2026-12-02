@@ -36,3 +36,13 @@ console < vsock (with the number), or unmeasurable (with the reason). If a
 requirement is missed on the console port, the map's Destination keeps that arm
 open rather than relaxing it.
 
+
+**Resolved on the frame path, 2026-12-02.** `cang attach` already sends its
+terminal size as `Frame::Resize` immediately before `Attach`, and the pump applies
+a pre-`Attach` resize (PTY winsize + terminal state) - now pinned by a VM-free test
+(`a_resize_before_attach_reaches_the_pty_and_the_session_starts_attached`). The
+`24 80` seen on the arm was the pre-attach default: that launch had no terminal to
+read a size from. See [notes/04](../notes/04-initial-terminal-size.md).
+
+Remaining: one live run with a real terminal, which the arm harness cannot provide
+(the same gap [06](06-a-host-listener-the-cli-can-reach.md) records).

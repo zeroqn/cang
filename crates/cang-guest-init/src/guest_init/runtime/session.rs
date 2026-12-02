@@ -3356,4 +3356,42 @@ mod tests {
 
         assert!(std::env::var(attach_profile::ATTACH_PROFILE_ENV).is_err());
     }
+
+    #[test]
+    fn a_resize_before_attach_reaches_the_pty_and_the_session_starts_attached() {
+        // Ticket 04: the CLI writes its terminal's size immediately before
+        // `Attach`, so the pump must apply that `Resize` - not just remember it -
+        // and only then treat `Attach` as the start of the session.
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        // SAFETY: the stream is consumed, so its descriptor has one owner.
+        let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
+        let mut port = crate::guest_init::runtime::pty_port::PortTransport::from_file(port_file)
+            .expect("transport");
+        let pty = Pty::open().expect("pty");
+        let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
+
+        let mut peer = peer;
+        let mut encoded = Vec::new();
+        cang_attach_protocol::write_frame(
+            &mut encoded,
+            &Frame::Resize {
+                rows: 40,
+                cols: 120,
+            },
+        )
+        .expect("resize");
+        cang_attach_protocol::write_frame(&mut encoded, &Frame::Attach).expect("attach");
+        std::io::Write::write_all(&mut peer, &encoded).expect("write frames");
+
+        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state)
+            .expect("handshake");
+        assert!(attached, "Attach starts the session");
+        assert_eq!(
+            terminal_state.size().cols,
+            120,
+            "the resize reached the terminal state"
+        );
+        let _ = pty.master.as_raw_fd();
+    }
 }
