@@ -868,5 +868,16 @@ fn helper_env(
         // has to reach the helper (and the VM worker forked from it).
         env.push((OsString::from(VREND_GBM_LAYOUT_ENV), OsString::from("1")));
     }
+    // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port lives
+    // in the launcher, so its directory has to survive the helper exec and the
+    // VM-worker fork; the trace has to reach the VM worker, which is the process
+    // that owns the console device. Passed through by value, the way the
+    // render-server fd is.
+    if let Some(value) = std::env::var_os("CANG_PROTO_PTY_CONSOLE") {
+        env.push((OsString::from("CANG_PROTO_PTY_CONSOLE"), value));
+    }
+    if let Some(value) = std::env::var_os("CANG_PROTO_CONSOLE_TRACE") {
+        env.push((OsString::from("CANG_PROTO_CONSOLE_TRACE"), value));
+    }
     env
 }
