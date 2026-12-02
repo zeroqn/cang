@@ -1,3 +1,32 @@
+---
+label: wayfinder:prototype
+title: A listener the host CLI can reach, and the worker's byte-transparent relay
+status: closed
+blocked_by: []
+claimed_by: "pty-on-console-01"
+---
+
+## Question
+
+The VM worker owns the console port's fds, so the CLI cannot be the port's host
+side: it has no handle on it. What publishes a socket the CLI's existing attach
+code can use, without adding a protocol or an fd hand-off?
+
+## Answer (measured 2026-12-02)
+
+The worker binds `<task>/pty-port.sock` (0600) and pumps `client <-> port`
+byte-transparently (`crates/cang/src/runtime/vm/libkrun/proto_pty_relay.rs`);
+`managed_ready` hands the socket to the caller once the pump's status says ready
+(the worker binds as the guest uid, which the CLI cannot connect to); and in the
+port arm the CLI's attach socket *is* that socket. One boot proves the chain: the
+CLI's own stdout carried the pump's PTY output (`bash-5.3# … logout`) and `cang`
+exited 0, with no change to the CLI's attach code. Evidence:
+[notes/06](../notes/06-host-listener-and-relay.md), assets under `notes/06-assets/`.
+
+Left open in this ticket's scope: `Busy`/`ForceAttach`/takeover at the relay (a
+second client currently takes over silently, one at a time), and interactive
+input *through the CLI*, which needs a terminal the arm harness does not have.
+
 
 **Guest-side handshake landed, 2026-12-02:** the pump now greets with `Hello`
 and waits for the client's `Attach` before streaming, so the port speaks the same

@@ -183,7 +183,7 @@ What changed to get there, and the two things it taught:
 
 ## Fifth half (same day): the pump speaks the real attach handshake
 
-Ticket [06](../../tickets/06-a-host-listener-the-cli-can-reach.md) needs a
+Ticket [08](../../tickets/08-host-listener-the-cli-can-reach.md) needs a
 listener the **CLI** can reach, and the CLI's attach path expects the protocol's
 post-start handshake: the guest greets with `Hello`, the host answers `Attach`,
 and only then does the session stream. The pump now does exactly that

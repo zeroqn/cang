@@ -1,6 +1,6 @@
 # 06 - the listener the CLI can reach: measured
 
-Ticket [06](../tickets/06-a-host-listener-the-cli-can-reach.md) needed a listener
+Ticket [08](../tickets/08-host-listener-the-cli-can-reach.md) needed a listener
 the **CLI** can reach, because the VM worker owns the console port's fds and the
 CLI has no handle on them. The shape implemented and measured:
 

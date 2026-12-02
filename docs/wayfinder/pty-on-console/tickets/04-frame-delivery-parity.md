@@ -1,7 +1,7 @@
 ---
 label: wayfinder:task
 title: Frame delivery at 4K60/90 on both transports, from one pinned binary
-status: open
+status: closed
 blocked_by: ["01-console-port-carries-the-pty"]
 claimed_by: ""
 ---
@@ -45,4 +45,4 @@ a pre-`Attach` resize (PTY winsize + terminal state) - now pinned by a VM-free t
 read a size from. See [notes/04](../notes/04-initial-terminal-size.md).
 
 Remaining: one live run with a real terminal, which the arm harness cannot provide
-(the same gap [06](06-a-host-listener-the-cli-can-reach.md) records).
+(the same gap [08](08-host-listener-the-cli-can-reach.md) records).

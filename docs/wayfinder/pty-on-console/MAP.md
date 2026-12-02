@@ -194,3 +194,11 @@ Reached when all five hold, on live guests:
   Measured basis: the port is single-opener (`-EBUSY`, live `ebusy-4`) and
   detach shows up as a zero-length read (`:782-792`) and as `POLLHUP`
   (`virtio_console.c:1012-1013`).
+- **Relay landed (2026-12-02):** the worker binds `<task>/pty-port.sock` and pumps
+  `client <-> port` byte-transparently; `managed_ready` hands the socket to the
+  caller; in the port arm the CLI's attach socket *is* that socket, so its attach
+  code is unchanged. One boot measured the whole chain (the CLI's stdout carried
+  the pump's `bash-5.3# … logout`, `cang` exited 0) - see
+  [08](tickets/08-host-listener-the-cli-can-reach.md) and
+  `notes/06`. Still open at that layer: `Busy`/`ForceAttach`/takeover, and
+  interactive input through the CLI (needs a terminal).
