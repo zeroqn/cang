@@ -106,7 +106,12 @@ grep -q "$payload_marker" "$out_dir/launch.stdout.log" \
   && score "payload output came back through the port" 1 \
   || score "payload output came back through the port" 0 "no marker in stdout"
 
-task_dir="$(awk 'match($0, /\/[^ ]*tasks\/cang-[a-z-]*-[0-9]+-[0-9]+/) { print substr($0, RSTART, RLENGTH) }' "$out_dir/launch.stderr.log" | head -1)"
+# The task directory is the one this launch created: its root is the `/tasks/`
+# path the launch logs, and its name is the task id it reports.
+tasks_root="$(grep -ao '/[^ "]*/tasks/' "$out_dir/launch.stderr.log" | head -1)"
+task_id="$(sed 's/\x1b\[[0-9;]*m//g' "$out_dir/launch.stderr.log" | grep -o 'task_id[^"]*"[^"]*"' | head -1 | sed 's/.*"\(.*\)"/\1/')"
+task_dir=""
+[ -n "$tasks_root" ] && [ -n "$task_id" ] && task_dir="${tasks_root%/}/$task_id"
 if [ -z "$task_dir" ] || [ ! -d "$task_dir" ]; then
   score "task directory" 0 "no task_state= line in $out_dir/launch.stderr.log"
 else
