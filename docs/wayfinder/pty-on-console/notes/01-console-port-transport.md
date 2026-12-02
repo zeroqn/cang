@@ -86,3 +86,33 @@ host->guest in 30 bytes and would carry guest->host the moment the guest's
   backpressure, so this arm cannot say anything about stalls; that needs a host
   consumer that can stop draining (FIFO or a listener) and the guest session
   pump on the port, which is the ticket's next arm.
+
+## 5. Correction, arm 6: the retry alone does not fix it
+
+The control-rx retry (§3's second half) is now built into the measured binary
+(fork branch `wayfinder/console-rx-retry`, commit `17e1f5c8`, reached through the
+documented fork edit path, `nix build .#cang --override-input libkrun-src
+"git+file://$PWD/deps/libkrun"`, which is the only way a submodule edit reaches a
+`nix build` - `nix/pkgs/workspace-src.nix:20-23`). Re-run of the same probe:
+
+- host->guest: still works, 30 bytes.
+- guest->host: **still parks**, `wchan=wait_port_writable`, output file 0 bytes.
+
+And that makes §3's causal story **wrong in at least one link**, because the arm
+also shows the port's I/O threads *did* start: host->guest is delivered by the
+fork's rx thread (`Port::start` is called only from
+`console/device.rs:252-279`, on the guest's `PORT_OPEN`), so the guest's
+`PORT_OPEN` reached `process_control_tx`, both threads exist, and the pending
+`PORT_OPEN`->guest was delivered (the vport has its `name`, pushed immediately
+after it). With `host_connected` therefore true, `will_write_block()` can only be
+blocking on **`port->outvq_full`** (`virtio_console.c:758-767`) - i.e. the guest
+has no free out-queue descriptor and the fork never returns a used one: the
+tx thread is either parked without a kick reaching it, or it pops a head and
+never completes it.
+
+That is now the open question, and it is not answerable from source alone:
+the next arm instruments the fork's console device (port start, every control
+event, every tx pop/used-return) and boots once with `--preserve-debug`, instead
+of inferring a third time. The retry commit stays (it removes a genuine stranding
+path for a message pushed into an empty control queue) but it is **not** proven
+to be the fix for this arm, and it must not be presented as one.

@@ -78,3 +78,11 @@ freeze half is not.
 Evidence, arms and citations: [notes/01-console-port-transport.md](../notes/01-console-port-transport.md).
 The freeze half still needs a host consumer that can stop draining; a regular
 file output fd cannot produce the stall the ticket asks about.
+
+**Second arm, 2026-12-02 (arm 6):** the fork's control-rx retry is built into the
+measured binary and the guest->host write **still parks**. The arm also proves the
+port's I/O threads started (host->guest flows, and that only happens from the
+guest's `PORT_OPEN`), which retires §3's reasoning and narrows the block to the
+guest's `outvq_full` - a used buffer never comes back. Next arm: instrument the
+fork's console device (port start, control events, tx pops) and boot once with
+`--preserve-debug`. See [notes/01](../notes/01-console-port-transport.md) §5.

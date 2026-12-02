@@ -46,6 +46,14 @@ Reached when all five hold, on live guests:
   - **Read-outs**: `CANG_ATTACH_PROFILE` counters + `--pty=trace` directions,
     `/proc` wchan census, console-vs-vsock A/B, frame-delivery fps.
 
+- **Lever decision (bob, 2026-12-02):** fork **console**-device edits are
+  allowed. The vsock exclusion above stands; what is now permitted is
+  `deps/libkrun/src/devices/src/virtio/console/` only, and the first edit is the
+  control-rx retry that strands `PORT_OPEN`
+  ([notes/01](notes/01-console-port-transport.md) §3). Nothing else in the fork
+  opens up by this answer, and the retry lives on its own fork branch
+  (`wayfinder/console-rx-retry`, commit `17e1f5c8`) rather than on the pin.
+
 - **Reading of those decisions.** The swap is the destination, so a console port
   that merely *matches* the vsock path is still the thing being built; what the
   map refuses is the freeze being *attributed* to the transport before an arm
