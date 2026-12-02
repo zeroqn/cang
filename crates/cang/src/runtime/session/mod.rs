@@ -19,6 +19,7 @@ mod managed_attach_socket;
 mod memory_reclaim;
 pub(crate) mod nix_overlay;
 mod profile;
+mod pty_console_port;
 mod pty_raw_passthrough;
 mod pulse_bridge;
 pub(crate) mod rootfs;
@@ -811,6 +812,11 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                     &plan.guest_command,
                                     std::io::stdin().is_terminal(),
                                 ) {
+                                    env.push(pair);
+                                }
+                                if let Some(pair) =
+                                    pty_console_port::guest_env_pair_from_process_env()
+                                {
                                     env.push(pair);
                                 }
                                 if let Some(pair) =
