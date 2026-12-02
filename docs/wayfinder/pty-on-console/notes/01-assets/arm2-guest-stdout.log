@@ -1,0 +1,15 @@
+== id: uid=0(root) gid=0(root) groups=0(root)
+== virtio-ports census
+/sys/class/virtio-ports/vport1p1/name = krun-stdin
+/sys/class/virtio-ports/vport1p2/name = krun-stdout
+/sys/class/virtio-ports/vport1p3/name = krun-stderr
+/sys/class/virtio-ports/vport2p0/name = cang-pty
+RESULT: vport=vport2p0 node=/dev/vport2p0
+crw------- 1 root root 245, 0 Dec  2 05:59 /dev/vport2p0
+== open read-write on one descriptor
+RESULT: open ok
+== host -> guest direction (bytes the launcher's input file held)
+0000000   H   E   L   L   O   -   F   R   O   M   -   H   O   S   T   -
+0000020   I   N   P   U   T   -   1   2   3   4   5   6   7  \n
+0000036
+== guest -> host direction (magic byte written to the port)

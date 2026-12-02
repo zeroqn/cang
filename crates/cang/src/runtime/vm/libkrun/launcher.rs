@@ -453,6 +453,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         self.configure_nested_virt(builder)?;
         self.configure_transparent_huge_pages(builder)?;
         let console_log = self.configure_console(devices, config)?;
+        self.configure_proto_pty_console(devices)?;
 
         let overlay = setup("krun_fs_overlay_new", self.api.fs_overlay_new())?;
         tracing::debug!(builder = *builder, "krun_payload_load_krunfw: begin");
@@ -690,6 +691,77 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         Ok(())
     }
 
+    /// PROTOTYPE (map `pty-on-console`, ticket 01): a named virtio-console data
+    /// port, so the guest's PTY traffic can be measured on a port of its own
+    /// instead of the shared vsock attach channel.
+    ///
+    /// `CANG_PROTO_PTY_CONSOLE` names a host directory; the launcher creates
+    /// two regular files there and gives the port one direction each - the
+    /// guest reads what `cang-pty-in` holds and everything it writes lands in
+    /// `cang-pty-out`. A regular file never applies backpressure, so this arm
+    /// proves the transport (a named vport, both directions) and nothing about
+    /// stalls: a pressure arm needs a consumer that can stop draining.
+    ///
+    /// Env-gated the way `CANG_PROTO_EXTRA_DISK` is, and a launch without the
+    /// variable is unchanged.
+    fn configure_proto_pty_console(&mut self, devices: Handle) -> Result<()> {
+        const PROTO_PTY_CONSOLE_ENV: &str = "CANG_PROTO_PTY_CONSOLE";
+        const PROTO_PTY_PORT_NAME: &str = "cang-pty";
+        const PROTO_PTY_INPUT_FILE: &str = "cang-pty-in";
+        const PROTO_PTY_OUTPUT_FILE: &str = "cang-pty-out";
+        let Some(dir) = std::env::var_os(PROTO_PTY_CONSOLE_ENV) else {
+            return Ok(());
+        };
+        if dir.is_empty() {
+            return Ok(());
+        }
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).with_context(|| {
+            format!(
+                "failed to create the proto PTY console directory '{}'",
+                dir.display()
+            )
+        })?;
+        let input_path = dir.join(PROTO_PTY_INPUT_FILE);
+        let output_path = dir.join(PROTO_PTY_OUTPUT_FILE);
+        let input = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&input_path)
+            .with_context(|| format!("failed to open '{}'", input_path.display()))?;
+        let output = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&output_path)
+            .with_context(|| format!("failed to open '{}'", output_path.display()))?;
+        tracing::debug!(
+            input = %input_path.display(),
+            output = %output_path.display(),
+            "krun_console_builder_add_inout_port: proto PTY begin"
+        );
+        let builder = setup(
+            "krun_console_device_builder",
+            self.api.console_device_builder(),
+        )?;
+        setup(
+            "krun_console_builder_add_inout_port proto PTY",
+            self.api.console_builder_add_inout_port(
+                builder,
+                PROTO_PTY_PORT_NAME,
+                Some(input.as_raw_fd()),
+                Some(output.as_raw_fd()),
+            ),
+        )?;
+        let device = setup(
+            "krun_console_builder_build proto PTY",
+            self.api.console_builder_build(builder),
+        )?;
+        add_device(&mut self.api, devices, device)?;
+        tracing::debug!("krun_console_builder_add_inout_port: proto PTY complete");
+        Ok(())
+    }
     /// The console is the guest's window onto its own kernel.
     ///
     /// A managed guest has no user attached, and the kernel reports OOM kills and

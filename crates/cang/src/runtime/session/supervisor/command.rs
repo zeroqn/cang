@@ -845,6 +845,12 @@ fn helper_env(
     if let Some(fd) = managed_ready_fd {
         env.push((OsString::from(READY_FD_ENV), OsString::from(fd.to_string())));
     }
+    // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port lives
+    // in the launcher, so the directory has to survive the helper exec and the
+    // VM-worker fork. Passed through by value, the way the render-server fd is.
+    if let Some(value) = std::env::var_os("CANG_PROTO_PTY_CONSOLE") {
+        env.push((OsString::from("CANG_PROTO_PTY_CONSOLE"), value));
+    }
     if let Some(_render_server) = render_server_env {
         // The runner child exports its own environment before exec; the helper
         // only needs the parent end of the socketpair, carried by fd number so

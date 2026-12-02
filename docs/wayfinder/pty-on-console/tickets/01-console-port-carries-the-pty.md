@@ -56,3 +56,25 @@ Deliverable: `notes/01-console-port-carries-the-pty.md` with the arm table
 profile/trace excerpts, and one verdict line per question: does the console port
 carry the frames, and does the freeze change? Do not decide the lifecycle, the
 vport addressing or the default here.
+
+## Progress
+
+**First live arm, 2026-12-02** (fork `v2.0.0-cang.26`, kernel 7.3.1, prototype
+commit on `wayfinder/pty-on-console`): the transport half is answered and the
+freeze half is not.
+
+- A named, terminal-less console port **does** appear as a vport
+  (`/sys/class/virtio-ports/vport2p0/name = cang-pty`, unambiguous against
+  `krun-stdin/-out/-err`) and **host->guest bytes cross it**.
+- **guest->host blocks**, and the reason is named: the guest's `host_connected`
+  flag is never set because the device->guest `PORT_OPEN` the fork queues on
+  `PORT_READY` is stranded in `ConsoleControl` (no control-rx buffers yet) and
+  nothing retries it when the guest later posts them - `wchan=wait_port_writable`.
+  That is a **console-device** gap in the fork, not a vsock one, and it is the
+  lever question currently open on the map.
+- A vport is `0600 root` and single-opener: the pump must open it before the
+  credential drop, or the guest gets `Permission denied` / `Device or resource busy`.
+
+Evidence, arms and citations: [notes/01-console-port-transport.md](../notes/01-console-port-transport.md).
+The freeze half still needs a host consumer that can stop draining; a regular
+file output fd cannot produce the stall the ticket asks about.

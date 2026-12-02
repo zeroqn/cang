@@ -133,12 +133,18 @@ Reached when all five hold, on live guests:
 - [Which vport does the PTY port become, and how does the guest address it?](tickets/03-which-vport-does-the-port-become.md): the port id is the builder's zero-based index and the device index is the guest's global probe order (launch-mode dependent), so the only stable handle is a **named** port discovered at `/sys/class/virtio-ports/*/name`; recommendation is a dedicated console device with one port named `cang-pty` attached before the balloon.
 
 ## Not yet specified
+- **Open lever question (measured 2026-12-02)**: the fork's console device is
+  **not** enough as it is. Guest->host on a named data port blocks in
+  `wait_port_writable` because the device->guest `PORT_OPEN` queued on
+  `PORT_READY` is stranded - `process_control_rx` runs only on the `ConsoleControl`
+  eventfd and pops only while the guest has control-rx heads
+  (`console/device.rs:136-142`, `console/event_handler.rs:132-137`). The fix is a
+  retry of `process_control_rx()` on the control-rx queue kick (a console-device
+  edit in `deps/libkrun`, ~one line). bob excluded *fork vsock* changes and never
+  ruled on *fork console* changes, so this is a lever question, not an assumption:
+  [notes/01-console-port-transport.md](notes/01-console-port-transport.md) §3.
 
-- Whether the fork's console device is enough **as it is** for a streaming PTY
-  port: it emits the vport handshake, but the 32-slot queues and credit/`outvq_full`
-  backpressure under a 256 KiB coalescer at 4K60 are unmeasured - askable once
-  [01](tickets/01-console-port-carries-the-pty.md)'s arm exists. If the fork
-  needs an edit, that lever was never offered and it returns as a question.
+
 - Whether the readiness gate can keep its `Hello` handshake
   (`runtime/session/supervisor/managed_ready.rs`) through a host-side listener,
   or readiness needs an out-of-band answer - after
