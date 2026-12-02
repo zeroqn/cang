@@ -823,6 +823,79 @@ fn run_port_event_loop(
     }
 }
 
+/// The control-port's post-start handshake: greet the host with `Hello` and wait
+/// for its `Attach`, the way the vsock session does. A `Resize` before `Attach`
+/// is applied and the wait continues; `Detach` or a closed host ends it.
+fn port_post_start_handshake(
+    master: &File,
+    port: &mut PortTransport,
+    terminal_state: &mut TerminalState,
+) -> Result<bool> {
+    port.queue_frame(&Frame::Hello {
+        version: PROTOCOL_VERSION,
+    })?;
+    if port.flush_queued()? == PortFlush::Stalled {
+        trace_event_from_env(
+            "guest",
+            "console-port-stall",
+            &format!(
+                "phase=handshake stalls={} queued={}",
+                port.stalls(),
+                port.queued_bytes()
+            ),
+        );
+    }
+    trace_event_from_env("guest", "hello", "direction=guest-to-host-port");
+    let mut frames: Vec<Frame> = Vec::new();
+    loop {
+        frames.clear();
+        match port.read_frames(&mut frames)? {
+            PortRead::HostGone => return Ok(false),
+            PortRead::Frames | PortRead::WouldBlock => {}
+        }
+        for frame in frames.drain(..) {
+            match frame {
+                Frame::Attach => {
+                    trace_event_from_env("guest", "attach", "direction=host-to-guest-port");
+                    return Ok(true);
+                }
+                Frame::Resize { rows, cols } => {
+                    trace_event_from_env(
+                        "guest",
+                        "resize",
+                        &format!("direction=host-to-guest-post-start rows={rows} cols={cols}"),
+                    );
+                    set_winsize(master.as_raw_fd(), rows, cols)
+                        .context("failed to size the console-port handshake PTY")?;
+                    terminal_state.resize(PtySize { rows, cols });
+                }
+                Frame::Detach => {
+                    trace_event_from_env("guest", "detach", "direction=host-to-guest-port");
+                    return Ok(false);
+                }
+                other => trace_event_from_env(
+                    "guest",
+                    "console-port-unexpected-frame",
+                    &format!("phase=handshake frame={other:?}"),
+                ),
+            }
+        }
+        let mut fds = [libc::pollfd {
+            fd: port.as_raw_fd(),
+            events: port.poll_events(),
+            revents: 0,
+        }];
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, POLL_TIMEOUT_MS) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err).context("console port handshake poll failed");
+        }
+    }
+}
+
 /// The attached session over a console port: one poll set over the port, the
 /// PTY reader channel keeps its own thread and the depth-4 queue.
 fn serve_attached_client_over_port(
@@ -833,6 +906,10 @@ fn serve_attached_client_over_port(
     attach_profile: bool,
     pty_forwarding_mode: PtyForwardingMode,
 ) -> Result<ClientResult> {
+    if !port_post_start_handshake(master, port, terminal_state)? {
+        // The host went away before it attached: nothing to serve.
+        return Ok(ClientResult::Detached);
+    }
     crate::guest_init::runtime::priority::prioritise_current_thread(
         "session-pty-port-pump",
         crate::guest_init::runtime::priority::INTERACTIVE_NICE,

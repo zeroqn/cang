@@ -181,3 +181,50 @@ What changed to get there, and the two things it taught:
    behaviour can be measured; **accepting attach clients on the port is ticket
    06**, and the client's initial size (ticket 04) travels with that handshake.
 
+## Fifth half (same day): the pump speaks the real attach handshake
+
+Ticket [06](../../tickets/06-a-host-listener-the-cli-can-reach.md) needs a
+listener the **CLI** can reach, and the CLI's attach path expects the protocol's
+post-start handshake: the guest greets with `Hello`, the host answers `Attach`,
+and only then does the session stream. The pump now does exactly that
+(`port_post_start_handshake`): it queues `Frame::Hello { version }`, flushes, and
+then waits for `Attach` - applying a `Resize` that arrives first and treating
+`Detach` or a closed host as "nobody attached".
+
+Arm `pump-1`, re-run with the arm script sending `Attach` (tag 2) after reading
+the greeting. The frames in `cang-pty-out` now start with the greeting:
+
+```
+001 00000002 0001            -> Frame::Hello { version: 1 }
+003 00000012 ESC[?2004h...   -> the bash prompt
+003 00000022 ... "24 80" ... -> stty size
+003 00000019 ... "40 120" ...-> the resize took effect
+006 00000004 00000000        -> Frame::Exit { code: 0 }
+```
+
+`cang_exit=0` again, and no stall episode: the greeting is queued before the
+reader thread starts, so the client sees `Hello` first even though the payload's
+first output is already waiting in the PTY.
+
+### What is still missing, and why it is a design step rather than a wiring step
+
+The listener cannot simply be opened by the CLI: **the VM worker owns the
+console port's fds** (libkrun's console device holds them), so the port's host
+side lives in the worker process and the CLI has no handle on it. The options:
+
+1. **Worker-side relay** (the shape ticket 06 describes): the worker binds a
+   listener at `<task>/pty-port.sock` and runs a byte-transparent pump
+   `client <-> port`. The CLI keeps its current attach code unchanged, because
+   the relay adds no protocol. Cost: a thread in the worker that must not
+   disturb the VM's own polling, and the listener path must be derived from the
+   task directory (no new launch-config field).
+2. **Fd hand-off by SCM_RIGHTS** over that same socket: the CLI receives the
+   port fds and talks to them directly, which makes `Busy`/`ForceAttach` a pure
+   CLI concern but needs the worker to own the socket anyway, plus fd
+   inheritance rules this launch does not have.
+
+Both are the same first move (a listener in the worker), so the relay is the
+smaller step. It is not done here: it is a new process-boundary component whose
+failure mode would break the arm that works today, and it deserves its own
+build-and-boot cycle rather than being tacked onto this one.
+
