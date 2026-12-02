@@ -38,52 +38,55 @@ fn wait_for_console_port_ready<F>(
 where
     F: FnMut() -> Result<Option<i32>>,
 {
-    let status_path = console_port_status_path(managed);
+    let candidates = console_port_status_paths(managed);
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = poll_worker()? {
             bail!(
                 "vm-worker-exited-before-ready while waiting for the console-port pump status '{}': {}",
-                status_path.display(),
+                candidates[0].display(),
                 status_description(status)
             );
         }
-        match fs::read_to_string(&status_path) {
-            Ok(body) if status_is_ready(&body) => return Ok(()),
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "failed to read console-port pump status '{}'",
-                        status_path.display()
-                    )
-                });
-            }
+        if console_port_status_ready(managed).is_some() {
+            return Ok(());
         }
         if Instant::now() >= deadline {
             bail!(
-                "timed out waiting for the console-port pump status '{}' (the guest never announced its pump)",
-                status_path.display()
+                "timed out waiting for the console-port pump status (tried '{}' and '{}'; the guest never announced its pump)",
+                candidates[0].display(),
+                candidates[1].display()
             );
         }
         thread::sleep(READY_POLL);
     }
 }
 
-/// Where a guest-written `/run/cang/pty-port.status` lands on the host: the
-/// guest binds `/run/cang` onto the rendezvous share's `status` directory
-/// (`cang-guest-init` `runtime::cang::ensure_status_channel_mounted`), next to
-/// the task directory the kernel console log already names.
-fn console_port_status_path(managed: &ManagedSessionConfig) -> PathBuf {
+/// Where a guest-written `/run/cang/pty-port.status` lands on the host.
+///
+/// The guest binds `/run/cang` onto the rendezvous share's `status` directory
+/// (`cang-guest-init` `runtime::cang::ensure_status_channel_mounted`), and the
+/// share is the rootfs snapshot on a block root and the prepared root otherwise
+/// (`docs/adr/0010`), so the file appears under one of those two names next to
+/// the task directory the kernel console log already names. Measured: a
+/// block-root launch writes it at `rootfs-btrfs-snapshot/status/pty-port.status`.
+fn console_port_status_paths(managed: &ManagedSessionConfig) -> Vec<PathBuf> {
     let task_dir = managed
         .guest_kernel_console_log
         .parent()
         .unwrap_or(Path::new("."));
-    task_dir
-        .join("prepared-root")
-        .join("status")
-        .join("pty-port.status")
+    ["rootfs-btrfs-snapshot", "prepared-root"]
+        .iter()
+        .map(|share| task_dir.join(share).join("status").join("pty-port.status"))
+        .collect()
+}
+
+fn console_port_status_ready(managed: &ManagedSessionConfig) -> Option<PathBuf> {
+    console_port_status_paths(managed).into_iter().find(|path| {
+        fs::read_to_string(path)
+            .map(|body| status_is_ready(&body))
+            .unwrap_or(false)
+    })
 }
 
 fn status_is_ready(body: &str) -> bool {
@@ -1029,7 +1032,7 @@ mod tests {
     fn console_port_arm_readiness_is_the_guest_pump_status_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = console_port_managed_config(temp.path());
-        let status_path = console_port_status_path(&managed);
+        let status_path = console_port_status_paths(&managed)[0].clone();
         std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
         std::fs::write(&status_path, "state=ready\nport=cang-pty\n").expect("status file");
         let mut polls = 0;
@@ -1045,7 +1048,7 @@ mod tests {
     fn console_port_arm_readiness_waits_for_the_file_and_reports_a_dead_worker() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = console_port_managed_config(temp.path());
-        let status_path = console_port_status_path(&managed);
+        let status_path = console_port_status_paths(&managed)[0].clone();
         std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
 
         let mut polls = 0;
