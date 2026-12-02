@@ -32,20 +32,27 @@ attempt, the same workload in both arms:
    keys answer inside the burst, and which hop parks (trace direction that stops,
    plus `stdout_write_max_us` vs `frame_read_max_us`).
 2. **console arm.** The same workload with the PTY's frames on a console data
-   port - the roughest thing that works: one extra port on the launch's console
-   device (`ConsoleBuilder::add_inout_port`, `device_builders.rs:1027`), a guest
-   reader on `/dev/vport<dev>p<id>`, one client, frames unchanged. **Do not
-   redesign the lifecycle here** - no Busy, no force, no detach semantics; those
-   are [02](02-who-accepts-the-host-clients.md)'s decision.
+   port - the roughest thing that works: one extra port on a console device
+   (`ConsoleBuilder::add_inout_port`, `device_builders.rs:1027`), a guest reader
+   on `/dev/vport<dev>p<id>`, one client, frames unchanged. Do **not** redesign
+   the lifecycle here - no Busy, no force, no detach semantics; that is
+   [02](02-who-accepts-the-host-clients.md)'s decision.
 3. **`/proc` wchan census** while each arm is stalled: the guest app,
    `session-pty-pump`, the host `cang`, the VM worker - so the parked hop is
    named by the kernel and not only by the profile.
 4. **Honest negative.** If the console arm cannot move bytes at all, that is the
    answer: stop, write it, and say what the map's destination must become.
 
+**Addressing, already settled** by
+[03](03-which-vport-does-the-port-become.md): the port id is the builder's
+zero-based index, the *device* index in `/dev/vport<dev>p<id>` is the guest's
+global virtio probe order (it moves with `gpu_mode` and with launch mode), so the
+arm must put its port on its own console device with a name
+(`add_inout_port("cang-pty", ...)`) and find it at `/sys/class/virtio-ports/*/name`
+- never by device index or port id.
+
 Deliverable: `notes/01-console-port-carries-the-pty.md` with the arm table
 (transport x workload x stalled-or-not x parked hop), the raw log paths, the
 profile/trace excerpts, and one verdict line per question: does the console port
 carry the frames, and does the freeze change? Do not decide the lifecycle, the
 vport addressing or the default here.
-

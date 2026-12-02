@@ -130,7 +130,7 @@ Reached when all five hold, on live guests:
 
 ## Decisions so far
 
-<!-- empty: no ticket closed yet -->
+- [Which vport does the PTY port become, and how does the guest address it?](tickets/03-which-vport-does-the-port-become.md): the port id is the builder's zero-based index and the device index is the guest's global probe order (launch-mode dependent), so the only stable handle is a **named** port discovered at `/sys/class/virtio-ports/*/name`; recommendation is a dedicated console device with one port named `cang-pty` attached before the balloon.
 
 ## Not yet specified
 
