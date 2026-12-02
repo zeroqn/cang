@@ -49,11 +49,24 @@ echo "RESULT call_body=${body}"
 # 3. an unauthenticated ask is refused, not filtered.
 echo "RESULT unauth_rc=$(curl -sS "$R/v1/discover" -o "$tmp/d3" -w '%{response_code}')"
 
-# 4. a conditional ask against the generation we already hold is free.
+# 4. a conditional ask against the generation in hand is free. `foo` and
+# `foreign` renew every ten seconds and every renewal bumps the generation, so a
+# ask that lands across one legitimately gets a fresh body: re-ask back to back
+# with the ETag the last answer carried, rather than reporting the renewal as a
+# broken 304.
 etag="$(sed -n 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//p' "$tmp/h1" | tr -d '\r' | head -1)"
 echo "RESULT etag=${etag}"
-echo "RESULT conditional_rc=$(curl -sS -o /dev/null -w '%{response_code}' -H "$auth" \
-  -H "If-None-Match: $etag" "$R/v1/discover")"
+attempt=0
+code=0
+while [ "$attempt" -lt 5 ]; do
+  attempt=$((attempt + 1))
+  code="$(curl -sS -o /dev/null -D "$tmp/h4" -w '%{response_code}' -H "$auth" \
+    -H "If-None-Match: $etag" "$R/v1/discover")"
+  [ "$code" = 304 ] && break
+  etag="$(sed -n 's/^[Ee][Tt][Aa][Gg]:[[:space:]]*//p' "$tmp/h4" | tr -d '\r' | head -1)"
+done
+echo "RESULT conditional_rc=${code}"
+echo "RESULT conditional_attempts=${attempt}"
 
 # 5. a lease nobody renews disappears. `expiring` is registered (ttl 60s, no
 # keepalive) before the boot, so the TTL has to outlive the boot for the probe to
