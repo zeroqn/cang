@@ -128,9 +128,7 @@ fn status_is_ready(body: &str) -> bool {
 /// Whether this launch serves the PTY over a virtio-console port (the arm's
 /// host-side selector, forwarded to the helper by `helper_env`).
 fn console_port_arm_active() -> bool {
-    std::env::var(pty_console_port::PTY_CONSOLE_PORT_ENV)
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
+    pty_console_port::arm_active()
 }
 pub(crate) fn wait_for_managed_attach_socket(
     managed: &ManagedSessionConfig,
@@ -184,6 +182,9 @@ fn parse_positive_duration_secs(name: &str, value: &str) -> Result<Duration> {
 struct ReadyOptions {
     timeout: Duration,
     poll: Duration,
+    /// Whether this launch serves the PTY over the console port, which replaces
+    /// the vsock attach socket with the guest pump's status file.
+    console_port_arm: bool,
 }
 
 impl ReadyOptions {
@@ -191,6 +192,7 @@ impl ReadyOptions {
         Ok(Self {
             timeout: managed_attach_ready_timeout()?,
             poll: READY_POLL,
+            console_port_arm: console_port_arm_active(),
         })
     }
 }
@@ -272,7 +274,7 @@ where
                 LINUX_UNIX_SOCKET_PATH_LIMIT
             );
         }
-        if console_port_arm_active() {
+        if options.console_port_arm {
             // The port arm has no guest vsock attach socket to probe: the pump's
             // status file is the readiness fact, and its relay socket is handed
             // to the caller there.
@@ -670,6 +672,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -698,6 +701,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -720,6 +724,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_millis(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -748,6 +753,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_millis(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -770,6 +776,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -804,6 +811,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,
@@ -856,6 +864,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &scope,
@@ -885,6 +894,7 @@ mod tests {
             ReadyOptions {
                 timeout: Duration::from_secs(1),
                 poll: Duration::from_millis(1),
+                console_port_arm: false,
             },
             &RealSocketOps,
             &NoopIdentityScope,

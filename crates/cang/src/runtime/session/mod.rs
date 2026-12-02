@@ -19,7 +19,7 @@ mod managed_attach_socket;
 mod memory_reclaim;
 pub(crate) mod nix_overlay;
 mod profile;
-mod pty_console_port;
+pub(in crate::runtime) mod pty_console_port;
 mod pty_raw_passthrough;
 mod pulse_bridge;
 pub(crate) mod rootfs;

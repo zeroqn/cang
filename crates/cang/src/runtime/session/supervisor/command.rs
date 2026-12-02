@@ -168,8 +168,9 @@ pub(crate) fn run_helper_process(
         // The console-port arm (map `pty-on-console`, ticket 06) has no guest-side
         // vsock attach port: the worker publishes `pty-port.sock` and relays it to
         // the console port, so an attached terminal talks to that socket instead.
-        let console_port_arm =
-            crate::runtime::session::pty_console_port::guest_env_pair_from_process_env().is_some();
+        // The transport selector decides this, not an experiment flag: the console
+        // port is the default and `CANG_PTY_TRANSPORT=vsock` keeps the old path.
+        let console_port_arm = crate::runtime::session::pty_console_port::arm_active();
         let attach_socket = if console_port_arm {
             crate::runtime::vm::libkrun::proto_pty_relay::socket_path(&active_task.task_dir)
         } else {
@@ -863,6 +864,9 @@ fn helper_env(
     }
     // Readiness for that arm is the guest pump's status file, so the helper
     // has to know which arm it is serving (map `pty-on-console`, ticket 02).
+    if let Some(value) = std::env::var_os("CANG_PTY_TRANSPORT") {
+        env.push((OsString::from("CANG_PTY_TRANSPORT"), value));
+    }
     if let Some(value) = std::env::var_os("CANG_PTY_CONSOLE_PORT") {
         env.push((OsString::from("CANG_PTY_CONSOLE_PORT"), value));
     }
