@@ -1,0 +1,51 @@
+---
+label: wayfinder:task
+title: Does a console data port carry the PTY frames, and does the freeze change?
+status: open
+blocked_by: []
+claimed_by: ""
+---
+
+## Question
+
+bob's destination rests on one unproven sentence: **a virtio-console data port
+carries the attach PTY's frames end to end, and the freeze on the pressure arm
+changes character once the frames are on a guest vport instead of the 50 426
+vsock port.** Clear it, or the swap keeps only its transport purpose and
+[02](02-who-accepts-the-host-clients.md) through
+[07](07-default-flip-and-retire-the-port.md) serve "a dedicated PTY transport"
+- and the map says so rather than documenting the freeze away.
+
+Evidence against the premise as stated, from the map's starting facts: the fork's
+vsock unix-port proxy is epoll-driven and credit-gated and never parks a thread,
+the guest pump writes the same blocking `write_frame` it would write to any
+credit-gated fd, and the host end already drains the terminal off the reader's
+thread. So this arm is not a formality: it is the ticket that decides whether
+"blocked by virtio-vsock" is a finding or a guess.
+
+The smallest live experiment - one pinned binary + image, one out-dir per
+attempt, the same workload in both arms:
+
+1. **vsock control arm.** Current default launch; drive herdr plus a repaint
+   storm through `scripts/cang-pty-benchmark.sh`'s host-PTY driver with
+   `CANG_ATTACH_PROFILE=1` and `--pty=trace`. Record p50/p95 `read_gap`, whether
+   keys answer inside the burst, and which hop parks (trace direction that stops,
+   plus `stdout_write_max_us` vs `frame_read_max_us`).
+2. **console arm.** The same workload with the PTY's frames on a console data
+   port - the roughest thing that works: one extra port on the launch's console
+   device (`ConsoleBuilder::add_inout_port`, `device_builders.rs:1027`), a guest
+   reader on `/dev/vport<dev>p<id>`, one client, frames unchanged. **Do not
+   redesign the lifecycle here** - no Busy, no force, no detach semantics; those
+   are [02](02-who-accepts-the-host-clients.md)'s decision.
+3. **`/proc` wchan census** while each arm is stalled: the guest app,
+   `session-pty-pump`, the host `cang`, the VM worker - so the parked hop is
+   named by the kernel and not only by the profile.
+4. **Honest negative.** If the console arm cannot move bytes at all, that is the
+   answer: stop, write it, and say what the map's destination must become.
+
+Deliverable: `notes/01-console-port-carries-the-pty.md` with the arm table
+(transport x workload x stalled-or-not x parked hop), the raw log paths, the
+profile/trace excerpts, and one verdict line per question: does the console port
+carry the frames, and does the freeze change? Do not decide the lifecycle, the
+vport addressing or the default here.
+
