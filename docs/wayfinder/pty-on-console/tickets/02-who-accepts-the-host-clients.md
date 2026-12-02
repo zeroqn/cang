@@ -1,8 +1,8 @@
 ---
 label: wayfinder:grilling
 title: Who accepts the host clients, and what replaces a closed connection as detach
-status: open
-blocked_by: ["01-console-port-carries-the-pty"]
+status: closed
+blocked_by: []
 claimed_by: "pty-on-console-01"
 ---
 
@@ -80,3 +80,25 @@ which the guest pump sees as `POLLHUP`. `Busy`/`ForceAttach` move to the host
 where the sockets already are. Cost: a host listener + per-client state, and
 retiring `CANG_ATTACH_PORT`/`DEFAULT_ATTACH_PORT`/`guest_port` in favour of the
 task-dir socket path.
+
+
+## Resolution (bob, 2026-12-02): host-side accept
+
+**Decision: option 1 - the host worker accepts the attach clients.**
+
+- The worker owns the port's fds, so it runs the listener at the task-dir
+  `attach.sock` path and demultiplexes clients onto the one port.
+- `Busy` / `ForceAttach` (takeover) are answered host-side, where the sockets
+  already are; the guest never learns that more than one client exists.
+- The guest pump stays byte-transparent: one continuous stream, exactly the
+  shape the vsock path has today, so no `cang-attach-protocol` header change.
+- **Detach**: a client socket close is noticed by the worker, which turns it
+  into the port's close (`PORT_OPEN 0` via the fork's input EOF); the guest pump
+  sees `POLLHUP` (`virtio_console.c:1012-1013`). `Frame::Detach` stays as the
+  client's deliberate shutdown path.
+- **Readiness gate**: keeps `Hello`, answered by the host listener rather than by
+  the guest; `managed_ready.rs:145-201` becomes one client of the same listener.
+- **Retired**: `CANG_ATTACH_PORT`, `DEFAULT_ATTACH_PORT = 50 426` and
+  `ManagedSessionConfig::guest_port` - there is no guest attach port any more.
+- Consequence for [05](05-guest-pump-on-a-pipe.md): the pump needs no client
+  identity and no in-band header, only the poll set and the `POLLHUP` handling.

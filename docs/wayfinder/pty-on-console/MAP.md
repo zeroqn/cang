@@ -184,3 +184,12 @@ Reached when all five hold, on live guests:
   already on (`deps/libkrunfw/config-libkrunfw_x86_64:1801`), and a kernel change
   belongs to the `libkrunfw-kernel-rebase` map, not this one.
 
+
+- **Accept model (bob, 2026-12-02):** host-side accept (ticket 02). The worker
+  owns the port fds and runs the listener at the task-dir socket, demultiplexing
+  clients onto the one port; `Busy`/`ForceAttach` move host-side; a client socket
+  close becomes `PORT_OPEN 0`, which the guest pump observes as `POLLHUP`; the
+  guest pump stays byte-transparent (no attach-protocol header change);
+  `CANG_ATTACH_PORT` / `DEFAULT_ATTACH_PORT = 50 426` / `guest_port` retire.
+  Measured basis: the port is single-opener (`-EBUSY`, live `ebusy-4`) and
+  detach is only visible as `POLLHUP` (`virtio_console.c:1012-1013`).

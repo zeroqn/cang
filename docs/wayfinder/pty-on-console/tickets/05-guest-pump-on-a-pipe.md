@@ -2,7 +2,7 @@
 label: wayfinder:prototype
 title: The guest pump on a pipe: one poll set, and what replaces the credit signal
 status: open
-blocked_by: ["02-who-accepts-the-host-clients"]
+blocked_by: []
 claimed_by: ""
 ---
 
