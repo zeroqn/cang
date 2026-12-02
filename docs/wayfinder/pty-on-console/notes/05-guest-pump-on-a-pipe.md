@@ -99,3 +99,42 @@ Green: `cargo test -p cang-guest-init` 455 passed, clippy `-D warnings` clean,
 - **The vsock arm must be re-run** after this change (it should be untouched:
   the gate is one env var and the wrappers gained a generic parameter).
 
+## Third half (same day): the live arm - the pump serves a real PTY over the port
+
+Arm `pump-1` (`.scratch/pty-console/arm-pump-1.sh`, assets `pump-1-*.txt`): the
+worktree's musl guest-init (`.#cang-musl`) booted with
+`CANG_PTY_CONSOLE_PORT=cang-pty` and the arm's port attached
+(`CANG_PROTO_PTY_CONSOLE`), payload `bash -l`, and the host side playing the
+attach client: FIFO fds held read-write (never EOF, never block), frames written
+by hand (`tag + u32 BE len + payload`), frames read back from the out fd.
+
+| step | what the host sent | what came back (decoded from the port) |
+|---|---|---|
+| boot | - | `Data` frames: bash's prompt (a real PTY, `bash-5.3#`) |
+| `stty size` | `Data("stty size\r")` | `Data("24 80\n")` - the pump's initial winsize |
+| resize mid-session | `Resize { rows: 40, cols: 120 }` | - |
+| `stty size` again | `Data("stty size\r")` | `Data("40 120\n")` - **the resize reached the PTY** |
+| `exit` | `Data("exit\r")` | `Data("logout\n")` then `Exit { code: 0 }` |
+
+So on one boot: keys/commands reach the PTY, terminal output comes back as
+frames, a `Resize` takes effect while output is flowing, and the child's exit is
+reported as `Exit { code: 0 }`. Device side: `port start id=0
+dev=cang-pty:in=true:out=true`, `PORT_OPEN 1`, and `PORT_OPEN 0` only when the
+session ended; no `console-port-stall` episode (the sink was drained).
+
+### Two findings this arm produced
+
+1. **The launch's readiness gate is still the vsock attach socket.** `cang`
+   exited 1 with `vm-worker-exited-before-ready while waiting for libkrun attach
+   socket …: exited with status 0` (`managed_ready.rs:145-201`) *after* the
+   session had already run to completion over the port. That is ticket
+   [02](../../tickets/02-who-accepts-the-host-clients.md)'s host half, now with a
+   concrete symptom: with host-side accept the readiness question is answered by
+   the host listener, not by a guest vsock port.
+2. **The attach client's initial size no longer reaches the guest.** The pump
+   used `apply_initial_winsize(fd, None)` because there is no pre-start client to
+   carry `initial_size`; the shell started at 24x80 and only the later `Resize`
+   corrected it. Any product shape must send the initial size over the port
+   before or with the first output (ticket [04](../../tickets/04-frame-delivery-parity.md)
+   territory).
+
