@@ -155,3 +155,39 @@ bash-5.3#
 ```
 
 Gates: `cang` 864, `cang-guest-init` 458, clippy `-D warnings` both, fmt clean.
+
+## Re-measured after the ordering fix (`be4cd3e6`)
+
+The forced takeover was re-run end to end with `CANG_TERMINAL_TRACE=1`, so the guest's
+own pump reports the order it *received* things in. One boot, three clients:
+
+```
+A (holder):  echo HOLDER-OK  -> HOLDER-OK  -> bash-5.3# -> "cang: detached"
+B:           "already has an attached client (the relay refused this one);
+              run 'cang attach --force' to take the session over"   (exit 1)
+C (--force):  echo AFTER-FORCE-OK -> AFTER-FORCE-OK -> bash-5.3#    (exit 0)
+```
+
+The guest trace across the takeover window:
+
+```
+ts=...496487621  detach  direction=host-to-guest        <- the takeover announces it
+ts=...496488518  hello   direction=guest-to-host-port   <- the pump re-greets (1 ms later)
+ts=...496510973  attach  direction=host-to-guest-port   <- C's Attach, 23 ms later
+ts=...502462706  data    host-to-guest-pty-input bytes=20
+                 hex=6563686f2041465445522d464f5243452d4f4b0d  = "echo AFTER-FORCE-OK\r"
+ts=...514506067  data    bytes=1 hex=04                 <- the end-of-input
+```
+
+and, earlier in the same trace, A's own session with
+`bytes=15 hex=6563686f20484f4c4445522d4f4b0d` = `"echo HOLDER-OK\r"`.
+
+So the order the pump sees is **detach, greeting, attach, that client's input**: the fix
+holds live, not just in the joint test, and C's command is applied to the session it
+actually owns. Before the fix the same window would have carried C's input *ahead* of the
+detach, i.e. written into the session being ended.
+
+Relay-side log lines for this run were not in the task directory by the time it was
+inspected (the task had ended and its directory cleaned), so the relay's own account here
+is the guest trace plus the CLI transcripts above; the relay's timeline was recorded in
+`notes/11` from the earlier run.
