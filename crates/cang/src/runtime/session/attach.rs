@@ -261,11 +261,9 @@ pub(crate) fn attach_to_task(
 
 pub(crate) fn attach_to_socket(socket_path: &Path, force: bool) -> Result<AttachOutcome> {
     let stream = connect_with_retry(socket_path, ConnectPolicy::reconnect())?;
-    attach_stream(
-        stream,
-        force,
-        cang_console_pty::relay::is_relay_socket(socket_path),
-    )
+    // Every session socket is the worker's relay now: the guest vsock attach port
+    // it would have bypassed was retired with the transport.
+    attach_stream(stream, force, true)
 }
 
 #[cfg(test)]
@@ -348,7 +346,9 @@ fn attach_to_ready_socket_with_policy(
     exit_observer: ExitObserver<'_>,
 ) -> Result<AttachOutcome> {
     let deadline = Instant::now() + policy.timeout;
-    let relay = cang_console_pty::relay::is_relay_socket(socket_path);
+    // The launch path dials the session's relay socket, so it always announces
+    // itself with the preamble.
+    let relay = true;
     let mut last_error = None;
     while Instant::now() <= deadline {
         match UnixStream::connect(socket_path) {
@@ -2031,10 +2031,14 @@ mod tests {
         let socket = temp.path().join("attach.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let server = thread::spawn(move || {
-            let (first, _) = listener.accept().unwrap();
+            let (mut first, _) = listener.accept().unwrap();
+            // The relay dies after the client announced itself: the client wrote its
+            // preamble into a socket that then closed.
+            take_relay_preamble(&mut first, cang_attach_protocol::RELAY_PREAMBLE_ATTACH);
             drop(first);
 
             let (mut client, _) = listener.accept().unwrap();
+            take_relay_preamble(&mut client, cang_attach_protocol::RELAY_PREAMBLE_ATTACH);
             write_frame(
                 &mut client,
                 &Frame::Hello {
@@ -2259,9 +2263,11 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let server = thread::spawn(move || {
             let (mut first, _) = listener.accept().unwrap();
+            take_relay_preamble(&mut first, cang_attach_protocol::RELAY_PREAMBLE_ATTACH);
             write_frame(&mut first, &Frame::Busy).unwrap();
 
             let (mut client, _) = listener.accept().unwrap();
+            take_relay_preamble(&mut client, cang_attach_protocol::RELAY_PREAMBLE_ATTACH);
             write_frame(
                 &mut client,
                 &Frame::Hello {
@@ -2288,6 +2294,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let server = thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
+            take_relay_preamble(&mut client, cang_attach_protocol::RELAY_PREAMBLE_FORCE);
             write_frame(&mut client, &Frame::Busy).unwrap();
             assert_eq!(read_frame(&mut client).unwrap(), Some(Frame::ForceAttach));
             write_frame(
@@ -2307,6 +2314,16 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Consume the client's preamble the way the relay does.
+    ///
+    /// Every session socket is a relay now, so a fake server in these tests must
+    /// read (and can assert on) the one byte the CLI sends before the frames.
+    fn take_relay_preamble(client: &mut UnixStream, expected: u8) {
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(client, &mut byte).expect("preamble");
+        assert_eq!(byte[0], expected, "the client announces itself first");
+    }
+
     #[test]
     fn busy_guest_refuses_attach_without_force() {
         let temp = tempfile::tempdir().unwrap();
@@ -2314,6 +2331,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let server = thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
+            take_relay_preamble(&mut client, cang_attach_protocol::RELAY_PREAMBLE_ATTACH);
             write_frame(&mut client, &Frame::Busy).unwrap();
         });
 
@@ -2333,6 +2351,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let server = thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
+            take_relay_preamble(&mut client, cang_attach_protocol::RELAY_PREAMBLE_FORCE);
             write_frame(&mut client, &Frame::Busy).unwrap();
             assert_eq!(read_frame(&mut client).unwrap(), Some(Frame::ForceAttach));
         });

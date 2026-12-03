@@ -664,9 +664,15 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                         socket_uid: current_uid(),
                         socket_gid: current_gid(),
                     };
+                    let pty_socket = managed_attach_socket::allocate_pty_relay(
+                        lease.handle().task_id(),
+                        lease.handle().task_dir(),
+                    )
+                    .context("failed to allocate the console-port relay socket")?;
                     let managed_session = ManagedSessionConfig {
                         attach_socket,
                         protocol_version: PROTOCOL_VERSION,
+                        pty_socket: pty_socket.clone(),
                         attach_socket_uid: current_uid(),
                         attach_socket_gid: current_gid(),
                         cleanup_task_rootfs_on_exit: !plan.preserve_debug,
@@ -883,9 +889,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                     // The session serves its terminal from the relay
                                     // socket inside the task dir, the only socket an
                                     // attaching client dials.
-                                    pty_socket: Some(cang_console_pty::relay::socket_path(
-                                        lease.handle().task_dir(),
-                                    )),
+                                    pty_socket: Some(pty_socket.clone()),
                                     protocol_version: managed_session.protocol_version,
                                 }),
                             };

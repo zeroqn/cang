@@ -160,3 +160,30 @@ Two things deliberately stayed:
 
 Gates: `cang` 846, `cang-guest-init` 441, `cang-console-pty` 21, clippy `-D warnings`
 workspace-wide, fmt, both Nix builds, live smoke 5/5, two-client arm green.
+
+### The path-length check fired on a real launch (found by the release smoke)
+
+The block-lower release smoke failed with cang's own refusal:
+
+```
+console-port relay socket '…/tasks/workspace-2121548-…/pty-port.sock' is 121 bytes,
+exceeding the Linux Unix socket pathname limit of 107 bytes
+```
+
+The relay socket lived in the **task directory**, whose depth is the caller's choice
+(that state root put it at 121 bytes), while every other worker socket had always been
+allocated in the short runtime dir (`/tmp/cang-<uid>/a-<hash>.sock`) for exactly this
+reason. Moving the socket to the runtime dir as `pty-<hash>.sock` fixes the class, not
+the instance:
+
+- `managed_attach_socket::allocate_pty_relay` allocates it beside `a-*`/`e-*`/`wr-*`,
+  with the same budget check and stale-socket cleanup;
+- `ManagedSessionConfig.pty_socket` carries it to the worker (bind), the readiness gate
+  (hand-over) and the record (what `cang attach` dials);
+- the name-based preamble detection went with it: every session socket is a relay now, so
+  `attach_to_socket` says so explicitly instead of sniffing `pty-port.sock`, and
+  `PTY_PORT_SOCKET_NAME` / `is_relay_socket` / `relay::socket_path` are deleted;
+- the smoke finds the socket where the worker logs it (`helper.stderr.log`), since the
+  task record is gone by the time a foreground launch returns.
+
+The 107-byte check itself stays, as a guard that now never fires.

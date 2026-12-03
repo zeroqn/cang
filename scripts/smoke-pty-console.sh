@@ -2,7 +2,7 @@
 # Live smoke for the virtio-console PTY transport (map `pty-on-console`).
 #
 # The managed session's PTY now crosses a named virtio-console data port: the
-# guest pump serves it, the VM worker publishes `<task>/pty-port.sock` and relays
+# guest pump serves it, the VM worker publishes a relay socket and relays
 # `client <-> port`, and `cang`'s attach code talks to that socket. This smoke
 # boots one guest with the default transport and scores what that path is for:
 #
@@ -122,14 +122,17 @@ else
   else
     score "guest announced the pump" 0 "no ready pty-port.status under $task_dir"
   fi
-  socket="$task_dir/pty-port.sock"
-  if [ -S "$socket" ]; then
+  # The relay socket lives in the short runtime dir, not the task dir: `sun_path`
+  # is 107 bytes and a task dir's depth is the caller's choice. The worker logs the
+  # path it bound, and the task record is gone by now (the launch has ended).
+  socket="$(grep -aoE '/[^ "]*/pty-[0-9a-f]+\.sock' "$task_dir/helper.stderr.log" 2>/dev/null | head -1)"
+  if [ -n "$socket" ] && [ -S "$socket" ]; then
     owner="$(stat -c '%U' "$socket")"
     [ "$owner" = "$(id -un)" ] \
       && score "worker published the relay socket for the caller" 1 "owner=$owner" \
       || score "worker published the relay socket for the caller" 0 "owner=$owner"
   else
-    score "worker published the relay socket for the caller" 0 "no socket at $socket"
+    score "worker published the relay socket for the caller" 0 "no socket at ${socket:-<unrecorded>}"
   fi
   grep -q 'proto PTY relay ready' "$task_dir/helper.stderr.log" 2>/dev/null \
     && score "relay started in the worker" 1 \

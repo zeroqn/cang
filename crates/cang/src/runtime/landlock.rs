@@ -1013,6 +1013,7 @@ mod tests {
         let guest_kernel_console_log = attach_socket.join("guest-kernel-console.log");
         ManagedSessionConfig {
             attach_socket,
+            pty_socket: PathBuf::from("/tmp/cang-1000/pty-0123456789abcdef.sock"),
             protocol_version: 1,
             attach_socket_uid: 1000,
             attach_socket_gid: 1000,

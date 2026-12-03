@@ -552,6 +552,9 @@ pub(crate) struct ManagedSessionConfig {
     /// policy has to grant it access here.
     pub(crate) attach_socket: PathBuf,
     pub(crate) protocol_version: u16,
+    /// The socket the worker's console-port relay listens on, in the short runtime
+    /// dir (`sun_path` is 107 bytes and the task dir can be deeper).
+    pub(crate) pty_socket: PathBuf,
     pub(crate) attach_socket_uid: u32,
     pub(crate) attach_socket_gid: u32,
     pub(crate) cleanup_task_rootfs_on_exit: bool,

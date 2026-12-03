@@ -734,7 +734,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         //
         // - the default (`CANG_PTY_TRANSPORT` unset or `console`): the port's
         //   peers are two socketpairs, the worker keeps the other ends and pumps
-        //   `client <-> port` from `<task>/pty-port.sock` for the CLI;
+        //   `client <-> port` from the relay socket in the runtime dir;
         // - the transport arms: `CANG_PROTO_PTY_CONSOLE=<dir>` drives the port
         //   from two files so the arm can speak the protocol itself, and
         //   `CANG_PROTO_PTY_RELAY=1` adds the relay on top of that shape.
@@ -835,9 +835,8 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         // attach, so the relay is skipped.
         if let Some((_, host_writes, _, host_reads)) = relay_pair
             && let Some(managed) = &config.managed_session
-            && let Some(task_dir) = managed.guest_kernel_console_log.parent()
         {
-            let socket = cang_console_pty::relay::socket_path(task_dir);
+            let socket = managed.pty_socket.clone();
             cang_console_pty::relay::spawn(
                 File::from(std::os::fd::OwnedFd::from(host_writes)),
                 File::from(std::os::fd::OwnedFd::from(host_reads)),

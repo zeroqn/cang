@@ -148,7 +148,7 @@ pub(crate) fn run_helper_process(
         let _ = remove_active_task(&active_task.task_dir);
         return Err(err).context("failed to record active cang task after helper spawn");
     }
-    if config.managed_session.is_some() {
+    if let Some(managed) = &config.managed_session {
         let ready_pipe = ready_pipe.as_mut().ok_or_else(|| {
             anyhow::anyhow!("managed cang helper readiness pipe was not initialized")
         })?;
@@ -165,10 +165,10 @@ pub(crate) fn run_helper_process(
                 "failed while waiting for managed cang attach readiness",
             ));
         }
-        // The worker publishes `pty-port.sock` and relays it to the console port,
-        // so an attached terminal talks to that socket: the managed session's
-        // recorded attach socket is the guest vsock port, which no longer exists.
-        let attach_socket = cang_console_pty::relay::socket_path(&active_task.task_dir);
+        // The worker publishes the relay socket and relays it to the console port,
+        // so an attached terminal talks to that one: the managed session's recorded
+        // attach socket is the guest vsock port, which no longer exists.
+        let attach_socket = managed.pty_socket.clone();
         if !initial_attach.attaches() {
             // No terminal is attached (a workspace server): the managed session
             // still exists - its readiness gate above repaired the exec socket

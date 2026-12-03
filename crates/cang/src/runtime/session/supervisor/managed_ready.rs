@@ -63,12 +63,7 @@ where
                 body.trim_end()
             ),
             Some(ConsolePortStatus::Ready(_)) => {
-                let socket = cang_console_pty::relay::socket_path(
-                    managed
-                        .guest_kernel_console_log
-                        .parent()
-                        .unwrap_or(Path::new(".")),
-                );
+                let socket = managed.pty_socket.clone();
                 identity_scope
                     .with_namespace_root(|| repair_console_port_socket(managed, &socket, ops))
                     .with_context(|| {
@@ -419,6 +414,8 @@ mod tests {
     fn console_port_managed_config(task_dir: &Path) -> ManagedSessionConfig {
         ManagedSessionConfig {
             attach_socket: task_dir.join("attach.sock"),
+            // Per-task so two tests never bind the same path.
+            pty_socket: task_dir.join("pty-relay.sock"),
             protocol_version: PROTOCOL_VERSION,
             attach_socket_uid: 1000,
             attach_socket_gid: 1000,
@@ -573,10 +570,10 @@ mod tests {
             }
         }
         // Both paths must be real Unix sockets for the repair's own verification.
-        let relay = cang_console_pty::relay::socket_path(temp.path());
         let _exec_listener =
             std::os::unix::net::UnixListener::bind(&exec.socket).expect("exec socket");
-        let _relay_listener = std::os::unix::net::UnixListener::bind(&relay).expect("relay socket");
+        let _relay_listener =
+            std::os::unix::net::UnixListener::bind(&managed.pty_socket).expect("relay socket");
 
         wait_for_console_port_ready(
             &managed,

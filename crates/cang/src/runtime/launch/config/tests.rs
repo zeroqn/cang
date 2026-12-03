@@ -400,6 +400,7 @@ fn launch_config_round_trips_managed_session_contract() {
         }),
         managed_session: Some(ManagedSessionConfig {
             attach_socket: Path::new("/state/task/attach.sock").to_path_buf(),
+            pty_socket: PathBuf::from("/tmp/cang-1000/pty-0123456789abcdef.sock"),
             protocol_version: 1,
             attach_socket_uid: 1000,
             attach_socket_gid: 1001,
@@ -482,6 +483,7 @@ fn managed_session_extra_env_terminal_vars_are_guest_visible() {
         }),
         managed_session: Some(ManagedSessionConfig {
             attach_socket: Path::new("/state/task/attach.sock").to_path_buf(),
+            pty_socket: PathBuf::from("/tmp/cang-1000/pty-0123456789abcdef.sock"),
             protocol_version: 1,
             attach_socket_uid: 1000,
             attach_socket_gid: 1001,

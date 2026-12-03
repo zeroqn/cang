@@ -21,6 +21,15 @@ pub(crate) fn allocate_pulse_bridge(task_id: &str, task_dir: &Path) -> Result<Pa
     allocate_named(task_id, task_dir, "pulse")
 }
 
+/// The unix socket the worker's console-port relay listens on.
+///
+/// It lives in the short runtime dir, not the task dir: `sun_path` is 107 bytes and
+/// the task dir's depth is the caller's choice (a release smoke's state root put it
+/// at 121 bytes, where the bind is impossible).
+pub(crate) fn allocate_pty_relay(task_id: &str, task_dir: &Path) -> Result<PathBuf> {
+    allocate_named(task_id, task_dir, "pty")
+}
+
 /// The unix socket libkrun binds for the guest's workspace relay listener.
 pub(crate) fn allocate_workspace_relay(task_id: &str, task_dir: &Path) -> Result<PathBuf> {
     allocate_named(task_id, task_dir, "wr")

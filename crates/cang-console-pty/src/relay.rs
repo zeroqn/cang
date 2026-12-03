@@ -19,10 +19,9 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// File name of the socket the worker publishes for the port arm.
-pub use cang_attach_protocol::PTY_PORT_SOCKET_NAME as PROTO_PTY_PORT_SOCKET;
 /// The most either direction may hold before the relay stops reading.
 const RELAY_BUFFER_LIMIT: usize = 1024 * 1024;
 const RELAY_POLL_MS: i32 = 50;
@@ -32,13 +31,6 @@ const RELAY_READ_CHUNK: usize = 16 * 1024;
 /// frames, because the CLI that writes it and the relay that strips it must agree
 /// on it. Re-exported here so the relay's own tests read naturally.
 pub use cang_attach_protocol::{RELAY_PREAMBLE_ATTACH, RELAY_PREAMBLE_FORCE};
-
-/// Whether `path` is the worker's relay socket rather than the vsock attach
-/// socket: only the relay reads a preamble, so only the relay gets one.
-pub fn is_relay_socket(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(cang_attach_protocol::is_relay_socket_name)
-}
 
 /// Whether an attached client has gone away without the relay having noticed yet.
 ///
@@ -116,10 +108,6 @@ fn read_client_preamble(stream: &mut UnixStream) -> (Preamble, Vec<u8>) {
         _ => Preamble::Attach,
     };
     (preamble, trailing)
-}
-
-pub fn socket_path(task_dir: &Path) -> PathBuf {
-    task_dir.join(PROTO_PTY_PORT_SOCKET)
 }
 
 /// Start the relay for a console port whose host end is `input` (the guest reads
@@ -437,6 +425,7 @@ mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     struct Harness {
@@ -453,7 +442,7 @@ mod tests {
 
     fn harness() -> Harness {
         let temp = tempfile::tempdir().expect("tempdir");
-        let socket = socket_path(temp.path());
+        let socket = temp.path().join("pty-relay.sock");
         // Two independent channels: one the guest reads (the relay writes) and
         // one the guest writes (the relay reads), exactly like the port's two
         // directions.
@@ -549,7 +538,7 @@ mod tests {
         let (output, _keep_output) = UnixStream::pair().expect("pair");
         let deep = PathBuf::from("/tmp")
             .join("d".repeat(120))
-            .join(PROTO_PTY_PORT_SOCKET);
+            .join("pty-relay.sock");
         let err = spawn(as_file(input), as_file(output), &deep)
             .expect_err("a path past the limit must be refused");
         let message = format!("{err:#}");
@@ -580,7 +569,7 @@ mod tests {
     #[test]
     fn a_stale_socket_from_a_killed_launch_does_not_block_binding() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let socket = socket_path(temp.path());
+        let socket = temp.path().join("pty-relay.sock");
         std::fs::create_dir_all(temp.path()).expect("dir");
         let stale = UnixListener::bind(&socket).expect("stale socket");
         drop(stale);
@@ -591,7 +580,7 @@ mod tests {
 
     fn relay_harness() -> (tempfile::TempDir, PathBuf, UnixStream, UnixStream) {
         let temp = tempfile::tempdir().expect("tempdir");
-        let socket = socket_path(temp.path());
+        let socket = temp.path().join("pty-relay.sock");
         let (port_in, guest_reads) = UnixStream::pair().expect("pair in");
         let (guest_writes, port_out) = UnixStream::pair().expect("pair out");
         guest_reads

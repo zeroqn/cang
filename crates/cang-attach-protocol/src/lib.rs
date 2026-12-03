@@ -23,12 +23,9 @@ const TAG_ERROR: u8 = 7;
 const TAG_BUSY: u8 = 8;
 const TAG_FORCE_ATTACH: u8 = 9;
 
-/// The socket the VM worker publishes for the guest's console-port session
-/// (`pty-port.sock` inside the task directory). It is a relay: clients speak the
-/// attach protocol through it, after one byte of The Preamble below.
-pub const PTY_PORT_SOCKET_NAME: &str = "pty-port.sock";
-
-/// The one byte a client writes to the relay socket before the attach protocol.
+/// The one byte a client writes to the session's relay socket before the attach
+/// protocol. Every session socket is such a relay: the guest vsock attach port it
+/// would otherwise be is retired (`docs/wayfinder/pty-on-console/notes/14`).
 ///
 /// The relay strips it and uses it to decide whether this client may take the
 /// port from whoever holds it. It lives here, next to the frames, because both
@@ -36,12 +33,6 @@ pub const PTY_PORT_SOCKET_NAME: &str = "pty-port.sock";
 /// and the guest pump never sees it.
 pub const RELAY_PREAMBLE_ATTACH: u8 = b'A';
 pub const RELAY_PREAMBLE_FORCE: u8 = b'F';
-
-/// Whether `file_name` is the relay socket rather than the guest vsock attach
-/// socket: only the relay reads a preamble, so only the relay gets one.
-pub fn is_relay_socket_name(file_name: &std::ffi::OsStr) -> bool {
-    file_name == PTY_PORT_SOCKET_NAME
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
