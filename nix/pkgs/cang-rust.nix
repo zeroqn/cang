@@ -58,7 +58,7 @@ let
   # (`nix flake update fenix`) from re-hashing it.
   cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
     inherit src;
-    hash = "sha256-GzroE0aRdR2itKJJbvT5rFZoShoyN6tDWdb4QtkagCc=";
+    hash = "sha256-l+pxmFta1OXQ+mRVFqpgXhfobo18QZNE0sD320CHtLo=";
   };
 
   # `mimalloc-sys`'s build script compiles the C sources at the root of
