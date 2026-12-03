@@ -148,7 +148,7 @@ pub(crate) fn run_helper_process(
         let _ = remove_active_task(&active_task.task_dir);
         return Err(err).context("failed to record active cang task after helper spawn");
     }
-    if let Some(managed) = &config.managed_session {
+    if config.managed_session.is_some() {
         let ready_pipe = ready_pipe.as_mut().ok_or_else(|| {
             anyhow::anyhow!("managed cang helper readiness pipe was not initialized")
         })?;
@@ -165,17 +165,10 @@ pub(crate) fn run_helper_process(
                 "failed while waiting for managed cang attach readiness",
             ));
         }
-        // The console-port arm (map `pty-on-console`, ticket 06) has no guest-side
-        // vsock attach port: the worker publishes `pty-port.sock` and relays it to
-        // the console port, so an attached terminal talks to that socket instead.
-        // The transport selector decides this, not an experiment flag: the console
-        // port is the default and `CANG_PTY_TRANSPORT=vsock` keeps the old path.
-        let console_port_arm = crate::runtime::session::pty_console_port::arm_active();
-        let attach_socket = if console_port_arm {
-            cang_console_pty::relay::socket_path(&active_task.task_dir)
-        } else {
-            managed.attach_socket.clone()
-        };
+        // The worker publishes `pty-port.sock` and relays it to the console port,
+        // so an attached terminal talks to that socket: the managed session's
+        // recorded attach socket is the guest vsock port, which no longer exists.
+        let attach_socket = cang_console_pty::relay::socket_path(&active_task.task_dir);
         if !initial_attach.attaches() {
             // No terminal is attached (a workspace server): the managed session
             // still exists - its readiness gate above repaired the exec socket

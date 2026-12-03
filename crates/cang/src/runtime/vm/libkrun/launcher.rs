@@ -466,9 +466,8 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         self.configure_nested_virt(builder)?;
         self.configure_transparent_huge_pages(builder)?;
         let console_log = self.configure_console(devices, config)?;
-        let transport_port = self
-            .pty_transport
-            .unwrap_or_else(crate::runtime::session::pty_console_port::arm_active);
+        // The console port is the session terminal's only transport.
+        let transport_port = self.pty_transport.unwrap_or(true);
         self.configure_proto_pty_console(devices, config, transport_port)?;
 
         let overlay = setup("krun_fs_overlay_new", self.api.fs_overlay_new())?;

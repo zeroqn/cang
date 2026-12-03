@@ -879,17 +879,12 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                 }),
                                 managed: Some(task_control::ManagedTaskSpec {
                                     attach_socket: managed_session.attach_socket.clone(),
-                                    // The console-port arm serves the terminal
-                                    // from a socket inside the task dir that the
-                                    // caller owns; a later `cang attach` must dial
-                                    // that one, not the guest vsock port.
-                                    pty_socket:
-                                        crate::runtime::session::pty_console_port::arm_active()
-                                            .then(|| {
-                                                cang_console_pty::relay::socket_path(
-                                                    lease.handle().task_dir(),
-                                                )
-                                            }),
+                                    // The session serves its terminal from a socket
+                                    // inside the task dir that the caller owns; a
+                                    // later `cang attach` must dial that one.
+                                    pty_socket: Some(cang_console_pty::relay::socket_path(
+                                        lease.handle().task_dir(),
+                                    )),
                                     guest_port: managed_session.guest_port,
                                     protocol_version: managed_session.protocol_version,
                                 }),

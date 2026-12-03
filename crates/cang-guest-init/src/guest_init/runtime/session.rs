@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use cang_attach_protocol::{
-    Frame, PROTOCOL_VERSION, read_frame,
+    Frame, PROTOCOL_VERSION,
     terminal_trace::{trace_data_from_env, trace_event_from_env},
     write_frame,
 };
@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use crate::guest_init::runtime::attach_profile::{self, GuestAttachProfiler};
 use crate::guest_init::runtime::exit_status;
-use crate::guest_init::runtime::vsock::VsockListener;
 use cang_console_pty::port::{PortFlush, PortRead, PortTransport};
 
 use crate::guest_init::components::env::GuestPermissions;
@@ -84,9 +83,6 @@ pub(in crate::guest_init) fn run(
     // themselves the same way (see `runtime::protected_worker_label`).
     process::protect_from_oom("guest session supervisor");
     managed_debug(&format!("starting port={}", config.port));
-    managed_debug("vsock bind begin");
-    let listener = VsockListener::bind(config.port)?;
-    managed_debug("vsock bind complete");
     let modes = SessionModes {
         pty_forwarding: PtyForwardingMode::from_process_env(),
         launcher_terminfo: LauncherTerminfo::from_process_env(),
@@ -94,44 +90,21 @@ pub(in crate::guest_init) fn run(
     attach_profile::clear_process_env();
     PtyForwardingMode::clear_process_env();
     LauncherTerminfo::clear_process_env();
-    run_pre_start_event_loop(
+    // The console port is the session terminal's only transport: the host worker
+    // owns the listener and the readiness gate, so the guest serves the payload
+    // over the port straight away.
+    let Some(port_name) = pty_console_port_from_env() else {
+        bail!("the session PTY needs a console port: {PROTO_PTY_CONSOLE_PORT_ENV} is not set");
+    };
+    run_console_port_session(
         command,
         identity,
         permissions,
         drop_to_identity,
-        listener,
+        &port_name,
         config.attach_profile,
         modes,
     )
-}
-
-/// How long a busy-rejected client has to answer with a forced-takeover request
-/// before the session drops its connection.
-const FORCE_ATTACH_WAIT_MS: i32 = 500;
-
-/// Read the answer a busy-rejected client sends back, if it sends one at all.
-///
-/// The rejection frame goes out first, so an ordinary client still fails fast;
-/// only a client that was just told the session is busy has anything to say, and
-/// `cang attach --force` says it immediately.
-fn forced_takeover_requested(client: &mut File) -> Result<bool> {
-    let mut pollfd = libc::pollfd {
-        fd: client.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let rc = unsafe { libc::poll(&mut pollfd, 1, FORCE_ATTACH_WAIT_MS) };
-    if rc < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            return Ok(false);
-        }
-        return Err(err).context("managed session force-attach poll failed");
-    }
-    if rc == 0 {
-        return Ok(false);
-    }
-    Ok(matches!(read_frame(client)?, Some(Frame::ForceAttach)))
 }
 
 /// The two guest-side presentation modes a managed session runs under: how PTY
@@ -176,114 +149,6 @@ impl LauncherTerminfo {
 fn managed_debug(message: &str) {
     if std::env::var(GUEST_DEBUG_ENV).ok().as_deref() == Some("1") {
         eprintln!("cang-guest-init: debug: managed session {message}");
-    }
-}
-
-fn run_pre_start_event_loop(
-    command: &[String],
-    identity: &DevIdentity,
-    permissions: GuestPermissions,
-    drop_to_identity: bool,
-    listener: VsockListener,
-    attach_profile: bool,
-    modes: SessionModes,
-) -> Result<()> {
-    let pty_forwarding_mode = modes.pty_forwarding;
-    let launcher_terminfo = modes.launcher_terminfo;
-    if let Some(port_name) = pty_console_port_from_env() {
-        // The console-port arm (map `pty-on-console`, ticket 05) has no vsock
-        // pre-start handshake: the host worker owns the listener and the
-        // readiness gate, so the guest starts the payload straight away and
-        // serves it over the port.
-        return run_console_port_session(
-            command,
-            identity,
-            permissions,
-            drop_to_identity,
-            &port_name,
-            attach_profile,
-            modes,
-        );
-    }
-
-    loop {
-        managed_debug("pre-start accept begin");
-        let client = listener.accept()?;
-        managed_debug("pre-start accept complete");
-        match handle_pre_start_client(client)? {
-            PreStartClientResult::Wait => continue,
-            PreStartClientResult::Start {
-                mut client,
-                initial_size,
-            } => {
-                let pty = match Pty::open() {
-                    Ok(pty) => pty,
-                    Err(err) => {
-                        let _ = write_frame(&mut client, &Frame::Error(format!("{err:#}")));
-                        return Err(err);
-                    }
-                };
-                if let Err(err) = apply_launcher_terminfo(pty.master.as_raw_fd(), launcher_terminfo)
-                {
-                    let _ = write_frame(&mut client, &Frame::Error(format!("{err:#}")));
-                    return Err(err);
-                }
-                let effective_size =
-                    match apply_initial_winsize(pty.master.as_raw_fd(), initial_size) {
-                        Ok(size) => size,
-                        Err(err) => {
-                            let _ = write_frame(&mut client, &Frame::Error(format!("{err:#}")));
-                            return Err(err);
-                        }
-                    };
-                let child =
-                    match spawn_pty_child(&pty, command, identity, permissions, drop_to_identity) {
-                        Ok(child) => child,
-                        Err(err) => {
-                            let _ = write_frame(&mut client, &Frame::Error(format!("{err:#}")));
-                            return Err(err);
-                        }
-                    };
-                let mut terminal_state = TerminalState::new(effective_size);
-                let first = serve_attached_client(
-                    &pty.master,
-                    child,
-                    client,
-                    &listener,
-                    &mut terminal_state,
-                    attach_profile,
-                    pty_forwarding_mode,
-                )?;
-                let result = match first {
-                    ClientResult::Takeover(client) => serve_session_clients(
-                        &pty.master,
-                        child,
-                        client,
-                        &listener,
-                        &mut terminal_state,
-                        attach_profile,
-                        pty_forwarding_mode,
-                    )?,
-                    result => result,
-                };
-                match result {
-                    ClientResult::Detached | ClientResult::Idle => {
-                        return run_event_loop(
-                            pty.master,
-                            child,
-                            listener,
-                            terminal_state,
-                            attach_profile,
-                            pty_forwarding_mode,
-                        );
-                    }
-                    ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
-                    ClientResult::Takeover(_) => {
-                        unreachable!("a forced takeover is served, not returned")
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -623,60 +488,6 @@ fn dec_special_graphics_utf8(byte: u8) -> Option<&'static str> {
     }
 }
 
-enum PreStartClientResult<T> {
-    Wait,
-    Start {
-        client: T,
-        initial_size: Option<PtySize>,
-    },
-}
-
-fn handle_pre_start_client<T>(mut client: T) -> Result<PreStartClientResult<T>>
-where
-    T: Read + Write,
-{
-    managed_debug("pre-start hello write begin");
-    write_frame(
-        &mut client,
-        &Frame::Hello {
-            version: PROTOCOL_VERSION,
-        },
-    )?;
-    managed_debug("pre-start hello write complete");
-    let mut initial_size = None;
-    loop {
-        match read_frame(&mut client)? {
-            Some(Frame::Attach) => {
-                managed_debug("pre-start attach received");
-                trace_event_from_env("guest", "attach", "direction=host-to-guest-pre-start");
-                return Ok(PreStartClientResult::Start {
-                    client,
-                    initial_size,
-                });
-            }
-            Some(Frame::Resize { rows, cols }) => {
-                trace_event_from_env(
-                    "guest",
-                    "resize",
-                    &format!("direction=host-to-guest-pre-start rows={rows} cols={cols}"),
-                );
-                initial_size = Some(PtySize { rows, cols });
-            }
-            Some(Frame::Detach) | None => {
-                managed_debug("pre-start readiness probe detached");
-                return Ok(PreStartClientResult::Wait);
-            }
-            Some(frame) => {
-                write_frame(
-                    &mut client,
-                    &Frame::Error(format!("expected attach frame, got {frame:?}")),
-                )?;
-                return Ok(PreStartClientResult::Wait);
-            }
-        }
-    }
-}
-
 /// The console-port arm's transport selector: a virtio-console port name.
 const PROTO_PTY_CONSOLE_PORT_ENV: &str = "CANG_PTY_CONSOLE_PORT";
 
@@ -852,9 +663,6 @@ fn run_port_event_loop(
                     continue;
                 }
                 ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
-                ClientResult::Takeover(_) => {
-                    unreachable!("the console port has no takeover path")
-                }
             }
         }
     }
@@ -1124,73 +932,6 @@ fn serve_attached_client_over_port(
     }
 }
 
-fn run_event_loop(
-    master: File,
-    child: libc::pid_t,
-    listener: VsockListener,
-    mut terminal_state: TerminalState,
-    attach_profile: bool,
-    pty_forwarding_mode: PtyForwardingMode,
-) -> Result<()> {
-    let fd_env = fdwatch::ProcFdEnv;
-    let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
-    loop {
-        if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
-            fdwatch::record_and_warn(&tick);
-        }
-        if let Some(code) = reap_child(child)? {
-            // The session ended while nobody was attached, so the status is
-            // reported to the VMM instead of to an attach client.
-            exit_status::report_and_exit(code);
-        }
-        let mut fds = [
-            libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let rc =
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("managed session poll failed");
-        }
-        if fds[1].revents & libc::POLLIN != 0 {
-            drain_detached_pty_output(master.as_raw_fd(), &mut terminal_state)?;
-        }
-        if fds[0].revents & libc::POLLIN != 0 {
-            let client = listener.accept()?;
-            match serve_session_clients(
-                &master,
-                child,
-                client,
-                &listener,
-                &mut terminal_state,
-                attach_profile,
-                pty_forwarding_mode,
-            )? {
-                // The port's `Idle` cannot originate here (this is the vsock
-                // path), but it means the same thing as `Detached`: wait for the
-                // next client.
-                ClientResult::Detached | ClientResult::Idle => continue,
-                ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
-                ClientResult::Takeover(_) => {
-                    unreachable!("a forced takeover is served, not returned")
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug)]
 enum ClientResult {
     /// A served session ended; the session's greeting is spent, so a new one
@@ -1201,10 +942,6 @@ enum ClientResult {
     /// parking another would leave a second `Hello` in the client's stream.
     Idle,
     ChildExited(i32),
-    /// `cang attach --force` took the session over from the client that held it.
-    /// The new client has only been told the session was busy, so it still needs
-    /// the post-start handshake before it can be served.
-    Takeover(File),
 }
 
 /// PTY input for the console-port session, on its own thread.
@@ -1280,288 +1017,6 @@ impl PtyInputThread {
         let _ = std::mem::replace(&mut self.sender, dead_sender);
         self.handle.take(); // dropped, not joined: it ends with the process
     }
-}
-
-/// Serve a client through its post-start handshake and attached session, and
-/// keep serving whatever client takes the session over from it.
-fn serve_session_clients(
-    master: &File,
-    child: libc::pid_t,
-    mut client: File,
-    listener: &VsockListener,
-    terminal_state: &mut TerminalState,
-    attach_profile: bool,
-    pty_forwarding_mode: PtyForwardingMode,
-) -> Result<ClientResult> {
-    loop {
-        match serve_client(
-            master,
-            child,
-            client,
-            listener,
-            terminal_state,
-            attach_profile,
-            pty_forwarding_mode,
-        )? {
-            ClientResult::Takeover(next_client) => client = next_client,
-            result => return Ok(result),
-        }
-    }
-}
-
-fn serve_client(
-    master: &File,
-    child: libc::pid_t,
-    mut client: File,
-    listener: &VsockListener,
-    terminal_state: &mut TerminalState,
-    attach_profile: bool,
-    pty_forwarding_mode: PtyForwardingMode,
-) -> Result<ClientResult> {
-    write_frame(
-        &mut client,
-        &Frame::Hello {
-            version: PROTOCOL_VERSION,
-        },
-    )?;
-    if !read_post_start_attach_request(master, &mut client, terminal_state)? {
-        return Ok(ClientResult::Detached);
-    }
-    drain_detached_pty_output(master.as_raw_fd(), terminal_state)?;
-    let restore = terminal_state.render_restore();
-    if !restore.is_empty() {
-        trace_data_from_env("guest", "restore-to-host-output", &restore);
-        write_frame(&mut client, &Frame::Data(restore))?;
-    }
-    let foreground_pgid = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
-    if foreground_pgid < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to read managed PTY foreground process group");
-    }
-    if unsafe { libc::kill(-foreground_pgid, libc::SIGWINCH) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to request managed PTY foreground redraw");
-    }
-    serve_attached_client(
-        master,
-        child,
-        client,
-        listener,
-        terminal_state,
-        attach_profile,
-        pty_forwarding_mode,
-    )
-}
-
-fn read_post_start_attach_request<T>(
-    master: &File,
-    client: &mut T,
-    terminal_state: &mut TerminalState,
-) -> Result<bool>
-where
-    T: Read + Write,
-{
-    loop {
-        match read_frame(client)? {
-            Some(Frame::Attach) => {
-                trace_event_from_env("guest", "attach", "direction=host-to-guest-post-start");
-                return Ok(true);
-            }
-            Some(Frame::Resize { rows, cols }) => {
-                trace_event_from_env(
-                    "guest",
-                    "resize",
-                    &format!("direction=host-to-guest-post-start rows={rows} cols={cols}"),
-                );
-                let size = PtySize { rows, cols };
-                set_winsize(master.as_raw_fd(), rows, cols)?;
-                terminal_state.resize(size);
-            }
-            Some(Frame::Detach) | None => return Ok(false),
-            Some(frame) => {
-                write_frame(
-                    client,
-                    &Frame::Error(format!("expected attach frame, got {frame:?}")),
-                )?;
-                return Ok(false);
-            }
-        }
-    }
-}
-
-fn serve_attached_client(
-    master: &File,
-    child: libc::pid_t,
-    mut client: File,
-    listener: &VsockListener,
-    terminal_state: &mut TerminalState,
-    attach_profile: bool,
-    pty_forwarding_mode: PtyForwardingMode,
-) -> Result<ClientResult> {
-    crate::guest_init::runtime::priority::prioritise_current_thread(
-        "session-pty-pump",
-        crate::guest_init::runtime::priority::INTERACTIVE_NICE,
-    );
-    let mut profiler = GuestAttachProfiler::new(attach_profile);
-    let active = Arc::new(AtomicBool::new(true));
-    let reader_active = active.clone();
-    let (resize_tx, resize_rx) = mpsc::channel();
-    let mut client_reader = client.try_clone()?;
-    let mut pty_writer = duplicate_file(master)?;
-    let input_thread = thread::spawn(move || -> Result<()> {
-        crate::guest_init::runtime::priority::prioritise_current_thread(
-            "session-pty-input",
-            crate::guest_init::runtime::priority::INTERACTIVE_NICE,
-        );
-        while reader_active.load(Ordering::SeqCst) {
-            match read_frame(&mut client_reader)? {
-                Some(Frame::Data(data)) => {
-                    trace_data_from_env("guest", "host-to-guest-pty-input", &data);
-                    write_all_retrying_would_block(&mut pty_writer, &data)?;
-                }
-                Some(Frame::Resize { rows, cols }) => {
-                    trace_event_from_env(
-                        "guest",
-                        "resize",
-                        &format!("direction=host-to-guest-attached rows={rows} cols={cols}"),
-                    );
-                    set_winsize(pty_writer.as_raw_fd(), rows, cols)?;
-                    let _ = resize_tx.send(PtySize { rows, cols });
-                }
-                Some(Frame::Detach) | None => {
-                    trace_event_from_env("guest", "detach", "direction=host-to-guest");
-                    break;
-                }
-                Some(Frame::Attach) => {
-                    trace_event_from_env("guest", "attach", "direction=host-to-guest-attached");
-                }
-                Some(frame) => bail!("unexpected attach client frame: {frame:?}"),
-            }
-        }
-        reader_active.store(false, Ordering::SeqCst);
-        Ok(())
-    });
-
-    let reader_stats = Arc::new(attach_profile::PtyReaderStats::new());
-    let (chunk_sender, chunk_receiver) = mpsc::sync_channel(ATTACHED_PTY_READER_QUEUE_DEPTH);
-    let reader =
-        AttachedPtyReader::spawn(duplicate_file(master)?, chunk_sender, reader_stats.clone())?;
-    let fd_env = fdwatch::ProcFdEnv;
-    let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
-    while active.load(Ordering::SeqCst) {
-        if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
-            fdwatch::record_and_warn(&tick);
-        }
-        apply_pending_resizes(&resize_rx, terminal_state);
-
-        let first_chunk =
-            match chunk_receiver.recv_timeout(Duration::from_millis(POLL_TIMEOUT_MS as u64)) {
-                Ok(chunk) => {
-                    profiler.record_pty_readable();
-                    Some(chunk)
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => Some(AttachedPtyChunk::Eof),
-            };
-        let batch = coalesce_attached_pty_output(
-            &chunk_receiver,
-            first_chunk,
-            ATTACHED_PTY_COALESCE_MAX_BYTES,
-        );
-        let drained = batch.chunks > 0;
-        if drained {
-            profiler.record_pty_drain(
-                batch.chunks,
-                batch.stop == AttachedPtyCoalesceStop::Empty,
-                batch.stop == AttachedPtyCoalesceStop::ByteBound,
-            );
-        }
-
-        if let Some(code) = reap_child(child)? {
-            forward_attached_pty_batch(
-                &batch,
-                &mut client,
-                terminal_state,
-                &mut profiler,
-                pty_forwarding_mode,
-            );
-            final_drain_attached_pty_output(
-                &chunk_receiver,
-                &mut client,
-                terminal_state,
-                &mut profiler,
-                pty_forwarding_mode,
-            );
-            let _ = write_frame(&mut client, &Frame::Exit { code });
-            finish_attach_profile(&mut profiler, &reader_stats);
-            stop_client_input(&active, client.as_raw_fd(), input_thread);
-            reader.shutdown(chunk_receiver);
-            return Ok(ClientResult::ChildExited(code));
-        }
-
-        let mut listener_fds = [libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }];
-        let rc = unsafe { libc::poll(listener_fds.as_mut_ptr(), 1, 0) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("managed session client poll failed");
-        }
-        if rc > 0
-            && listener_fds[0].revents & libc::POLLIN != 0
-            && let Ok(mut extra_client) = listener.accept()
-        {
-            let _ = write_frame(&mut extra_client, &Frame::Busy);
-            if forced_takeover_requested(&mut extra_client)? {
-                trace_event_from_env("guest", "force-attach", "direction=host-to-guest-takeover");
-                let _ = write_frame(&mut client, &Frame::Detach);
-                forward_attached_pty_batch(
-                    &batch,
-                    &mut client,
-                    terminal_state,
-                    &mut profiler,
-                    pty_forwarding_mode,
-                );
-                apply_pending_resizes(&resize_rx, terminal_state);
-                finish_attach_profile(&mut profiler, &reader_stats);
-                stop_client_input(&active, client.as_raw_fd(), input_thread);
-                reader.shutdown(chunk_receiver);
-                return Ok(ClientResult::Takeover(extra_client));
-            }
-        }
-
-        if !drained {
-            continue;
-        }
-        trace_event_from_env(
-            "guest",
-            "pty_burst",
-            &format!(
-                "direction=pty-to-guest-init bytes={} chunks={} stop={}",
-                batch.bytes.len(),
-                batch.chunks,
-                batch.stop.as_trace_value()
-            ),
-        );
-        if !forward_and_record_pty_output(
-            &batch.bytes,
-            &mut client,
-            terminal_state,
-            &mut profiler,
-            pty_forwarding_mode,
-        ) {
-            break;
-        }
-    }
-    apply_pending_resizes(&resize_rx, terminal_state);
-    let _ = profiler.report_to(&mut std::io::stderr().lock());
-    stop_client_input(&active, client.as_raw_fd(), input_thread);
-    Ok(ClientResult::Detached)
 }
 
 /// PTY output that has been normalized and written to the attach client.
@@ -2212,9 +1667,8 @@ fn set_nonblocking(fd: RawFd, enabled: bool) -> Result<()> {
 mod tests {
     use super::*;
     use crate::guest_init::runtime::attach_profile;
+    use cang_attach_protocol::read_frame;
     use std::ffi::{CStr, CString};
-    use std::os::fd::IntoRawFd;
-    use std::os::unix::net::{UnixListener, UnixStream};
 
     #[test]
     fn launcher_terminfo_defaults_to_a_terminal_session() {
@@ -2286,111 +1740,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pre_start_detach_is_readiness_only() {
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_pre_start_client(server));
-
-        assert_eq!(
-            read_frame(&mut client).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(&mut client, &Frame::Detach).unwrap();
-
-        match server.join().unwrap().unwrap() {
-            PreStartClientResult::Wait => {}
-            PreStartClientResult::Start { .. } => panic!("readiness detach started command"),
-        }
-    }
-
-    #[test]
-    fn pre_start_resize_does_not_start_command() {
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_pre_start_client(server));
-
-        assert_eq!(
-            read_frame(&mut client).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(
-            &mut client,
-            &Frame::Resize {
-                rows: 40,
-                cols: 120,
-            },
-        )
-        .unwrap();
-        write_frame(&mut client, &Frame::Detach).unwrap();
-
-        match server.join().unwrap().unwrap() {
-            PreStartClientResult::Wait => {}
-            PreStartClientResult::Start { .. } => panic!("pre-attach resize started command"),
-        }
-    }
-
-    #[test]
-    fn pre_start_attach_returns_start_with_latest_resize() {
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_pre_start_client(server));
-
-        assert_eq!(
-            read_frame(&mut client).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(&mut client, &Frame::Resize { rows: 24, cols: 80 }).unwrap();
-        write_frame(
-            &mut client,
-            &Frame::Resize {
-                rows: 50,
-                cols: 160,
-            },
-        )
-        .unwrap();
-        write_frame(&mut client, &Frame::Attach).unwrap();
-
-        match server.join().unwrap().unwrap() {
-            PreStartClientResult::Start { initial_size, .. } => {
-                assert_eq!(
-                    initial_size,
-                    Some(PtySize {
-                        rows: 50,
-                        cols: 160
-                    })
-                );
-            }
-            PreStartClientResult::Wait => panic!("real attach did not start command"),
-        }
-    }
-
-    #[test]
-    fn pre_start_invalid_frame_errors_without_starting() {
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server = thread::spawn(move || handle_pre_start_client(server));
-
-        assert_eq!(
-            read_frame(&mut client).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(&mut client, &Frame::Data(b"lost input".to_vec())).unwrap();
-        match read_frame(&mut client).unwrap() {
-            Some(Frame::Error(message)) => assert!(message.contains("expected attach frame")),
-            frame => panic!("expected error frame, got {frame:?}"),
-        }
-
-        match server.join().unwrap().unwrap() {
-            PreStartClientResult::Wait => {}
-            PreStartClientResult::Start { .. } => panic!("invalid pre-start data started command"),
-        }
-    }
-
     fn read_pty_winsize(fd: RawFd) -> Result<PtySize> {
         let mut size = libc::winsize {
             ws_row: 0,
@@ -2436,190 +1785,6 @@ mod tests {
             read_pty_winsize(pty.master.as_raw_fd()).unwrap(),
             explicit_size
         );
-    }
-
-    #[test]
-    fn attached_client_receives_initial_pty_output() {
-        let pty = Pty::open().unwrap();
-        let slave = pty_slave_cstring(&pty);
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork failed");
-        if child == 0 {
-            close_inherited_fds();
-            let code = write_then_wait_on_pty_slave(&slave, b"primary-da-visible\n");
-            // SAFETY: a forked child of this multi-threaded harness must leave
-            // through `_exit`; `std::process::exit` runs the stdio flush that can
-            // deadlock on a lock another harness thread held at fork time.
-            unsafe { libc::_exit(code) }
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let unix_listener = UnixListener::bind(temp.path().join("listener.sock")).unwrap();
-        let listener = VsockListener {
-            fd: unix_listener.into_raw_fd(),
-        };
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server_file = unsafe { File::from_raw_fd(server.into_raw_fd()) };
-
-        let server = thread::spawn(move || {
-            let mut terminal_state = TerminalState::new(PtySize::default());
-            serve_attached_client(
-                &pty.master,
-                child,
-                server_file,
-                &listener,
-                &mut terminal_state,
-                false,
-                PtyForwardingMode::Normalized,
-            )
-        });
-
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        assert_data_frames_eq(&mut client, b"primary-da-visible\r\n");
-        write_frame(&mut client, &Frame::Detach).unwrap();
-        assert!(matches!(
-            server.join().unwrap().unwrap(),
-            ClientResult::Detached
-        ));
-        // The child waits for this signal, so the detach above always landed on
-        // a live session; end it the way `run_sigwinch_redraw_pty_child` is ended.
-        assert_eq!(unsafe { libc::kill(child, libc::SIGTERM) }, 0);
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-        assert!(libc::WIFSIGNALED(status));
-        assert_eq!(libc::WTERMSIG(status), libc::SIGTERM);
-    }
-
-    /// Drive one attached session to its `Exit` frame and return every byte the
-    /// client saw on the way there, the reported exit code, and the session result.
-    ///
-    /// The bytes are collected across frames and only then compared by the tests
-    /// below, because a PTY read hands a line over in as many chunks as the line
-    /// discipline produces. What the session guarantees is that nothing readable is
-    /// left behind when it reports the child's exit, so the checks are on the bytes
-    /// seen before `Exit`, not on how they were split.
-    ///
-    /// `on_data` runs on every `Data` frame with the bytes seen so far, so a test
-    /// can act once a particular piece of output has arrived: the session forwards
-    /// a batch before the final drain it runs straight afterwards, so an action
-    /// taken there is ordered after the drain's own first read.
-    fn collect_final_session_frames(
-        child: libc::pid_t,
-        pty: Pty,
-        mut on_data: impl FnMut(&[u8]),
-    ) -> (Vec<u8>, i32, ClientResult) {
-        let temp = tempfile::tempdir().unwrap();
-        let unix_listener = UnixListener::bind(temp.path().join("listener.sock")).unwrap();
-        let listener = VsockListener {
-            fd: unix_listener.into_raw_fd(),
-        };
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server_file = unsafe { File::from_raw_fd(server.into_raw_fd()) };
-
-        let server = thread::spawn(move || {
-            let mut terminal_state = TerminalState::new(PtySize::default());
-            serve_attached_client(
-                &pty.master,
-                child,
-                server_file,
-                &listener,
-                &mut terminal_state,
-                false,
-                PtyForwardingMode::Normalized,
-            )
-        });
-
-        client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut forwarded = Vec::new();
-        let exit_code = loop {
-            match read_frame(&mut client) {
-                Ok(Some(Frame::Data(chunk))) => {
-                    forwarded.extend_from_slice(&chunk);
-                    on_data(&forwarded);
-                }
-                Ok(Some(Frame::Exit { code })) => break code,
-                Ok(Some(frame)) => panic!("expected PTY data or Exit, got {frame:?}"),
-                Ok(None) => panic!("the session ended without an Exit frame"),
-                Err(err) if is_would_block(&err) && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(err) => panic!("failed to read the session's final frames: {err:#}"),
-            }
-        };
-        (forwarded, exit_code, server.join().unwrap().unwrap())
-    }
-
-    #[test]
-    fn final_pty_output_is_forwarded_after_the_writers_close() {
-        let pty = Pty::open().unwrap();
-        let slave = pty_slave_cstring(&pty);
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork failed");
-        if child == 0 {
-            close_inherited_fds();
-            let code = write_then_exit_on_pty_slave(&slave, b"final-visible\n");
-            // SAFETY: a forked child of this multi-threaded harness must leave
-            // through `_exit`; `std::process::exit` runs the stdio flush that can
-            // deadlock on a lock another harness thread held at fork time.
-            unsafe { libc::_exit(code) }
-        }
-
-        let (forwarded, exit_code, result) = collect_final_session_frames(child, pty, |_| {});
-        assert_eq!(forwarded, b"final-visible\r\n");
-        assert_eq!(exit_code, 0);
-        assert!(matches!(result, ClientResult::ChildExited(0)));
-    }
-
-    /// A writer that closes *after* the session reaped the child must still have
-    /// its bytes forwarded before `Exit`.
-    ///
-    /// This test holds the slave open, so the master never reports the hangup that
-    /// ends the drain: the child writes the line's text and exits at once, the
-    /// session forwards those bytes and reaps the child with its own first read of
-    /// the master already empty, and only the drain's bounded wait covers the gap
-    /// to the line ending written here once the text has reached the client.
-    /// Ending the drain on that first `EAGAIN` drops the ending - the shape of a
-    /// final line the line discipline hands over in a second read.
-    ///
-    /// The ending is released by the text arriving rather than by a fixed nap, so
-    /// the test does not spend any of the drain's budget waiting: a nap short
-    /// enough to be timely on an idle machine is the whole budget on a loaded one.
-    #[test]
-    fn final_pty_output_waits_for_a_late_writer_before_exit() {
-        let pty = Pty::open().unwrap();
-        let slave = pty_slave_cstring(&pty);
-        // Opened before the `fork`, and before the session reads the master, so the
-        // slave never stands closed: a hangup there would end the drain instead of
-        // leaving it waiting for the ending written below.
-        let late_fd = unsafe { libc::open(slave.as_ptr(), libc::O_RDWR) };
-        assert!(late_fd >= 0, "failed to open the PTY slave");
-        let mut late_writer = Some(unsafe { File::from_raw_fd(late_fd) });
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork failed");
-        if child == 0 {
-            close_inherited_fds();
-            let code = write_then_exit_on_pty_slave(&slave, b"final-visible");
-            // SAFETY: see `final_pty_output_is_forwarded_after_the_writers_close`.
-            unsafe { libc::_exit(code) }
-        }
-
-        let (forwarded, exit_code, result) = collect_final_session_frames(child, pty, |data| {
-            // Closing the slave with the ending is what ends the drain; it drops
-            // the descriptor, as the writer that flushed late in the field did.
-            if data.ends_with(b"final-visible")
-                && let Some(mut writer) = late_writer.take()
-            {
-                writer.write_all(b"\n").unwrap();
-            }
-        });
-        assert_eq!(forwarded, b"final-visible\r\n");
-        assert_eq!(exit_code, 0);
-        assert!(matches!(result, ClientResult::ChildExited(0)));
     }
 
     #[test]
@@ -2683,7 +1848,7 @@ mod tests {
         assert!(!terminal_state.parser.screen().contents().contains("─│"));
         let mut cursor = std::io::Cursor::new(writer);
         assert_eq!(
-            read_frame(&mut cursor).unwrap(),
+            cang_attach_protocol::read_frame(&mut cursor).unwrap(),
             Some(Frame::Data("─│\n".as_bytes().to_vec()))
         );
 
@@ -2711,7 +1876,7 @@ mod tests {
         assert!(!terminal_state.parser.screen().contents().contains("─│"));
         let mut cursor = std::io::Cursor::new(writer);
         assert_eq!(
-            read_frame(&mut cursor).unwrap(),
+            cang_attach_protocol::read_frame(&mut cursor).unwrap(),
             Some(Frame::Data(pty_bytes.to_vec()))
         );
 
@@ -2981,229 +2146,6 @@ mod tests {
             vt100::MouseProtocolEncoding::Sgr
         );
         assert!(screen.contents().contains("inside-tui"));
-    }
-
-    #[test]
-    fn post_start_attach_resize_updates_restore_dimensions() {
-        let pty = Pty::open().unwrap();
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let mut server_file = unsafe { File::from_raw_fd(server.into_raw_fd()) };
-
-        let server = thread::spawn(move || {
-            let mut terminal_state = TerminalState::new(PtySize::default());
-            let attached =
-                read_post_start_attach_request(&pty.master, &mut server_file, &mut terminal_state)
-                    .unwrap();
-            (attached, terminal_state.size())
-        });
-
-        write_frame(
-            &mut client,
-            &Frame::Resize {
-                rows: 42,
-                cols: 132,
-            },
-        )
-        .unwrap();
-        write_frame(&mut client, &Frame::Attach).unwrap();
-
-        let (attached, size) = server.join().unwrap();
-        assert!(attached);
-        assert_eq!(
-            size,
-            PtySize {
-                rows: 42,
-                cols: 132
-            }
-        );
-    }
-
-    #[test]
-    fn post_start_attach_sends_detached_restore_before_live_proxy() {
-        let pty = Pty::open().unwrap();
-        set_winsize(pty.master.as_raw_fd(), 24, 80).unwrap();
-        let slave = pty_slave_cstring(&pty);
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork failed");
-        if child == 0 {
-            close_inherited_fds();
-            let code = run_sigwinch_redraw_pty_child(&slave);
-            // SAFETY: see `attached_client_receives_initial_pty_output`.
-            unsafe { libc::_exit(code) }
-        }
-        thread::sleep(Duration::from_millis(50));
-
-        let mut terminal_state = TerminalState::new(PtySize::default());
-        drain_detached_pty_output(pty.master.as_raw_fd(), &mut terminal_state).unwrap();
-
-        let temp = tempfile::tempdir().unwrap();
-        let unix_listener = UnixListener::bind(temp.path().join("listener.sock")).unwrap();
-        let listener = VsockListener {
-            fd: unix_listener.into_raw_fd(),
-        };
-        let (mut client, server) = UnixStream::pair().unwrap();
-        let server_file = unsafe { File::from_raw_fd(server.into_raw_fd()) };
-
-        let server = thread::spawn(move || {
-            serve_client(
-                &pty.master,
-                child,
-                server_file,
-                &listener,
-                &mut terminal_state,
-                false,
-                PtyForwardingMode::Normalized,
-            )
-        });
-
-        assert_eq!(
-            read_frame(&mut client).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(&mut client, &Frame::Resize { rows: 24, cols: 80 }).unwrap();
-        write_frame(&mut client, &Frame::Attach).unwrap();
-
-        match read_frame(&mut client).unwrap() {
-            Some(Frame::Data(data)) => {
-                for mouse_mode in [b"\x1b[?1003h".as_slice(), b"\x1b[?1006h"] {
-                    assert!(
-                        data.windows(mouse_mode.len())
-                            .any(|bytes| bytes == mouse_mode),
-                        "restore is missing cached mouse mode {mouse_mode:?}"
-                    );
-                }
-                let mut restored = vt100::Parser::new(24, 80, 0);
-                restored.process(&data);
-                assert!(restored.screen().contents().contains("detached-visible"));
-                assert!(!restored.screen().contents().contains("redraw-visible"));
-            }
-            frame => panic!("expected restore frame, got {frame:?}"),
-        }
-        assert_data_frames_eq(&mut client, b"redraw-visible\r\n");
-        thread::sleep(Duration::from_millis(550));
-        let mut status = 0;
-        assert_eq!(
-            unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) },
-            0
-        );
-
-        write_frame(&mut client, &Frame::Detach).unwrap();
-        assert!(matches!(
-            server.join().unwrap().unwrap(),
-            ClientResult::Detached
-        ));
-        assert_eq!(unsafe { libc::kill(child, libc::SIGTERM) }, 0);
-        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
-    }
-
-    #[test]
-    fn forced_takeover_request_reads_only_a_force_attach_frame() {
-        let (mut peer, server) = UnixStream::pair().unwrap();
-        server
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut server = unsafe { File::from_raw_fd(server.into_raw_fd()) };
-
-        write_frame(&mut peer, &Frame::ForceAttach).unwrap();
-        assert!(forced_takeover_requested(&mut server).unwrap());
-
-        let (mut peer, silent) = UnixStream::pair().unwrap();
-        let mut silent = unsafe { File::from_raw_fd(silent.into_raw_fd()) };
-        write_frame(&mut peer, &Frame::Detach).unwrap();
-        assert!(!forced_takeover_requested(&mut silent).unwrap());
-
-        // A client that was only told the session is busy never answers, so the
-        // wait has to end on its own rather than hold the session's loop.
-        let (_peer, quiet) = UnixStream::pair().unwrap();
-        let mut quiet = unsafe { File::from_raw_fd(quiet.into_raw_fd()) };
-        let started = Instant::now();
-        assert!(!forced_takeover_requested(&mut quiet).unwrap());
-        assert!(started.elapsed() >= Duration::from_millis(FORCE_ATTACH_WAIT_MS as u64 / 2));
-    }
-
-    #[test]
-    fn forced_takeover_moves_the_session_to_the_new_client() {
-        let pty = Pty::open().unwrap();
-        let slave = pty_slave_cstring(&pty);
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "fork failed");
-        if child == 0 {
-            close_inherited_fds();
-            let code = write_then_wait_on_pty_slave(&slave, b"takeover-visible\n");
-            // SAFETY: see `attached_client_receives_initial_pty_output`.
-            unsafe { libc::_exit(code) }
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let socket_path = temp.path().join("listener.sock");
-        let unix_listener = UnixListener::bind(&socket_path).unwrap();
-        let listener = VsockListener {
-            fd: unix_listener.into_raw_fd(),
-        };
-        let (mut first_client, first_server) = UnixStream::pair().unwrap();
-        let first_server_file = unsafe { File::from_raw_fd(first_server.into_raw_fd()) };
-
-        let server = thread::spawn(move || {
-            let mut terminal_state = TerminalState::new(PtySize::default());
-            serve_session_clients(
-                &pty.master,
-                child,
-                first_server_file,
-                &listener,
-                &mut terminal_state,
-                false,
-                PtyForwardingMode::Normalized,
-            )
-        });
-
-        first_client
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        assert_eq!(
-            read_frame(&mut first_client).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(&mut first_client, &Frame::Attach).unwrap();
-
-        let mut forced = UnixStream::connect(&socket_path).unwrap();
-        forced
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        assert_eq!(read_frame(&mut forced).unwrap(), Some(Frame::Busy));
-        write_frame(&mut forced, &Frame::ForceAttach).unwrap();
-
-        // The forced client is served through the post-start handshake it never
-        // got as a busy-rejected one.
-        assert_eq!(
-            read_frame(&mut forced).unwrap(),
-            Some(Frame::Hello {
-                version: PROTOCOL_VERSION
-            })
-        );
-        write_frame(&mut forced, &Frame::Attach).unwrap();
-        // The evicted client is told the session moved on instead of being left
-        // waiting on a PTY it no longer owns. Restore frames may still be queued
-        // ahead of the detach, so skip whatever the session had already sent.
-        loop {
-            match read_frame(&mut first_client).unwrap() {
-                Some(Frame::Detach) => break,
-                Some(Frame::Data(_)) => continue,
-                frame => panic!("expected the evicted client to be detached, got {frame:?}"),
-            }
-        }
-
-        write_frame(&mut forced, &Frame::Detach).unwrap();
-        assert!(matches!(
-            server.join().unwrap().unwrap(),
-            ClientResult::Detached
-        ));
-        assert_eq!(unsafe { libc::kill(child, libc::SIGTERM) }, 0);
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     }
 
     #[test]

@@ -67,10 +67,6 @@ impl VsockListener {
         Ok(listener)
     }
 
-    pub(in crate::guest_init) fn as_raw_fd(&self) -> RawFd {
-        self.fd
-    }
-
     pub(in crate::guest_init) fn accept(&self) -> Result<File> {
         let fd = unsafe { libc::accept(self.fd, std::ptr::null_mut(), std::ptr::null_mut()) };
         if fd < 0 {
