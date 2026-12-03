@@ -35,7 +35,7 @@ const PORT_NAME_DIR: &str = "/sys/class/virtio-ports";
 
 /// What one `read_frames` call found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::guest_init) enum PortRead {
+pub enum PortRead {
     /// At least one whole frame was decoded.
     Frames,
     /// The port had nothing to give right now.
@@ -46,7 +46,7 @@ pub(in crate::guest_init) enum PortRead {
 
 /// What one `flush` call achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::guest_init) enum PortFlush {
+pub enum PortFlush {
     /// The queue is empty: every queued frame reached the device.
     Drained,
     /// The device would not take more (`EAGAIN`, or a zero-length write from a
@@ -54,7 +54,7 @@ pub(in crate::guest_init) enum PortFlush {
     Stalled,
 }
 
-pub(in crate::guest_init) struct PortTransport {
+pub struct PortTransport {
     fd: RawFd,
     file: File,
     /// The path this transport was opened from, when it was opened by name.
@@ -75,7 +75,7 @@ pub(in crate::guest_init) struct PortTransport {
 
 impl PortTransport {
     /// Open the port whose virtio-console name is `name`.
-    pub(in crate::guest_init) fn open_by_name(name: &str) -> Result<Self> {
+    pub fn open_by_name(name: &str) -> Result<Self> {
         let path = port_path_by_name(name)?;
         let file = OpenOptions::new()
             .read(true)
@@ -87,7 +87,7 @@ impl PortTransport {
         Ok(transport)
     }
 
-    pub(in crate::guest_init) fn from_file(file: File) -> Result<Self> {
+    pub fn from_file(file: File) -> Result<Self> {
         let fd = file.as_raw_fd();
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
         if flags < 0 {
@@ -113,18 +113,18 @@ impl PortTransport {
         })
     }
 
-    pub(in crate::guest_init) fn as_raw_fd(&self) -> RawFd {
+    pub fn as_raw_fd(&self) -> RawFd {
         self.fd
     }
 
     /// The device node this transport serves, when it was opened by name.
-    pub(in crate::guest_init) fn device_path(&self) -> Option<&std::path::Path> {
+    pub fn device_path(&self) -> Option<&std::path::Path> {
         self.device.as_deref()
     }
 
     /// The `poll` mask for this transport: readable, a hangup once the host is
     /// gone, and writable only while there is something to write.
-    pub(in crate::guest_init) fn poll_events(&self) -> i16 {
+    pub fn poll_events(&self) -> i16 {
         let mut events = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
         if !self.outgoing.is_empty() {
             events |= libc::POLLOUT;
@@ -133,10 +133,7 @@ impl PortTransport {
     }
 
     /// Read whatever the port has and decode every whole frame in it.
-    pub(in crate::guest_init) fn read_frames(
-        &mut self,
-        frames: &mut Vec<Frame>,
-    ) -> Result<PortRead> {
+    pub fn read_frames(&mut self, frames: &mut Vec<Frame>) -> Result<PortRead> {
         let mut buf = [0u8; 16 * 1024];
         loop {
             match self.file.read(&mut buf) {
@@ -162,7 +159,7 @@ impl PortTransport {
 
     /// Queue one whole frame. It is written by `flush`, never piecemeal from the
     /// caller, so a stall cannot split a frame across two calls.
-    pub(in crate::guest_init) fn queue_frame(&mut self, frame: &Frame) -> Result<()> {
+    pub fn queue_frame(&mut self, frame: &Frame) -> Result<()> {
         // Encode through the protocol so its own payload bound and framing are
         // the single source of truth; the bytes stay queued until `flush`.
         let mut encoded = Vec::new();
@@ -173,7 +170,7 @@ impl PortTransport {
     }
 
     /// Push queued bytes at the device until it stops accepting them.
-    pub(in crate::guest_init) fn flush_queued(&mut self) -> Result<PortFlush> {
+    pub fn flush_queued(&mut self) -> Result<PortFlush> {
         while !self.outgoing.is_empty() {
             match self.file.write(&self.outgoing) {
                 // A full tx ring frees the buffer and reports zero bytes
@@ -194,13 +191,13 @@ impl PortTransport {
         Ok(PortFlush::Drained)
     }
 
-    pub(in crate::guest_init) fn queued_bytes(&self) -> usize {
+    pub fn queued_bytes(&self) -> usize {
         self.outgoing.len()
     }
 
     /// Stall episodes so far; each wedge is one `Stalled` transition, not one
     /// per retry.
-    pub(in crate::guest_init) fn stalls(&self) -> u64 {
+    pub fn stalls(&self) -> u64 {
         self.stalls
     }
 

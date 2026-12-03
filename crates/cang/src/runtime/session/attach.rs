@@ -261,7 +261,7 @@ pub(crate) fn attach_to_socket(socket_path: &Path, force: bool) -> Result<Attach
     attach_stream(
         stream,
         force,
-        crate::runtime::vm::libkrun::proto_pty_relay::is_relay_socket(socket_path),
+        cang_console_pty::relay::is_relay_socket(socket_path),
     )
 }
 
@@ -345,7 +345,7 @@ fn attach_to_ready_socket_with_policy(
     exit_observer: ExitObserver<'_>,
 ) -> Result<AttachOutcome> {
     let deadline = Instant::now() + policy.timeout;
-    let relay = crate::runtime::vm::libkrun::proto_pty_relay::is_relay_socket(socket_path);
+    let relay = cang_console_pty::relay::is_relay_socket(socket_path);
     let mut last_error = None;
     while Instant::now() <= deadline {
         match UnixStream::connect(socket_path) {
@@ -420,9 +420,9 @@ fn write_relay_preamble(stream: &mut UnixStream, force: bool, relay: bool) -> Re
         return Ok(());
     }
     let byte = if force {
-        crate::runtime::vm::libkrun::proto_pty_relay::RELAY_PREAMBLE_FORCE
+        cang_attach_protocol::RELAY_PREAMBLE_FORCE
     } else {
-        crate::runtime::vm::libkrun::proto_pty_relay::RELAY_PREAMBLE_ATTACH
+        cang_attach_protocol::RELAY_PREAMBLE_ATTACH
     };
     std::io::Write::write_all(stream, &[byte])
         .context("failed to announce this client to the console-port relay")?;

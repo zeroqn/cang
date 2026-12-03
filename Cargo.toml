@@ -6,6 +6,7 @@ members = [
   "crates/cang-guest-relay",
   "crates/cang-relay-pump",
   "crates/cang-attach-protocol",
+  "crates/cang-console-pty",
   "crates/cang-exec-protocol",
   "crates/cang-rootfs",
   "crates/cang-workspace-disk",
@@ -18,6 +19,7 @@ default-members = [
   "crates/cang-guest-relay",
   "crates/cang-relay-pump",
   "crates/cang-attach-protocol",
+  "crates/cang-console-pty",
   "crates/cang-exec-protocol",
   "crates/cang-rootfs",
   "crates/cang-workspace-disk",
@@ -54,6 +56,7 @@ landlock = "0.4"
 # place: cang never registers a profiler, so no sample is ever taken.
 mimalloc = { git = "https://github.com/microsoft/mimalloc", tag = "v3.7.1", features = [ "secure" ] }
 cang-attach-protocol = { path = "crates/cang-attach-protocol" }
+cang-console-pty = { path = "crates/cang-console-pty" }
 cang-libkrun = { path = "crates/cang-libkrun" }
 cang-exec-protocol = { path = "crates/cang-exec-protocol" }
 cang-rootfs = { path = "crates/cang-rootfs" }

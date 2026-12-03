@@ -21,23 +21,22 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 /// File name of the socket the worker publishes for the port arm.
-pub(in crate::runtime) const PROTO_PTY_PORT_SOCKET: &str = "pty-port.sock";
+pub use cang_attach_protocol::PTY_PORT_SOCKET_NAME as PROTO_PTY_PORT_SOCKET;
 /// The most either direction may hold before the relay stops reading.
 const RELAY_BUFFER_LIMIT: usize = 1024 * 1024;
 const RELAY_POLL_MS: i32 = 50;
 const RELAY_READ_CHUNK: usize = 16 * 1024;
 
-/// The first byte a client writes to the worker's relay socket: the relay strips
-/// it and uses it to decide whether this client may take the port from whoever
-/// holds it (map `pty-on-console`, ticket 02's `Busy`/`ForceAttach` policy).
-pub(in crate::runtime) const RELAY_PREAMBLE_ATTACH: u8 = b'A';
-pub(in crate::runtime) const RELAY_PREAMBLE_FORCE: u8 = b'F';
+/// The one-byte preamble and its meaning live in the protocol crate, next to the
+/// frames, because the CLI that writes it and the relay that strips it must agree
+/// on it. Re-exported here so the relay's own tests read naturally.
+pub use cang_attach_protocol::{RELAY_PREAMBLE_ATTACH, RELAY_PREAMBLE_FORCE};
 
 /// Whether `path` is the worker's relay socket rather than the vsock attach
 /// socket: only the relay reads a preamble, so only the relay gets one.
-pub(in crate::runtime) fn is_relay_socket(path: &Path) -> bool {
+pub fn is_relay_socket(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| name == PROTO_PTY_PORT_SOCKET)
+        .is_some_and(cang_attach_protocol::is_relay_socket_name)
 }
 
 /// Whether an attached client has gone away without the relay having noticed yet.
@@ -85,35 +84,40 @@ enum Preamble {
 
 /// Read the one-byte preamble the CLI writes, keeping any bytes that arrived with
 /// it: the CLI may write the preamble and its first frame in one go.
-fn read_client_preamble(stream: &mut UnixStream, to_port: &mut Vec<u8>) -> Preamble {
+fn read_client_preamble(stream: &mut UnixStream) -> (Preamble, Vec<u8>) {
     let mut byte = [0u8; 1];
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match stream.read(&mut byte) {
-            Ok(0) => return Preamble::None,
+            Ok(0) => return (Preamble::None, Vec::new()),
             Ok(_) => break,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
-                    return Preamble::None;
+                    return (Preamble::None, Vec::new());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err(_) => return Preamble::None,
+            Err(_) => return (Preamble::None, Vec::new()),
         }
     }
-    // Everything else this client already sent belongs to the stream.
-    let mut rest = [0u8; 4096];
-    match stream.read(&mut rest) {
-        Ok(n) if n > 0 => to_port.extend_from_slice(&rest[..n]),
-        _ => {}
-    }
-    match byte[0] {
+    // Everything else this client already sent belongs to the stream, but it is
+    // *returned* rather than appended: a takeover must queue its `Detach` before
+    // the new client's first frames, or the pump would apply input to a session
+    // it is about to end (a client that bundles its preamble with data would
+    // otherwise arrive first - found by the joint test).
+    let mut rest = vec![0u8; 4096];
+    let trailing = match stream.read(&mut rest) {
+        Ok(n) if n > 0 => rest[..n].to_vec(),
+        _ => Vec::new(),
+    };
+    let preamble = match byte[0] {
         RELAY_PREAMBLE_FORCE => Preamble::Force,
         _ => Preamble::Attach,
-    }
+    };
+    (preamble, trailing)
 }
 
-pub(in crate::runtime) fn socket_path(task_dir: &Path) -> PathBuf {
+pub fn socket_path(task_dir: &Path) -> PathBuf {
     task_dir.join(PROTO_PTY_PORT_SOCKET)
 }
 
@@ -123,7 +127,7 @@ pub(in crate::runtime) fn socket_path(task_dir: &Path) -> PathBuf {
 /// Returns once the listener is bound and the pump thread is running; a failure
 /// to bind is reported, because a launch whose socket is missing would leave the
 /// CLI attaching to nothing.
-pub(in crate::runtime) fn spawn(input: File, output: File, socket_path: &Path) -> Result<()> {
+pub fn spawn(input: File, output: File, socket_path: &Path) -> Result<()> {
     let listener = bind(socket_path)?;
     set_nonblocking(listener.as_raw_fd())
         .context("failed to make the relay listener non-blocking")?;
@@ -262,7 +266,8 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                             "cang VM worker: console-port relay could not size its client: {err}"
                         );
                     } else {
-                        match read_client_preamble(&mut stream, &mut to_port) {
+                        let (preamble, trailing) = read_client_preamble(&mut stream);
+                        match preamble {
                             Preamble::Attach
                                 if client
                                     .as_ref()
@@ -282,6 +287,9 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                     // the session ended, exactly as on a hangup.
                                     queue_pump_detach(&mut to_port);
                                 }
+                                // In every case the detach (if any) goes first, then
+                                // whatever this client bundled with its preamble.
+                                to_port.extend_from_slice(&trailing);
                                 // Whatever the port already produced stays queued for
                                 // this client. That is load-bearing: an idle pump parks
                                 // its `Hello` in the port precisely so the next client
@@ -301,6 +309,9 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                 // Queued output belonged to the client that left.
                                 to_client.clear();
                                 queue_pump_detach(&mut to_port);
+                                // The detach goes first, then whatever this client
+                                // bundled with its preamble.
+                                to_port.extend_from_slice(&trailing);
                                 client = Some(stream);
                                 tracing::debug!(
                                     "cang-pty-port-relay: client took the port (force)"

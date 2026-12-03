@@ -15,6 +15,7 @@ libc.workspace = true
 landlock.workspace = true
 mimalloc.workspace = true
 cang-attach-protocol.workspace = true
+cang-console-pty.workspace = true
 cang-libkrun.workspace = true
 cang-exec-protocol.workspace = true
 cang-rootfs.workspace = true

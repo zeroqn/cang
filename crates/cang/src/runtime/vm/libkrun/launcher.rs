@@ -838,8 +838,8 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             && let Some(managed) = &config.managed_session
             && let Some(task_dir) = managed.guest_kernel_console_log.parent()
         {
-            let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(task_dir);
-            crate::runtime::vm::libkrun::proto_pty_relay::spawn(
+            let socket = cang_console_pty::relay::socket_path(task_dir);
+            cang_console_pty::relay::spawn(
                 File::from(std::os::fd::OwnedFd::from(host_writes)),
                 File::from(std::os::fd::OwnedFd::from(host_reads)),
                 &socket,

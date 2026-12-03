@@ -31,6 +31,7 @@ jobs:
             --package cang \
             --package cang-guest-init \
             --package cang-attach-protocol \
+            --package cang-console-pty \
             --package cang-exec-protocol \
             --package cang-rootfs \
             --package cang-workspace-disk \

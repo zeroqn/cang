@@ -60,7 +60,7 @@ where
                 body.trim_end()
             ),
             Some(ConsolePortStatus::Ready(_)) => {
-                let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(
+                let socket = cang_console_pty::relay::socket_path(
                     managed
                         .guest_kernel_console_log
                         .parent()
@@ -1172,7 +1172,7 @@ mod tests {
             }
         }
         // Both paths must be real Unix sockets for the repair's own verification.
-        let relay = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(temp.path());
+        let relay = cang_console_pty::relay::socket_path(temp.path());
         let _exec_listener =
             std::os::unix::net::UnixListener::bind(&exec.socket).expect("exec socket");
         let _relay_listener = std::os::unix::net::UnixListener::bind(&relay).expect("relay socket");

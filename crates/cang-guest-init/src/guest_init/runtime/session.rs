@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use crate::guest_init::runtime::attach_profile::{self, GuestAttachProfiler};
 use crate::guest_init::runtime::exit_status;
-use crate::guest_init::runtime::pty_port::{PortFlush, PortRead, PortTransport};
 use crate::guest_init::runtime::vsock::VsockListener;
+use cang_console_pty::port::{PortFlush, PortRead, PortTransport};
 
 use crate::guest_init::components::env::GuestPermissions;
 use crate::guest_init::components::fdwatch;
@@ -3510,8 +3510,8 @@ mod tests {
         let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
         // SAFETY: the stream is consumed, so its descriptor has one owner.
         let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
-        let mut port = crate::guest_init::runtime::pty_port::PortTransport::from_file(port_file)
-            .expect("transport");
+        let mut port =
+            cang_console_pty::port::PortTransport::from_file(port_file).expect("transport");
         let pty = Pty::open().expect("pty");
         let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
 
@@ -3576,8 +3576,8 @@ mod tests {
         let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
         // SAFETY: the stream is consumed, so its descriptor has one owner.
         let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
-        let mut port = crate::guest_init::runtime::pty_port::PortTransport::from_file(port_file)
-            .expect("transport");
+        let mut port =
+            cang_console_pty::port::PortTransport::from_file(port_file).expect("transport");
         let pty = Pty::open().expect("pty");
         let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
 
@@ -3617,8 +3617,8 @@ mod tests {
         let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
         // SAFETY: the stream is consumed, so its descriptor has one owner.
         let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
-        let mut port = crate::guest_init::runtime::pty_port::PortTransport::from_file(port_file)
-            .expect("transport");
+        let mut port =
+            cang_console_pty::port::PortTransport::from_file(port_file).expect("transport");
         let pty = Pty::open().expect("pty");
         let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
 

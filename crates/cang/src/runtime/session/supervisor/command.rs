@@ -172,7 +172,7 @@ pub(crate) fn run_helper_process(
         // port is the default and `CANG_PTY_TRANSPORT=vsock` keeps the old path.
         let console_port_arm = crate::runtime::session::pty_console_port::arm_active();
         let attach_socket = if console_port_arm {
-            crate::runtime::vm::libkrun::proto_pty_relay::socket_path(&active_task.task_dir)
+            cang_console_pty::relay::socket_path(&active_task.task_dir)
         } else {
             managed.attach_socket.clone()
         };
