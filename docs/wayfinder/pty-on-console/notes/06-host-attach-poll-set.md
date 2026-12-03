@@ -172,3 +172,27 @@ i.e. 45 KB parked with the PTY never writable again.
 under a pty does not see the bytes its own line discipline echoes - identical on both
 transports, therefore not a property of this map's transport flip. Recorded as its own
 question rather than folded into this one.
+
+### Correction: the "0 bytes" reading was this note's own harness
+
+The paragraph above reports a piped payload counting 0 bytes on both transports and
+calls it a separate question. It is not a product finding: the Python feeder breaks out
+of its loop as soon as `child.poll()` reports an exit and stops draining the master, so
+whatever the payload printed in its last moments - including `wc -c`'s own output - is
+discarded. The trusted arm settles it:
+
+```
+$ ( sleep 9; printf 'hello-pty\n'; sleep 2 ) | script -q -e -c \
+    "stty rows 40 cols 120; exec ./result/bin/cang --root --log-level info \
+       --guest-init result-musl/bin/cang-guest-init -- \
+       bash -c 'read -r line; echo GOT=$line; sleep 1'" /tmp/r/typescript.log
+hello-pty
+GOT=hello-pty
+```
+
+A payload's `read` gets the line and its echo comes back, so stdin delivery and payload
+output are both fine on the console port. The rule this leaves: **a burst arm that holds
+its own pty must drain the master until the child's output reaches EOF**, not until
+`poll()` says the child exited; otherwise it will manufacture exactly this kind of
+"payload saw nothing" finding. The `script`-driven arms in this note are the ones whose
+numbers mean anything.
