@@ -1,7 +1,7 @@
 ---
 label: wayfinder:task
 title: Flip the default to the console PTY and retire the 50 426 attach port
-status: open
+status: closed
 blocked_by: ["01-console-port-carries-the-pty", "02-who-accepts-the-host-clients", "04-frame-delivery-parity", "05-guest-pump-on-a-pipe", "06-host-attach-poll-set"]
 claimed_by: ""
 ---
@@ -34,3 +34,11 @@ Deliverable: the change plus `notes/07-default-flip.md` with the green gate
 `cargo deny check`, `cargo test`), the live arm table, and a line on what the
 vsock attach port's removal means for anyone reading `docs/` afterwards.
 
+
+**Flipped, 2026-12-03 (bob's call: flip now, keep the vsock path behind a flag).**
+The console port is the default transport; `CANG_PTY_TRANSPORT=vsock` keeps the
+previous attach path as the A/B control, so the port retirements this ticket lists
+(`CANG_ATTACH_PORT`, `DEFAULT_ATTACH_PORT`, `ManagedSessionConfig::guest_port`) are
+**deliberately not done yet** - they go with the flag's removal, once the freeze
+question is measured. Shipped in v0.29.0 with `scripts/smoke-pty-console.sh` as the
+live check.
