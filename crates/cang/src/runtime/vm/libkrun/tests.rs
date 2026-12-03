@@ -620,7 +620,6 @@ fn managed_config(attach_socket: &Path) -> LaunchConfig {
     LaunchConfig {
         managed_session: Some(ManagedSessionConfig {
             attach_socket: attach_socket.into(),
-            guest_port: 50_426,
             protocol_version: 1,
             attach_socket_uid: unsafe { libc::geteuid() },
             attach_socket_gid: unsafe { libc::getegid() },
@@ -644,7 +643,6 @@ fn waypipe_managed_config(waypipe_socket: &Path, attach_socket: &Path) -> Launch
         }),
         managed_session: Some(ManagedSessionConfig {
             attach_socket: attach_socket.into(),
-            guest_port: 50_426,
             protocol_version: 1,
             attach_socket_uid: unsafe { libc::geteuid() },
             attach_socket_gid: unsafe { libc::getegid() },

@@ -21,7 +21,6 @@ use crate::guest_init::{command, process, profile};
 const HOST_UID_ENV: &str = "CANG_HOST_UID";
 const HOST_GID_ENV: &str = "CANG_HOST_GID";
 const SESSION_MANAGED_ENV: &str = "CANG_SESSION_MANAGED";
-const ATTACH_PORT_ENV: &str = "CANG_ATTACH_PORT";
 const ATTACH_PROTOCOL_VERSION_ENV: &str = "CANG_ATTACH_PROTOCOL_VERSION";
 const ATTACH_PROFILE_ENV: &str = "CANG_ATTACH_PROFILE";
 const WAYPIPE_PORT_ENV: &str = "CANG_WAYPIPE_PORT";
@@ -514,20 +513,12 @@ fn managed_session_from_env(env: &impl EnvSource) -> Result<Option<ManagedSessio
         return Ok(None);
     }
     Ok(Some(ManagedSessionConfig {
-        port: parse_required_u32(env, ATTACH_PORT_ENV)?,
         protocol_version: parse_required_u16(env, ATTACH_PROTOCOL_VERSION_ENV)?,
         attach_profile: env
             .var(ATTACH_PROFILE_ENV)
             .as_deref()
             .is_some_and(super::attach_profile::env_value_enabled),
     }))
-}
-
-fn parse_required_u32(env: &impl EnvSource, name: &str) -> Result<u32> {
-    env.var(name)
-        .ok_or_else(|| anyhow!("{name} is required when {SESSION_MANAGED_ENV}=1"))?
-        .parse::<u32>()
-        .with_context(|| format!("invalid numeric value in {name}"))
 }
 
 fn parse_required_u16(env: &impl EnvSource, name: &str) -> Result<u16> {

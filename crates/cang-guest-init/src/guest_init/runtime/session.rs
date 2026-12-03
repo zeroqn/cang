@@ -59,7 +59,6 @@ const CLEAR_VISIBLE_SCREEN: &[u8] = b"\x1b[m\x1b[H\x1b[J";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::guest_init) struct ManagedSessionConfig {
-    pub(in crate::guest_init) port: u32,
     pub(in crate::guest_init) protocol_version: u16,
     pub(in crate::guest_init) attach_profile: bool,
 }
@@ -82,7 +81,6 @@ pub(in crate::guest_init) fn run(
     // process would look like the task finishing. The detached workers protect
     // themselves the same way (see `runtime::protected_worker_label`).
     process::protect_from_oom("guest session supervisor");
-    managed_debug(&format!("starting port={}", config.port));
     let modes = SessionModes {
         pty_forwarding: PtyForwardingMode::from_process_env(),
         launcher_terminfo: LauncherTerminfo::from_process_env(),
@@ -1728,12 +1726,10 @@ mod tests {
     fn managed_session_rejects_protocol_mismatch() {
         assert_ne!(
             ManagedSessionConfig {
-                port: 1,
                 protocol_version: PROTOCOL_VERSION + 1,
                 attach_profile: false,
             },
             ManagedSessionConfig {
-                port: 1,
                 protocol_version: PROTOCOL_VERSION,
                 attach_profile: false,
             }
@@ -2415,12 +2411,10 @@ mod tests {
     fn managed_session_config_carries_attach_profile_flag() {
         assert_ne!(
             ManagedSessionConfig {
-                port: 1,
                 protocol_version: PROTOCOL_VERSION,
                 attach_profile: true,
             },
             ManagedSessionConfig {
-                port: 1,
                 protocol_version: PROTOCOL_VERSION,
                 attach_profile: false,
             }

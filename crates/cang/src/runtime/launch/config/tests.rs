@@ -400,7 +400,6 @@ fn launch_config_round_trips_managed_session_contract() {
         }),
         managed_session: Some(ManagedSessionConfig {
             attach_socket: Path::new("/state/task/attach.sock").to_path_buf(),
-            guest_port: 50_426,
             protocol_version: 1,
             attach_socket_uid: 1000,
             attach_socket_gid: 1001,
@@ -419,7 +418,16 @@ fn launch_config_round_trips_managed_session_contract() {
     assert!(parsed.guest_config_env_contains("CANG_EXEC_PORT", "50428"));
     assert!(parsed.guest_config_env_contains("CANG_EXEC_PROTOCOL_VERSION", "2"));
     assert!(parsed.guest_config_env_contains("CANG_SESSION_MANAGED", "1"));
-    assert!(parsed.guest_config_env_contains("CANG_ATTACH_PORT", "50426"));
+    // The attach port is retired with the guest vsock transport: the session
+    // serves its terminal over the console port, so the guest is told the port
+    // name instead of a vsock number.
+    assert!(
+        !parsed
+            .guest_config_env
+            .iter()
+            .any(|(key, _)| key == "CANG_ATTACH_PORT"),
+        "the retired attach port must not be handed to the guest"
+    );
     assert!(parsed.guest_config_env_contains("CANG_ATTACH_PROTOCOL_VERSION", "1"));
 }
 
@@ -474,7 +482,6 @@ fn managed_session_extra_env_terminal_vars_are_guest_visible() {
         }),
         managed_session: Some(ManagedSessionConfig {
             attach_socket: Path::new("/state/task/attach.sock").to_path_buf(),
-            guest_port: 50_426,
             protocol_version: 1,
             attach_socket_uid: 1000,
             attach_socket_gid: 1001,

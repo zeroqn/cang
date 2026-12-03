@@ -29,12 +29,10 @@ pub(crate) struct ExecTaskSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedTaskSpec {
-    pub(crate) attach_socket: PathBuf,
-    /// The socket an attaching client can actually reach when the session serves
-    /// its terminal over the console port instead of the guest vsock attach port
-    /// (`None` on the vsock path, where `attach_socket` is the socket to dial).
+    /// The relay socket the session publishes for its terminal. This is the only
+    /// socket an attaching client dials since the guest vsock attach port was
+    /// retired (`docs/wayfinder/pty-on-console/notes/14-retiring-vsock.md`).
     pub(crate) pty_socket: Option<PathBuf>,
-    pub(crate) guest_port: u32,
     pub(crate) protocol_version: u16,
 }
 
@@ -87,9 +85,7 @@ pub(crate) struct ExecTaskRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedTaskRecord {
-    pub(crate) attach_socket: PathBuf,
     pub(crate) pty_socket: Option<PathBuf>,
-    pub(crate) guest_port: u32,
     pub(crate) protocol_version: u16,
 }
 
@@ -137,9 +133,7 @@ impl ActiveTaskRecord {
                 protocol_version: exec.protocol_version,
             }),
             managed: spec.managed.map(|managed| ManagedTaskRecord {
-                attach_socket: managed.attach_socket,
                 pty_socket: managed.pty_socket,
-                guest_port: managed.guest_port,
                 protocol_version: managed.protocol_version,
             }),
         })
@@ -874,11 +868,6 @@ fn encode_record(record: &ActiveTaskRecord) -> String {
         );
     }
     if let Some(managed) = &record.managed {
-        push_kv(
-            &mut output,
-            "managed_attach_socket",
-            &managed.attach_socket.display().to_string(),
-        );
         if let Some(pty_socket) = &managed.pty_socket {
             push_kv(
                 &mut output,
@@ -886,11 +875,6 @@ fn encode_record(record: &ActiveTaskRecord) -> String {
                 &pty_socket.display().to_string(),
             );
         }
-        push_kv(
-            &mut output,
-            "managed_guest_port",
-            &managed.guest_port.to_string(),
-        );
         push_kv(
             &mut output,
             "managed_protocol_version",
@@ -970,18 +954,18 @@ fn parse_exec_record(
 fn parse_managed_record(
     map: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<ManagedTaskRecord>> {
-    let has_any = map.contains_key("managed_attach_socket")
-        || map.contains_key("managed_guest_port")
-        || map.contains_key("managed_protocol_version");
+    // `managed_attach_socket` and `managed_guest_port` are what older records
+    // carried for the retired guest vsock attach port; a record may still hold
+    // them, and they are ignored rather than refused.
+    let has_any = map.contains_key("managed_pty_socket")
+        || map.contains_key("managed_protocol_version")
+        || map.contains_key("managed_attach_socket")
+        || map.contains_key("managed_guest_port");
     if !has_any {
         return Ok(None);
     }
     Ok(Some(ManagedTaskRecord {
-        attach_socket: PathBuf::from(required(map, "managed_attach_socket")?),
-        // Absent on records written before the console port became the default
-        // transport, and on every vsock-path session.
         pty_socket: map.get("managed_pty_socket").map(PathBuf::from),
-        guest_port: parse_required(map, "managed_guest_port")?,
         protocol_version: parse_required(map, "managed_protocol_version")?,
     }))
 }
@@ -1236,10 +1220,7 @@ mod tests {
 
         let mut original = record("task-a", task_dir.clone());
         original.managed = Some(ManagedTaskRecord {
-            // Deliberately not bound: dialling it would fail.
-            attach_socket: task_dir.join("guest-vsock-attach.sock"),
             pty_socket: Some(relay_socket),
-            guest_port: 1025,
             protocol_version: 1,
         });
         write_active_task_record(&original).expect("write record");
@@ -1289,9 +1270,7 @@ mod tests {
         let task_dir = dir.path().join("workspace-a/tasks/task-a");
         let mut original = record("task-a", task_dir.clone());
         original.managed = Some(ManagedTaskRecord {
-            attach_socket: PathBuf::from("/tmp/cang-1000/a-0123456789abcdef.sock"),
             pty_socket: Some(PathBuf::from("/tasks/task-a/pty-port.sock")),
-            guest_port: 1025,
             protocol_version: 1,
         });
 

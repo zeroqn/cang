@@ -75,7 +75,6 @@ pub(super) const GUEST_EXEC_PORT_ENV: &str = "CANG_EXEC_PORT";
 pub(super) const GUEST_EXEC_PROTOCOL_VERSION_ENV: &str = "CANG_EXEC_PROTOCOL_VERSION";
 pub(super) const GUEST_PERMISSIONS_ENV: &str = "CANG_PERMISSIONS";
 pub(super) const GUEST_SESSION_MANAGED_ENV: &str = "CANG_SESSION_MANAGED";
-pub(super) const GUEST_ATTACH_PORT_ENV: &str = "CANG_ATTACH_PORT";
 pub(super) const GUEST_ATTACH_PROTOCOL_VERSION_ENV: &str = "CANG_ATTACH_PROTOCOL_VERSION";
 pub(super) const IMAGE_PATH_ENV: &str = "PATH";
 pub(super) const KRUN_CONFIG_ENV: &str = "KRUN_CONFIG";
@@ -547,8 +546,11 @@ pub(crate) struct ExecConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedSessionConfig {
+    /// The worker's socket directory, as the retired libkrun attach socket named
+    /// it. The guest vsock attach port is gone (`notes/14-retiring-vsock.md`), but
+    /// the worker still binds the exec socket in this directory, so the sandbox
+    /// policy has to grant it access here.
     pub(crate) attach_socket: PathBuf,
-    pub(crate) guest_port: u32,
     pub(crate) protocol_version: u16,
     pub(crate) attach_socket_uid: u32,
     pub(crate) attach_socket_gid: u32,

@@ -419,7 +419,6 @@ mod tests {
     fn console_port_managed_config(task_dir: &Path) -> ManagedSessionConfig {
         ManagedSessionConfig {
             attach_socket: task_dir.join("attach.sock"),
-            guest_port: 50_426,
             protocol_version: PROTOCOL_VERSION,
             attach_socket_uid: 1000,
             attach_socket_gid: 1000,

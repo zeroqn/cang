@@ -617,6 +617,9 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                         .map(|socket| WorkspaceRelayConfig {
                             socket,
                             guest_port: workspace_relay_port(&[
+                                // The retired attach port's number stays reserved, so a
+                                // relay never lands where an older guest or tool expects
+                                // the session's attach port.
                                 DEFAULT_ATTACH_PORT,
                                 DEFAULT_WAYPIPE_PORT,
                                 DEFAULT_EXEC_PORT,
@@ -663,7 +666,6 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     };
                     let managed_session = ManagedSessionConfig {
                         attach_socket,
-                        guest_port: DEFAULT_ATTACH_PORT,
                         protocol_version: PROTOCOL_VERSION,
                         attach_socket_uid: current_uid(),
                         attach_socket_gid: current_gid(),
@@ -878,14 +880,12 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                     protocol_version: exec.protocol_version,
                                 }),
                                 managed: Some(task_control::ManagedTaskSpec {
-                                    attach_socket: managed_session.attach_socket.clone(),
-                                    // The session serves its terminal from a socket
-                                    // inside the task dir that the caller owns; a
-                                    // later `cang attach` must dial that one.
+                                    // The session serves its terminal from the relay
+                                    // socket inside the task dir, the only socket an
+                                    // attaching client dials.
                                     pty_socket: Some(cang_console_pty::relay::socket_path(
                                         lease.handle().task_dir(),
                                     )),
-                                    guest_port: managed_session.guest_port,
                                     protocol_version: managed_session.protocol_version,
                                 }),
                             };

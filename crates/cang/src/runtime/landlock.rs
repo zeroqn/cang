@@ -1013,7 +1013,6 @@ mod tests {
         let guest_kernel_console_log = attach_socket.join("guest-kernel-console.log");
         ManagedSessionConfig {
             attach_socket,
-            guest_port: 50_426,
             protocol_version: 1,
             attach_socket_uid: 1000,
             attach_socket_gid: 1000,

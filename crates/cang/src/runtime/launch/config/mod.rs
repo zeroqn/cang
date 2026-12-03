@@ -139,11 +139,6 @@ impl LaunchConfig {
             guest_env::insert_env(&mut guest_config_env, model::GUEST_SESSION_MANAGED_ENV, "1");
             guest_env::insert_env(
                 &mut guest_config_env,
-                model::GUEST_ATTACH_PORT_ENV,
-                &managed.guest_port.to_string(),
-            );
-            guest_env::insert_env(
-                &mut guest_config_env,
                 model::GUEST_ATTACH_PROTOCOL_VERSION_ENV,
                 &managed.protocol_version.to_string(),
             );

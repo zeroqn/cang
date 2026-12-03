@@ -130,3 +130,33 @@ record's compatibility surface. They are dead values now (the guest's session re
 console-port name instead), but removing them changes what an older record parses as, and
 `attach_socket_uid`/`gid` must stay because the relay socket's hand-over uses them. That
 is a record-format change with its own tolerance tests, not a rename.
+
+### Third pass: the dead values themselves (record + guest env)
+
+The active-task record no longer carries the guest vsock attach port:
+
+- `ManagedTaskRecord` / `ManagedTaskSpec` lost `attach_socket` and `guest_port`; the
+  serialized keys `managed_attach_socket` and `managed_guest_port` are no longer written.
+- Parsing still *accepts* them: a record written before the retirement is detected by
+  those keys and read for what it has (`managed_pty_socket`, `managed_protocol_version`),
+  which is what makes an in-flight older launch still listable. `cang attach` on such a
+  record now names the reason instead of dialling a path with no listener: *"has no
+  console-port socket to attach to; it was launched before the console port became the
+  session transport"*.
+- `ManagedSessionConfig` lost `guest_port`, and the guest is no longer handed
+  `CANG_ATTACH_PORT`; the guest's session config lost its `port` field with it, and its
+  `parse_required_u32` helper went with the last caller.
+
+Two things deliberately stayed:
+
+- `ManagedSessionConfig.attach_socket`. It is no longer a socket anything binds, but its
+  **parent directory** is what the Landlock policy grants the worker, and the worker still
+  binds the *exec* socket there. The field is documented as the socket directory now, so
+  the sandbox rule keeps a truthful source rather than a dangling one.
+- `attach_socket_uid` / `attach_socket_gid`: the relay socket's hand-over chowns to them.
+- `DEFAULT_ATTACH_PORT` (50_426): the number stays *reserved* in the workspace relay's port
+  allocation, so a relay never lands where an older guest or tool expects the session's
+  attach port.
+
+Gates: `cang` 846, `cang-guest-init` 441, `cang-console-pty` 21, clippy `-D warnings`
+workspace-wide, fmt, both Nix builds, live smoke 5/5, two-client arm green.

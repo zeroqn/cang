@@ -244,14 +244,17 @@ pub(crate) fn attach_to_task(
             record.task_id
         )
     })?;
-    // A session serving its terminal over the console port publishes a socket
-    // this caller can reach; the record's `attach_socket` is the guest vsock
-    // attach port, which has no listener on that path (and is owned by the guest
-    // uid, so dialling it fails with EACCES).
-    let socket = managed
-        .pty_socket
-        .as_deref()
-        .unwrap_or(&managed.attach_socket);
+    // The record names the relay socket the session publishes. A record written
+    // before the console port carried only the guest vsock attach port, which no
+    // longer exists: that is a task nobody can attach to, and it has to say so
+    // rather than dial a path with no listener.
+    let socket = managed.pty_socket.as_deref().ok_or_else(|| {
+        anyhow!(
+            "cang task '{}' has no console-port socket to attach to; it was launched \
+             before the console port became the session transport",
+            record.task_id
+        )
+    })?;
     let outcome = attach_to_socket(socket, force)?;
     Ok(outcome.message())
 }

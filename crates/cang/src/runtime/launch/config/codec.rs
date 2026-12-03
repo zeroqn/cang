@@ -247,11 +247,6 @@ impl LaunchConfig {
             );
             push_field(
                 &mut out,
-                "managed_session.guest_port",
-                &managed.guest_port.to_string(),
-            );
-            push_field(
-                &mut out,
                 "managed_session.protocol_version",
                 &managed.protocol_version.to_string(),
             );
@@ -446,7 +441,6 @@ impl LaunchConfig {
                     | "workspace_relay.socket"
                     | "workspace_relay.guest_port"
                     | "managed_session.attach_socket"
-                    | "managed_session.guest_port"
                     | "managed_session.protocol_version"
                     | "managed_session.attach_socket_uid"
                     | "managed_session.attach_socket_gid"
@@ -685,7 +679,6 @@ fn parse_managed_session(
 ) -> Result<Option<ManagedSessionConfig>> {
     let keys_present = [
         "managed_session.attach_socket",
-        "managed_session.guest_port",
         "managed_session.protocol_version",
         "managed_session.attach_socket_uid",
         "managed_session.attach_socket_gid",
@@ -699,9 +692,6 @@ fn parse_managed_session(
     }
     Ok(Some(ManagedSessionConfig {
         attach_socket: PathBuf::from(required_field(fields, "managed_session.attach_socket")?),
-        guest_port: required_field(fields, "managed_session.guest_port")?
-            .parse::<u32>()
-            .context("cang launch config managed_session.guest_port is invalid")?,
         protocol_version: required_field(fields, "managed_session.protocol_version")?
             .parse::<u16>()
             .context("cang launch config managed_session.protocol_version is invalid")?,

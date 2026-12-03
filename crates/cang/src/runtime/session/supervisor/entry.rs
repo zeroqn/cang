@@ -534,7 +534,6 @@ mod tests {
             exec: None,
             managed_session: Some(ManagedSessionConfig {
                 attach_socket: task_dir.join("attach.sock"),
-                guest_port: 1025,
                 protocol_version: 1,
                 attach_socket_uid: 1000,
                 attach_socket_gid: 1000,
