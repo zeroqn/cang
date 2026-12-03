@@ -53,3 +53,44 @@ handshake probe), the Landlock rule for that socket, the record's compatibility 
 and `CANG_ATTACH_PORT` / `DEFAULT_ATTACH_PORT` - while keeping
 `attach_socket_uid`/`attach_socket_gid`, which the relay socket's hand-over still uses.
 That is its own change with its own live verification, not a tail-end edit to this one.
+
+## Follow-up landed: the dead vsock registration is gone (2026-12-03)
+
+The launch no longer registers a vsock unix port for the managed attach socket:
+
+```
+- vsock_device_add_unix_port(vsock, managed.guest_port, &managed.attach_socket, true)
+```
+
+The guest never listens on it after the retirement, so it was a listener per launch
+that nothing dialled. Three tests changed with it, because they asserted the retired
+channel:
+
+- `managed_session_adds_vsock_listener_and_starts_before_host_socket_exists` became
+  `a_managed_launch_adds_the_console_port_and_no_attach_vsock_port`, which asserts the
+  console port device is built, that *no* vsock port is registered for the attach
+  socket's path, and that the launch does not need a host-side socket before start.
+- `waypipe_and_managed_session_register_independent_vsock_channels` now expects one
+  vsock channel (waypipe's) instead of two, with the absence asserted by path so a
+  reintroduced registration fails the test rather than merely changing a count.
+- `managed_session_vsock_registration_failure_is_setup_failure_and_frees_context`
+  became `managed_session_console_port_failure_is_setup_failure_and_frees_context`: the
+  console port is the session's only terminal channel now, so *its* setup failure is the
+  one whose cleanup and no-start guarantee must hold.
+
+Gates: `cang` 857, `cang-guest-init` 441, `cang-console-pty` 20, clippy `-D warnings`,
+fmt, `nix build .#cang`, live smoke 5/5, two-client arm green.
+
+## Still open, and why it is not a tail-end edit
+
+`managed_ready` keeps the vsock readiness branch behind a probe trait: the attach-socket
+`prepare_attach_socket` / `repair_attach_socket_with_namespace_root` / handshake-probe
+code is now unreachable, but deleting it also deletes the exec-socket hand-over's tests
+and the namespace-scope tests that share that module's scaffolding. Two attempts at an
+automated removal in that file left it uncompilable mid-way (a `const` with no braces
+swallows the next block; an `impl` block outlives its type), so it is reverted and left as
+one focused change with the file read end to end. The same applies to the record's
+`managed_attach_socket` / `managed_guest_port` keys and `CANG_ATTACH_PORT` /
+`DEFAULT_ATTACH_PORT`: they are dead but harmless, and their removal has to keep old
+records parsing while `attach_socket_uid`/`gid` stay (the relay socket's hand-over uses
+them).

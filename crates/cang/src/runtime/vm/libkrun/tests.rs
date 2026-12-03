@@ -1106,18 +1106,22 @@ fn waypipe_and_managed_session_register_independent_vsock_channels() {
         waypipe_socket.display().to_string(),
         false,
     )));
-    assert!(calls.contains(&Call::VsockDeviceAddUnixPort(
-        VSOCK,
-        50_426,
-        attach_socket.display().to_string(),
-        true,
-    )));
+    assert!(
+        !calls.contains(&Call::VsockDeviceAddUnixPort(
+            VSOCK,
+            50_426,
+            attach_socket.display().to_string(),
+            true,
+        )),
+        "the managed attach channel is retired: the session's terminal is the console port"
+    );
     assert_eq!(
         calls
             .iter()
             .filter(|call| matches!(call, Call::VsockDeviceAddUnixPort(..)))
             .count(),
-        2
+        1,
+        "only waypipe's channel remains"
     );
 }
 
@@ -1149,48 +1153,45 @@ fn waypipe_vsock_registration_failure_is_setup_failure_and_frees_context() {
 }
 
 #[test]
-fn managed_session_adds_vsock_listener_and_starts_before_host_socket_exists() {
+fn a_managed_launch_adds_the_console_port_and_no_attach_vsock_port() {
+    // The session serves its terminal over the console port, so the guest vsock
+    // attach port is gone: registering it would bind a listener nothing dials.
     let (_dir, socket) = managed_attach_socket_path();
     let calls = Rc::new(RefCell::new(Vec::new()));
     DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
-        .with_pty_transport(false)
+        .with_pty_transport(true)
         .start_enter(&managed_config(&socket))
         .expect("managed launch should succeed");
 
     assert!(
         !socket.exists(),
-        "launcher must not require libkrun-managed host socket before start"
+        "the launcher must not require a host-side attach socket before start"
     );
     let calls = calls.borrow();
-    let vsock_index = calls
-        .iter()
-        .position(|call| matches!(call, Call::VsockDeviceAddUnixPort(..)))
-        .expect("managed launch should add vsock port");
-    let console_index = calls
-        .iter()
-        .position(|call| matches!(call, Call::ConsoleBuilderAddDefaultConsole(..)))
-        .expect("console should be configured");
     let start_index = calls
         .iter()
         .position(|call| matches!(call, Call::VmmRun(..)))
         .expect("launch should start");
-
-    assert_eq!(
-        calls[vsock_index],
-        Call::VsockDeviceAddUnixPort(VSOCK, 50_426, socket.display().to_string(), true)
-    );
-    assert_eq!(
+    assert!(
         calls
             .iter()
-            .filter(|call| matches!(call, Call::VsockDeviceAddUnixPort(..)))
-            .count(),
-        1
+            .any(|call| matches!(call, Call::ConsoleBuilderAddInoutPort(..))),
+        "the console port is built for a managed launch"
     );
-    // ABI 2 builds the console while the init config is still being assembled and
-    // the vsock device with the rest of the host channels; both precede the run.
-    assert!(console_index < vsock_index);
-    assert!(console_index < start_index);
-    assert!(vsock_index < start_index);
+    assert!(
+        !calls.iter().any(
+            |call| matches!(call, Call::VsockDeviceAddUnixPort(_, _, path, _)
+                if *path == socket.display().to_string())
+        ),
+        "no vsock port is registered for the console-port session's attach socket"
+    );
+    assert!(
+        calls
+            .iter()
+            .position(|call| matches!(call, Call::VsockDeviceAddUnixPort(..)))
+            .is_none_or(|vsock_index| vsock_index < start_index),
+        "any remaining vsock port (exec, workspace relay) still precedes the start"
+    );
 }
 
 #[test]
@@ -1244,35 +1245,33 @@ fn managed_session_routes_the_kernel_console_to_a_file() {
 }
 
 #[test]
-fn managed_session_vsock_registration_failure_is_setup_failure_and_frees_context() {
+fn managed_session_console_port_failure_is_setup_failure_and_frees_context() {
+    // The managed session's only terminal channel is the console port now, so this
+    // is the setup step whose failure must still free the vmm builder and keep the
+    // VM from starting.
     let (_dir, socket) = managed_attach_socket_path();
     let calls = Rc::new(RefCell::new(Vec::new()));
     let err = DirectLibkrunLauncher::new(FakeLibkrunApi::failing(
         calls.clone(),
-        "krun_vsock_device_add_unix_port",
+        "krun_console_builder_add_inout_port",
     ))
     .start_enter(&managed_config(&socket))
-    .expect_err("managed launch should fail when libkrun rejects vsock registration");
+    .expect_err("managed launch should fail when libkrun rejects the console port");
 
     assert!(
-        format!("{err:#}").contains("libkrun setup failed: krun_vsock_device_add_unix_port"),
+        format!("{err:#}").contains("libkrun setup failed: krun_console_builder_add_inout_port"),
         "unexpected error: {err:#}"
     );
     let calls = calls.borrow();
     assert!(
         calls
             .iter()
-            .any(|call| matches!(call, Call::VsockDeviceAddUnixPort(..)))
-    );
-    assert!(
-        calls
-            .iter()
             .any(|call| matches!(call, Call::VmmBuilderDestroy(..))),
-        "managed vsock registration setup failure should free the vmm builder"
+        "a console-port setup failure should free the vmm builder"
     );
     assert!(
         !calls.iter().any(|call| matches!(call, Call::VmmRun(..))),
-        "VM must not start if libkrun rejects managed vsock registration"
+        "VM must not start if libkrun rejects the console port"
     );
 }
 

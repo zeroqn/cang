@@ -1141,23 +1141,6 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             )?;
             tracing::debug!("krun_vsock_device_add_unix_port: exec registered");
         }
-        if let Some(managed) = &config.managed_session {
-            tracing::debug!(
-                guest_port = managed.guest_port,
-                socket = %managed.attach_socket.display(),
-                "krun_vsock_device_add_unix_port: managed attach begin"
-            );
-            setup(
-                "krun_vsock_device_add_unix_port",
-                self.api.vsock_device_add_unix_port(
-                    vsock,
-                    managed.guest_port,
-                    &managed.attach_socket,
-                    true,
-                ),
-            )?;
-            tracing::debug!("krun_vsock_device_add_unix_port: managed attach registered");
-        }
         if let Some(relay) = &config.workspace_relay {
             // The workspace relay listens in the guest and the host connects in,
             // exactly like `cang exec`: `listen = true` is the reverse-share
