@@ -276,6 +276,12 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                 );
                             }
                             Preamble::Attach => {
+                                if client.is_some() {
+                                    // Replacing a client that is gone but whose hangup
+                                    // this round has not seen yet: the pump must hear
+                                    // the session ended, exactly as on a hangup.
+                                    queue_pump_detach(&mut to_port);
+                                }
                                 // Whatever the port already produced stays queued for
                                 // this client. That is load-bearing: an idle pump parks
                                 // its `Hello` in the port precisely so the next client

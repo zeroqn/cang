@@ -28,6 +28,10 @@ const IO_BUF_SIZE: usize = 16 * 1024;
 const INPUT_DATA_QUEUE_DEPTH: usize = 64;
 /// How long the input writer waits for a data frame before checking control.
 const INPUT_QUEUE_POLL_MS: u64 = 5;
+/// How long a proxy whose data lane is full waits before offering the frame
+/// again. Short enough that the session resumes promptly, long enough that the
+/// service routine it runs meanwhile costs nothing when nothing changed.
+const INPUT_PUSH_RETRY_MS: u64 = 5;
 const ATTACH_IO_POLL_MS: i32 = 100;
 const DAEMON_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
@@ -595,6 +599,7 @@ fn proxy_stdin(
     let mut buf = [0u8; IO_BUF_SIZE];
     let mut last_size = terminal_size(libc::STDIN_FILENO);
     let stdin_is_tty = is_tty(libc::STDIN_FILENO);
+
     while active.load(Ordering::Acquire) {
         if let Some(size) = terminal_size_changed(&mut last_size) {
             trace_event_from_env(
@@ -622,6 +627,8 @@ fn proxy_stdin(
                     &input_policy,
                     "host-to-guest-stdin-flush",
                     output,
+                    &active,
+                    &mut || service_terminal_size(&sink, &mut last_size),
                 )?;
                 continue;
             }
@@ -636,6 +643,8 @@ fn proxy_stdin(
                     &input_policy,
                     "host-to-guest-stdin-eof",
                     output,
+                    &active,
+                    &mut || service_terminal_size(&sink, &mut last_size),
                 );
                 match input_policy.stdin_eof_action(stdin_is_tty) {
                     StdinEofAction::Detach => {
@@ -661,6 +670,8 @@ fn proxy_stdin(
                             &input_policy,
                             "host-to-guest-stdin-end-of-input",
                             vec![PTY_END_OF_INPUT_BYTE],
+                            &active,
+                            &mut || service_terminal_size(&sink, &mut last_size),
                         );
                     }
                     StdinEofAction::Nothing => {
@@ -683,6 +694,8 @@ fn proxy_stdin(
                 &input_policy,
                 "host-to-guest-stdin-detach",
                 output,
+                &active,
+                &mut || service_terminal_size(&sink, &mut last_size),
             )?;
             trace_event_from_env(
                 "host",
@@ -692,7 +705,36 @@ fn proxy_stdin(
             write_to_guest(&sink, Frame::Detach)?;
             return Ok(());
         }
-        write_host_input_data_to_guest(&sink, &input_policy, "host-to-guest-stdin", output)?;
+        write_host_input_data_to_guest(
+            &sink,
+            &input_policy,
+            "host-to-guest-stdin",
+            output,
+            &active,
+            &mut || service_terminal_size(&sink, &mut last_size),
+        )?;
+    }
+    Ok(())
+}
+
+/// Keep the terminal size served while a data frame waits for room in its lane.
+///
+/// Called from the proxy's send path, so a resize is produced even when input is
+/// backing up: control frames are unbounded and the writer drains them first.
+fn service_terminal_size(sink: &InputSink, last_size: &mut Option<TerminalSize>) -> Result<()> {
+    if let Some(size) = terminal_size_changed(last_size) {
+        trace_event_from_env(
+            "host",
+            "resize",
+            &format!(
+                "direction=host-to-guest-waiting rows={} cols={}",
+                size.rows, size.cols
+            ),
+        );
+        sink.control(Frame::Resize {
+            rows: size.rows,
+            cols: size.cols,
+        });
     }
     Ok(())
 }
@@ -702,13 +744,48 @@ fn write_host_input_data_to_guest(
     input_policy: &AttachInputPolicy,
     trace_label: &str,
     output: Vec<u8>,
+    active: &AtomicBool,
+    service: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let output = input_policy.filter_host_input(output);
     if output.is_empty() {
         return Ok(());
     }
     trace_data_from_env("host", trace_label, &output);
-    sink.data(Frame::Data(output))
+    send_data_waiting(sink, Frame::Data(output), active, service)
+}
+
+/// Send a data frame, serving `service` while the lane is full.
+///
+/// The data lane is bounded, so a stalled session parks this proxy. Without
+/// `service` the proxy is head-of-line blocked there: it cannot read its terminal
+/// size, so a resize is not merely late, it is never produced - measured in the
+/// pressure arm (the guest saw only the attach-time `Resize` while the pipe
+/// saturated). Control frames are unbounded, so the service routine can put one
+/// in front of the backlog while this frame waits for room.
+fn send_data_waiting(
+    sink: &InputSink,
+    frame: Frame,
+    active: &AtomicBool,
+    service: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut frame = Some(frame);
+    loop {
+        // A session that is ending must not wait here: this loop is what the
+        // teardown joins, so parking it past the stop flag would hang the exit
+        // exactly as the unbounded send once did.
+        if !active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match sink.data_try(frame.take().expect("frame while waiting"))? {
+            Ok(()) => return Ok(()),
+            Err(returned) => {
+                frame = Some(returned);
+                service()?;
+                std::thread::sleep(Duration::from_millis(INPUT_PUSH_RETRY_MS));
+            }
+        }
+    }
 }
 
 fn strip_focus_input(input: &[u8]) -> Vec<u8> {
@@ -790,15 +867,27 @@ impl InputSink {
         let _ = self.control.send(frame);
     }
 
-    fn data(&self, frame: Frame) -> Result<()> {
-        let depth = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
-        let high = self.high_water.load(Ordering::Relaxed);
-        if depth > high {
-            self.high_water.store(depth, Ordering::Relaxed);
+    /// Offer a data frame without waiting for room, giving it back when the lane
+    /// is full so the caller can serve something else meanwhile.
+    fn data_try(&self, frame: Frame) -> Result<std::result::Result<(), Frame>> {
+        self.queue_data(frame)
+    }
+
+    fn queue_data(&self, frame: Frame) -> Result<std::result::Result<(), Frame>> {
+        match self.data.try_send(frame) {
+            Ok(()) => {
+                let depth = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
+                let high = self.high_water.load(Ordering::Relaxed);
+                if depth > high {
+                    self.high_water.store(depth, Ordering::Relaxed);
+                }
+                Ok(Ok(()))
+            }
+            Err(mpsc::TrySendError::Full(frame)) => Ok(Err(frame)),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                bail!("attach input writer stopped")
+            }
         }
-        self.data
-            .send(frame)
-            .map_err(|_| anyhow!("attach input writer stopped"))
     }
 
     fn report(&self) {
@@ -2793,6 +2882,169 @@ mod outbound_tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_input_counters_report_the_pressure_a_stalled_session_applies() {
+        // The pressure arm (a payload that stops reading) turns these two numbers
+        // into a trace line at teardown. Drive the same counters deterministically
+        // here instead of through a VM: a writer that stalls, a producer that
+        // keeps offering input.
+        let (control_tx, control_rx) = mpsc::channel::<Frame>();
+        let (data_tx, data_rx) = mpsc::sync_channel::<Frame>(INPUT_DATA_QUEUE_DEPTH);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer = GatedWriter {
+            log: Arc::new(Mutex::new(Vec::new())),
+            gate: gate.clone(),
+            blocked_once: Arc::new(AtomicBool::new(true)),
+        };
+        let queued = Arc::new(AtomicUsize::new(0));
+        let high_water = Arc::new(AtomicUsize::new(0));
+        let blocked_micros = Arc::new(AtomicU64::new(0));
+        let (queued_w, high_w, blocked_w) =
+            (queued.clone(), high_water.clone(), blocked_micros.clone());
+        let thread = std::thread::spawn(move || {
+            let mut writer = writer;
+            drain_input_frames(
+                &control_rx,
+                &data_rx,
+                &mut writer,
+                &queued_w,
+                &high_w,
+                &blocked_w,
+            );
+        });
+
+        // Offer input until the lane refuses it: that is the producer parking.
+        let mut offered = 0;
+        let mut stopped = false;
+        while !stopped {
+            match data_tx.try_send(Frame::Data(b"pressure".to_vec())) {
+                Ok(()) => {
+                    queued.fetch_add(1, Ordering::Relaxed);
+                    offered += 1;
+                }
+                Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                    stopped = true;
+                }
+            }
+        }
+        assert!(stopped, "the bounded lane must eventually refuse input");
+        assert!(
+            offered + 1 >= INPUT_DATA_QUEUE_DEPTH,
+            "the lane accepted {offered} frames before parking the producer"
+        );
+
+        // Release the gate and drain: the writer's backlog is what the counters
+        // report, and the high-water mark is the depth the lane actually reached.
+        {
+            let (lock, cond) = &*gate;
+            *lock.lock().unwrap() = true;
+            cond.notify_all();
+        }
+        thread::sleep(Duration::from_millis(80));
+        drop(data_tx);
+        drop(control_tx);
+        let _ = thread.join();
+
+        // The writer holds one frame while it is parked, so the queue itself
+        // peaks one short of the lane's capacity: the two together are the bound.
+        let high = high_water.load(Ordering::Relaxed);
+        assert!(
+            high + 1 >= INPUT_DATA_QUEUE_DEPTH,
+            "the lane held {high} queued frames plus one in flight, expected \
+             the full depth of {INPUT_DATA_QUEUE_DEPTH}"
+        );
+    }
+
+    #[test]
+    fn a_parked_send_leaves_when_the_session_stops() {
+        // The teardown joins the stdin proxy, so a proxy parked on a full lane
+        // would hold the exit hostage - the same shape as the unbounded send
+        // that waited for the terminal to close.
+        let (control, _control_rx) = mpsc::channel();
+        let (data_tx, _data_rx) = mpsc::sync_channel::<Frame>(1);
+        let sink = InputSink {
+            control,
+            data: data_tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            high_water: Arc::new(AtomicUsize::new(0)),
+            blocked_micros: Arc::new(AtomicU64::new(0)),
+        };
+        sink.data_try(Frame::Data(b"fills the lane".to_vec()))
+            .expect("fill the lane")
+            .expect("the lane had room");
+
+        let active = AtomicBool::new(true);
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                send_data_waiting(
+                    &sink,
+                    Frame::Data(b"never delivered".to_vec()),
+                    &active,
+                    &mut || Ok(()),
+                )
+                .expect("a stopped session must not fail the send");
+                let _ = done_tx.send(());
+            });
+            thread::sleep(Duration::from_millis(50));
+            active.store(false, Ordering::Release);
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("the parked send must leave once the session stops")
+        });
+    }
+
+    #[test]
+    fn a_full_data_lane_still_serves_the_send_path() {
+        // The proxy parks while its data lane is full. Without running the
+        // service routine there, a resize is not merely late - it is never
+        // produced, which is what the pressure arm measured (the guest saw only
+        // the attach-time resize while the pipe saturated).
+        let (control, _control_rx) = mpsc::channel();
+        let (data_tx, data_rx) = mpsc::sync_channel::<Frame>(1);
+        let sink = InputSink {
+            control,
+            data: data_tx,
+            queued: Arc::new(AtomicUsize::new(0)),
+            high_water: Arc::new(AtomicUsize::new(0)),
+            blocked_micros: Arc::new(AtomicU64::new(0)),
+        };
+        sink.data_try(Frame::Data(b"fills the lane".to_vec()))
+            .expect("fill the lane")
+            .expect("the lane had room");
+
+        let serviced = Arc::new(AtomicUsize::new(0));
+        let counter = serviced.clone();
+        thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                let active = AtomicBool::new(true);
+                send_data_waiting(
+                    &sink,
+                    Frame::Data(b"parked frame".to_vec()),
+                    &active,
+                    &mut || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
+            });
+            // Wait for the parked send to service at least twice, then make room.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while serviced.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                serviced.load(Ordering::Relaxed) >= 2,
+                "the send path must service while its lane is full"
+            );
+            data_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the lane's frame");
+            parked.join().expect("parked send completes")
+        })
+        .expect("the crowded lane still accepts the frame");
     }
 
     #[test]

@@ -975,6 +975,10 @@ fn serve_attached_client_over_port(
     let reader =
         AttachedPtyReader::spawn(duplicate_file(master)?, chunk_sender, reader_stats.clone())?;
     let mut pty_writer = duplicate_file(master)?;
+    // Input the PTY would not take yet. Holding it here (instead of waiting for
+    // POLLOUT inside the write) keeps the pump's own loop turning: output keeps
+    // flowing and a payload that exits is still reaped and reported.
+    let mut pending_pty_input: Vec<u8> = Vec::new();
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
     let mut frames: Vec<Frame> = Vec::new();
@@ -993,7 +997,12 @@ fn serve_attached_client_over_port(
             match frame {
                 Frame::Data(data) => {
                     trace_data_from_env("guest", "host-to-guest-pty-input", &data);
-                    write_all_retrying_would_block(&mut pty_writer, &data)?;
+                    if pending_pty_input.is_empty() {
+                        pending_pty_input = write_pty_input_available(&mut pty_writer, &data)?;
+                    } else {
+                        // Order matters: a queued remainder goes first.
+                        pending_pty_input.extend_from_slice(&data);
+                    }
                 }
                 Frame::Resize { rows, cols } => {
                     trace_event_from_env(
@@ -1104,12 +1113,24 @@ fn serve_attached_client_over_port(
             );
         }
 
-        let mut fds = [libc::pollfd {
+        if !pending_pty_input.is_empty() {
+            pending_pty_input = write_pty_input_available(&mut pty_writer, &pending_pty_input)?;
+        }
+
+        let mut fds = vec![libc::pollfd {
             fd: port.as_raw_fd(),
             events: port.poll_events(),
             revents: 0,
         }];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, POLL_TIMEOUT_MS) };
+        if !pending_pty_input.is_empty() {
+            fds.push(libc::pollfd {
+                fd: pty_writer.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            });
+        }
+        let rc =
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1871,6 +1892,28 @@ fn write_all_retrying_would_block(file: &mut File, mut data: &[u8]) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Write as much of `data` as the PTY accepts, without waiting.
+///
+/// Returns the bytes it could not hand over. The pump must never park here: a
+/// payload that stops reading (a busy program, a full canonical buffer) would
+/// otherwise wedge the whole session - no output forwarding, no `reap_child`, not
+/// even the exit report - which is exactly what the pressure arm measured (the
+/// host sent 45 input frames, the guest took 4, and the payload's exit was never
+/// reported). The unwritten remainder is retried from the poll loop on POLLOUT.
+fn write_pty_input_available(file: &mut File, data: &[u8]) -> Result<Vec<u8>> {
+    let mut written = 0;
+    while written < data.len() {
+        match file.write(&data[written..]) {
+            Ok(0) => bail!("failed to write PTY input: zero-length write"),
+            Ok(n) => written += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err).context("failed to write PTY input"),
+        }
+    }
+    Ok(data[written..].to_vec())
 }
 
 fn drain_detached_pty_output(master_fd: RawFd, terminal_state: &mut TerminalState) -> Result<()> {
@@ -3461,6 +3504,34 @@ mod tests {
             "no second greeting may follow a stray detach"
         );
         let _ = pty.master.as_raw_fd();
+    }
+
+    #[test]
+    fn unwritten_pty_input_is_handed_back_instead_of_parking_the_pump() {
+        // A payload that stops reading fills the PTY. Parking on POLLOUT here
+        // would stop the pump serving anything else - output, reaping, the exit
+        // report - so the remainder comes back to the caller instead.
+        let pty = Pty::open().expect("pty");
+        let mut writer = duplicate_file(&pty.master).expect("writer");
+        set_nonblocking(writer.as_raw_fd(), true).expect("nonblocking");
+
+        // Nothing is reading the slave, so the master's buffer fills.
+        let payload = vec![b'x'; 1 << 20];
+        let mut accepted = 0usize;
+        let mut left = Vec::new();
+        for _ in 0..64 {
+            left = write_pty_input_available(&mut writer, &payload[accepted..]).expect("write");
+            let written = payload.len() - accepted - left.len();
+            if written == 0 {
+                break;
+            }
+            accepted += written;
+        }
+        assert!(accepted > 0, "the PTY accepts at least some input");
+        assert!(
+            !left.is_empty(),
+            "a full PTY must hand the remainder back rather than block"
+        );
     }
 
     #[test]
