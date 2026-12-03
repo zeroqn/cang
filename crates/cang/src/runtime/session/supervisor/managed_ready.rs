@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::launch::config::{ExecConfig, ManagedSessionConfig};
 use crate::runtime::session::managed_attach_socket::LINUX_UNIX_SOCKET_PATH_LIMIT;
-use crate::runtime::session::pty_console_port;
 use crate::runtime::session::supervisor::identity::{
     FilesystemIdentityScope, RealFilesystemIdentityScope,
 };
@@ -125,20 +124,16 @@ fn status_is_ready(body: &str) -> bool {
     body.lines().any(|line| line.trim() == "state=ready")
 }
 
-/// Whether this launch serves the PTY over a virtio-console port (the arm's
-/// host-side selector, forwarded to the helper by `helper_env`).
-fn console_port_arm_active() -> bool {
-    pty_console_port::arm_active()
-}
 pub(crate) fn wait_for_managed_attach_socket(
     managed: &ManagedSessionConfig,
     exec: Option<&ExecConfig>,
+    pty_on_console: bool,
     worker: &mut VmWorkerGuard,
 ) -> Result<()> {
     wait_for_managed_attach_socket_with(
         managed,
         exec,
-        ReadyOptions::from_env()?,
+        ReadyOptions::from_env(pty_on_console)?,
         &RealSocketOps,
         &RealFilesystemIdentityScope,
         &RealHandshakeProbe,
@@ -188,11 +183,11 @@ struct ReadyOptions {
 }
 
 impl ReadyOptions {
-    fn from_env() -> Result<Self> {
+    fn from_env(pty_on_console: bool) -> Result<Self> {
         Ok(Self {
             timeout: managed_attach_ready_timeout()?,
             poll: READY_POLL,
-            console_port_arm: console_port_arm_active(),
+            console_port_arm: pty_on_console,
         })
     }
 }

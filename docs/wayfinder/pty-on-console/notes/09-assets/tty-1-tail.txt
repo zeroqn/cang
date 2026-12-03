@@ -1,0 +1,7 @@
+Script started on 2026-12-03 11:12:16+08:00 [COMMAND="stty rows 40 cols 120; exec ./result/bin/cang --root --log-level debug --guest-init /home/dev/cang/cang/result-musl/bin/cang-guest-init -- bash -l" <not executed on terminal>]
+stty size
+echo INTERACTIVE-OK
+exit
+cang: workspace '/home/dev/cang/cang' already has a running cang task: task 'cang-1515977-1796267229350895957' (handle cang-1515977, pid 1516140, status running); wait for it to finish, run 'cang attach' to join it, or run 'cang kill <handle>' before launching again
+
+Script done on 2026-12-03 11:12:18+08:00 [COMMAND_EXIT_CODE="1"]

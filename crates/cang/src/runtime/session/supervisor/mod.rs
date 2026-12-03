@@ -53,7 +53,7 @@ pub(crate) enum InitialAttach {
 }
 
 impl InitialAttach {
-    fn attaches(self) -> bool {
+    pub(crate) fn attaches(self) -> bool {
         !matches!(self, Self::Skip)
     }
 

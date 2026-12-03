@@ -814,8 +814,12 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                 ) {
                                     env.push(pair);
                                 }
-                                if let Some(pair) =
-                                    pty_console_port::guest_env_pair_from_process_env()
+                                // Only a launch that attaches a terminal has a pump to announce:
+                                // a workspace server attaches nothing, and its readiness is
+                                // the guest's own vsock attach socket.
+                                if initial_attach.attaches()
+                                    && let Some(pair) =
+                                        pty_console_port::guest_env_pair_from_process_env()
                                 {
                                     env.push(pair);
                                 }
