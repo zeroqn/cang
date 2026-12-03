@@ -449,17 +449,19 @@ fn attach_stream_after_hello(
     let stdin_sink = writer.clone();
     let stdin_active = active.clone();
     let stdin_input_policy = input_policy.clone();
-    let stdin_thread =
-        thread::spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy));
+    let stdin_thread = thread::Builder::new()
+        .name("cang-stdin".into())
+        .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy))
+        .expect("spawn stdin proxy");
 
     let outcome = proxy_remote(stream, &input_policy, exit_observer);
+    tracing::debug!("attach teardown: remote loop done");
     if let Some(raw) = raw.as_mut() {
         raw.restore_now();
     }
-    let _ = stdin_thread.join();
-    writer.report();
-    drop(writer);
-    let _ = writer_thread.join();
+    tracing::debug!("attach teardown: terminal restored");
+    stop_attach_inputs(&active, stdin_thread, writer, writer_thread);
+    tracing::debug!("attach teardown: inputs stopped");
     outcome
 }
 
@@ -488,8 +490,10 @@ fn attach_stream_after_hello_daemon_with_tty_check(
     let stdin_sink = writer.clone();
     let stdin_active = active.clone();
     let stdin_input_policy = input_policy.clone();
-    let stdin_thread =
-        thread::spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy));
+    let stdin_thread = thread::Builder::new()
+        .name("cang-stdin".into())
+        .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy))
+        .expect("spawn stdin proxy");
 
     let mut stdout = std::io::stdout().lock();
     let outcome = proxy_remote_until_daemon_idle(
@@ -504,11 +508,7 @@ fn attach_stream_after_hello_daemon_with_tty_check(
     if let Some(raw) = raw.as_mut() {
         raw.restore_now();
     }
-    active.store(false, Ordering::Release);
-    let _ = stdin_thread.join();
-    writer.report();
-    drop(writer);
-    let _ = writer_thread.join();
+    stop_attach_inputs(&active, stdin_thread, writer, writer_thread);
     outcome
 }
 
@@ -553,6 +553,28 @@ where
     }
     trace_event_from_env("host", "attach", "direction=host-to-guest");
     write_frame(writer, &Frame::Attach)
+}
+
+/// Stop the reader's input side: the stdin proxy first, then the writer.
+///
+/// The proxy parks in `poll` for one tick at a time and only leaves its loop
+/// when the shared flag says stop. Joining it without setting that flag blocks
+/// until the *terminal* closes, which is what a finished session used to look
+/// like: the guest had exited, `logout` had been printed, and the CLI sat in
+/// `futex_do_wait` on the join for as long as the caller's terminal stayed
+/// open (measured: 57 s to 6 min). Both entry points call this so the flag
+/// cannot be forgotten on one of them again.
+fn stop_attach_inputs(
+    active: &AtomicBool,
+    stdin_thread: thread::JoinHandle<Result<()>>,
+    writer: InputSink,
+    writer_thread: thread::JoinHandle<()>,
+) {
+    active.store(false, Ordering::Release);
+    let _ = stdin_thread.join();
+    writer.report();
+    drop(writer);
+    let _ = writer_thread.join();
 }
 
 fn proxy_stdin(
@@ -731,16 +753,19 @@ impl InputSink {
         let writer_high_water = high_water.clone();
         let writer_blocked = blocked_micros.clone();
         let mut writer = stream;
-        let handle = thread::spawn(move || {
-            drain_input_frames(
-                &control_rx,
-                &data_rx,
-                &mut writer,
-                &writer_queued,
-                &writer_high_water,
-                &writer_blocked,
-            );
-        });
+        let handle = thread::Builder::new()
+            .name("cang-out".into())
+            .spawn(move || {
+                drain_input_frames(
+                    &control_rx,
+                    &data_rx,
+                    &mut writer,
+                    &writer_queued,
+                    &writer_high_water,
+                    &writer_blocked,
+                );
+            })
+            .expect("spawn input writer");
         Ok((
             Self {
                 control: control_tx,
@@ -1969,6 +1994,36 @@ mod tests {
             file.as_raw_fd(),
             file.as_raw_fd()
         ));
+    }
+
+    #[test]
+    fn stopping_the_attach_inputs_does_not_wait_for_the_terminal_to_close() {
+        // The proxy parks in `poll` until the flag says stop; without that flag
+        // the join waits for the terminal itself to close, which is how a
+        // finished session kept the CLI alive for minutes.
+        let active = Arc::new(AtomicBool::new(true));
+        let proxy_flag = active.clone();
+        let stdin_thread = thread::Builder::new()
+            .name("test-stdin".into())
+            .spawn(move || {
+                while proxy_flag.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok(())
+            })
+            .expect("spawn proxy stand-in");
+        let (stream, _peer) = UnixStream::pair().expect("pair");
+        let (writer, writer_thread) = InputSink::spawn(stream).expect("input sink");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let teardown_flag = active.clone();
+        thread::spawn(move || {
+            stop_attach_inputs(&teardown_flag, stdin_thread, writer, writer_thread);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("teardown of the input side must not wait for the terminal to close");
     }
 
     #[test]

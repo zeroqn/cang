@@ -1,42 +1,95 @@
-# 10 - teardown: the CLI lingers ~57 s after the guest's logout
+# 10 - Teardown delay: the CLI waited for the terminal to close
 
-Measured 2026-12-03 on `main` (0.29.0 + the `/dev/null` console experiment, since
-reverted). Arm: `script` gives the CLI a 40x120 pty, keys reach the guest, the
-payload exits.
+Status: **root cause found and fixed** (2026-12-03). What follows is the trail, kept
+because the symptom was misleading and the instruments that found it are reusable.
 
-## The numbers
+## The symptom
 
-| read-out | value |
-|---|---|
-| guest transcript | `40 120`, `INTERACTIVE-OK`, `logout` (run `tty-1`) |
-| the CLI's exit code | **0** |
-| delay between the guest's `logout` and the CLI exiting | **~57 s** |
-| the CLI's state while it waits | `wchan=futex_do_wait` (a thread join, not a socket read) |
-| a wrapper that waits for pty EOF (`script`) | never satisfied -> its own timeout fires (`script_exit=124`) even though `cang` returned 0 |
+After the guest's `logout`, `cang` printed everything, exited 0 - and only minutes
+later. Measured delays on the same arm: **57 s, 235 s, ~6 min**. The CLI's main
+thread sat in `futex_do_wait` while its child (`unshare`, the helper) was already a
+zombie. A wrapper waiting for pty EOF (`script`) therefore ran to *its* timeout.
 
-So the symptom is **not** a lingering fd and **not** the console device: while the
-CLI is waiting its main thread is parked on a futex, and it does eventually exit on
-its own with status 0. The wrapper's complaint is a consequence - `script` waits for
-the pty to close, which happens only when the CLI finally returns.
+## What it was not
 
-One earlier sample (before any of this) sat in `unix_stream_read_generic` instead;
-that run had lost its keystrokes (fed before the prompt existed), so the session was
-genuinely still open. Two different states, and only the futex one is a defect.
+- **Not a lingering fd.** Pointing the console device's stdio at `/dev/null` on the
+  port arm changed the delay not at all (that hunk was reverted: it altered what
+  guest userspace sees on `krun-stdin/out/err` with no evidence of benefit).
+- **Not the relay or the console port.** A/B on the transport: `CANG_PTY_TRANSPORT=vsock`
+  and the console default were both slow - so the defect was in the shared attach
+  teardown, not in the transport this map added.
+- **Not a socket read.** `read()` parks as `unix_stream_read_generic`; the thread was
+  in `futex_do_wait`, i.e. a thread join or a lock.
 
-## What was ruled out
+## What found it
 
-- The default console device's stdio (fds 0/1/2 = the caller's tty) was replaced
-  with `/dev/null` for the port arm and **the delay did not change** - reverted,
-  because it changes what guest userspace sees on `krun-stdin/out/err` with no
-  evidence of benefit.
-- An unused `cang` process holding the pty is not the cause: the pty is held by
-  `script` and the CLI, and the CLI does exit.
+1. **Thread names.** `ptrace` is refused on this host (`ptrace_scope=1`) and
+   `/proc/<tid>/syscall` and `/proc/<tid>/stack` are both unreadable here, so the
+   threads were given names at spawn (`cang-stdin`, `cang-out`, `cang-attach-out`).
+   The snapshot at exit+12 s then read:
+   ```
+   <pid>      cang        futex_do_wait          <- main, joining
+   <tid>      cang-out    futex_do_wait          <- input writer, parked on its channel
+   <tid>      cang-stdin  poll_schedule_timeout  <- the stdin proxy, still looping
+   unshare    Zs          -                      <- helper already exited, unreaped
+   ```
+   The stdin proxy looping is the tell: it only leaves its loop when the shared
+   `active` flag says stop, so main had not set it.
+2. **Breadcrumbs.** `tracing::debug!` at each teardown step showed the log stopping
+   immediately after `terminal restored` and never reaching `stdin thread joined`.
 
-## Next probe (not done)
+## The defect
 
-The futex means a join or a condvar in the CLI's own teardown - the input writer
-thread is the likely one (`attach_stream_after_hello` joins `stdin_thread`, then the
-`InputSink` writer). Either the stdin thread is parked in a bounded `data` send
-whose writer is itself parked, or the join is racing a poll timeout. A
-`/proc/<pid>/stack` (root) or an stderr trace around the two joins would name it in
-one run.
+`attach_stream_after_hello` (the plain attach path, used by every `cang work` /
+`--root` launch):
+
+```rust
+let active = Arc::new(AtomicBool::new(true));
+let stdin_active = active.clone();
+// ... spawn proxy_stdin ...
+let outcome = proxy_remote(stream, &input_policy, exit_observer);
+if let Some(raw) = raw.as_mut() { raw.restore_now(); }
+let _ = stdin_thread.join();      // <-- `active` was never set false
+```
+
+`proxy_stdin` loops `while active.load(Acquire)`, polling stdin for one tick
+(`ATTACH_IO_POLL_MS` = 100 ms) at a time. With the flag still true the join waits
+for the proxy's loop to end, which happens only on real stdin EOF - and stdin EOF
+only arrives when the terminal closes, which is exactly what an attached terminal
+does *after* the CLI exits. Whatever broke the cycle eventually (the wrapper, a
+`^D`, `script` giving up) was never a number the code chose, which is why the delay
+looked random.
+
+`attach_stream_after_hello_daemon` had the line; the plain path did not.
+
+## The fix
+
+Both paths now call one function, so the flag cannot be forgotten on one of them:
+
+```rust
+fn stop_attach_inputs(active, stdin_thread, writer, writer_thread) {
+    active.store(false, Ordering::Release);
+    let _ = stdin_thread.join();
+    writer.report();
+    drop(writer);
+    let _ = writer_thread.join();
+}
+```
+
+Pinned by `stopping_the_attach_inputs_does_not_wait_for_the_terminal_to_close`,
+which drives a proxy stand-in that loops on the flag and asserts the teardown
+finishes inside 2 s (with the store removed, it hangs to the timeout).
+
+## Measured after the fix
+
+| arm | before | after |
+|---|---|---|
+| console (default), tty 40x120, `exit` at 25 s | 235 s | **0 s** |
+| `CANG_PTY_TRANSPORT=vsock`, same arm | (not reached) | **0 s** |
+
+Gates: `cang` 862 tests, clippy `-D warnings`, fmt clean, live smoke 5/5.
+
+## What is still open
+
+The *thread-snapshot* arm that measured this is in `/tmp`, not the repo: making it a
+script under `scripts/` would give the next teardown bug the same 30-second answer.
