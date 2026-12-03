@@ -240,7 +240,15 @@ pub(crate) fn attach_to_task(
             record.task_id
         )
     })?;
-    let outcome = attach_to_socket(&managed.attach_socket, force)?;
+    // A session serving its terminal over the console port publishes a socket
+    // this caller can reach; the record's `attach_socket` is the guest vsock
+    // attach port, which has no listener on that path (and is owned by the guest
+    // uid, so dialling it fails with EACCES).
+    let socket = managed
+        .pty_socket
+        .as_deref()
+        .unwrap_or(&managed.attach_socket);
+    let outcome = attach_to_socket(socket, force)?;
     Ok(outcome.message())
 }
 

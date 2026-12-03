@@ -258,21 +258,35 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                 );
                             }
                             Preamble::Attach => {
-                                if client.is_some() {
-                                    // The previous client left but its hangup had not
-                                    // been processed yet: its queued output is stale.
-                                    to_client.clear();
-                                }
                                 // Whatever the port already produced stays queued for
-                                // this client: the pump greets with `Hello` before any
-                                // client can attach, and dropping that greeting would
-                                // leave the client waiting for a frame that was thrown
-                                // away.
+                                // this client. That is load-bearing: an idle pump parks
+                                // its `Hello` in the port precisely so the next client
+                                // is greeted without having to wake it, and clearing
+                                // here discarded that greeting - a second `cang attach`
+                                // then waited for a frame nothing would send.
                                 client = Some(stream);
                                 tracing::debug!("cang-pty-port-relay: client attached");
                             }
                             Preamble::Force => {
+                                // The client being replaced leaves no detach behind
+                                // (it is dropped, not closed), and the pump is
+                                // mid-session: it would keep serving the client that
+                                // is gone and never greet the new one. Telling the
+                                // pump the session ended is what returns it to idle,
+                                // where it parks a fresh greeting for this client.
+                                // Queued output belonged to the client that left.
                                 to_client.clear();
+                                let mut detach = Vec::new();
+                                if let Err(err) = cang_attach_protocol::write_frame(
+                                    &mut detach,
+                                    &cang_attach_protocol::Frame::Detach,
+                                ) {
+                                    tracing::debug!(
+                                        "cang-pty-port-relay: could not encode the detach: {err}"
+                                    );
+                                } else {
+                                    to_port.extend_from_slice(&detach);
+                                }
                                 client = Some(stream);
                                 tracing::debug!(
                                     "cang-pty-port-relay: client took the port (force)"
@@ -558,6 +572,14 @@ mod tests {
         assert_eq!(read_exact_from(&mut guest_reads, 2), b"aa");
 
         let mut second = connect_with_preamble(&socket, RELAY_PREAMBLE_FORCE);
+        // Taking over a client that was dropped has to tell the pump its session
+        // ended, or the pump keeps serving the client that is gone and never
+        // greets this one.
+        assert_eq!(
+            cang_attach_protocol::read_frame(&mut guest_reads).expect("detach frame"),
+            Some(cang_attach_protocol::Frame::Detach),
+            "the pump is told the replaced client's session ended"
+        );
         std::io::Write::write_all(&mut second, b"takeover").expect("second write");
         assert_eq!(read_exact_from(&mut guest_reads, 8), b"takeover");
         std::io::Write::write_all(&mut guest_writes, b"hello-2").expect("guest write");

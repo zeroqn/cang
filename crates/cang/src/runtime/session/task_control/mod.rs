@@ -30,6 +30,10 @@ pub(crate) struct ExecTaskSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedTaskSpec {
     pub(crate) attach_socket: PathBuf,
+    /// The socket an attaching client can actually reach when the session serves
+    /// its terminal over the console port instead of the guest vsock attach port
+    /// (`None` on the vsock path, where `attach_socket` is the socket to dial).
+    pub(crate) pty_socket: Option<PathBuf>,
     pub(crate) guest_port: u32,
     pub(crate) protocol_version: u16,
 }
@@ -84,6 +88,7 @@ pub(crate) struct ExecTaskRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManagedTaskRecord {
     pub(crate) attach_socket: PathBuf,
+    pub(crate) pty_socket: Option<PathBuf>,
     pub(crate) guest_port: u32,
     pub(crate) protocol_version: u16,
 }
@@ -133,6 +138,7 @@ impl ActiveTaskRecord {
             }),
             managed: spec.managed.map(|managed| ManagedTaskRecord {
                 attach_socket: managed.attach_socket,
+                pty_socket: managed.pty_socket,
                 guest_port: managed.guest_port,
                 protocol_version: managed.protocol_version,
             }),
@@ -873,6 +879,13 @@ fn encode_record(record: &ActiveTaskRecord) -> String {
             "managed_attach_socket",
             &managed.attach_socket.display().to_string(),
         );
+        if let Some(pty_socket) = &managed.pty_socket {
+            push_kv(
+                &mut output,
+                "managed_pty_socket",
+                &pty_socket.display().to_string(),
+            );
+        }
         push_kv(
             &mut output,
             "managed_guest_port",
@@ -965,6 +978,9 @@ fn parse_managed_record(
     }
     Ok(Some(ManagedTaskRecord {
         attach_socket: PathBuf::from(required(map, "managed_attach_socket")?),
+        // Absent on records written before the console port became the default
+        // transport, and on every vsock-path session.
+        pty_socket: map.get("managed_pty_socket").map(PathBuf::from),
         guest_port: parse_required(map, "managed_guest_port")?,
         protocol_version: parse_required(map, "managed_protocol_version")?,
     }))
@@ -1206,12 +1222,75 @@ mod tests {
     }
 
     #[test]
+    fn attach_dials_the_console_port_socket_when_the_record_names_one() {
+        // A session on the console-port arm publishes `pty-port.sock`; the
+        // record's `attach_socket` is the guest vsock attach port, which has no
+        // listener on that path (and is owned by the guest uid, so dialling it
+        // fails with EACCES). `cang attach` must therefore prefer the recorded
+        // relay socket - the live symptom was exactly that EACCES.
+        let dir = tempfile::tempdir().unwrap();
+        let task_dir = dir.path().join("workspace-a/tasks/task-a");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        let relay_socket = task_dir.join("pty-port.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&relay_socket).unwrap();
+
+        let mut original = record("task-a", task_dir.clone());
+        original.managed = Some(ManagedTaskRecord {
+            // Deliberately not bound: dialling it would fail.
+            attach_socket: task_dir.join("guest-vsock-attach.sock"),
+            pty_socket: Some(relay_socket),
+            guest_port: 1025,
+            protocol_version: 1,
+        });
+        write_active_task_record(&original).expect("write record");
+
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut client, _) = listener
+                .accept()
+                .expect("the CLI must dial the relay socket");
+            // `pty-port.sock` is the relay's name, so the client announces itself
+            // with the one-byte preamble before the handshake.
+            let mut preamble = [0u8; 1];
+            client.read_exact(&mut preamble).expect("preamble");
+            assert_eq!(preamble[0], b'A');
+            cang_attach_protocol::write_frame(
+                &mut client,
+                &cang_attach_protocol::Frame::Hello {
+                    version: cang_attach_protocol::PROTOCOL_VERSION,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                cang_attach_protocol::read_frame(&mut client).unwrap(),
+                Some(cang_attach_protocol::Frame::Attach)
+            );
+            cang_attach_protocol::write_frame(
+                &mut client,
+                &cang_attach_protocol::Frame::Exit { code: 0 },
+            )
+            .unwrap();
+        });
+
+        let outcome = crate::runtime::session::attach::attach_to_task(
+            dir.path(),
+            "task-a",
+            &StaticInspector::new(vec![ActiveTaskStatus::Running]),
+            false,
+        )
+        .expect("attach through the relay socket");
+        assert!(outcome.contains("0"), "unexpected outcome: {outcome}");
+        server.join().unwrap();
+    }
+
+    #[test]
     fn active_record_round_trips_external_managed_attach_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
         let task_dir = dir.path().join("workspace-a/tasks/task-a");
         let mut original = record("task-a", task_dir.clone());
         original.managed = Some(ManagedTaskRecord {
             attach_socket: PathBuf::from("/tmp/cang-1000/a-0123456789abcdef.sock"),
+            pty_socket: Some(PathBuf::from("/tasks/task-a/pty-port.sock")),
             guest_port: 1025,
             protocol_version: 1,
         });

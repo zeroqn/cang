@@ -740,6 +740,7 @@ fn run_console_port_session(
         &mut terminal_state,
         attach_profile,
         modes.pty_forwarding,
+        false,
     )? {
         ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
         _ => run_port_event_loop(
@@ -788,6 +789,11 @@ fn run_port_event_loop(
 ) -> Result<()> {
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
+    // The session that just ended left no greeting behind: park one, so a client
+    // that arrives later is greeted without having to wake the pump first (the
+    // worker relay strips its preamble, so it has nothing else to say yet).
+    let mut greeting_pending = true;
+    queue_greeting(&mut port)?;
     loop {
         if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
             fdwatch::record_and_warn(&tick);
@@ -827,9 +833,16 @@ fn run_port_event_loop(
                 &mut terminal_state,
                 attach_profile,
                 pty_forwarding_mode,
+                greeting_pending,
             )?;
             match result {
-                ClientResult::Detached => continue,
+                ClientResult::Detached => {
+                    // The session consumed the greeting; park a fresh one for
+                    // whoever attaches next, then keep the payload running.
+                    queue_greeting(&mut port)?;
+                    greeting_pending = true;
+                    continue;
+                }
                 ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
                 ClientResult::Takeover(_) => {
                     unreachable!("the console port has no takeover path")
@@ -842,11 +855,15 @@ fn run_port_event_loop(
 /// The control-port's post-start handshake: greet the host with `Hello` and wait
 /// for its `Attach`, the way the vsock session does. A `Resize` before `Attach`
 /// is applied and the wait continues; `Detach` or a closed host ends it.
-fn port_post_start_handshake(
-    master: &File,
-    port: &mut PortTransport,
-    terminal_state: &mut TerminalState,
-) -> Result<bool> {
+/// Leave the pump's greeting in the port's outbound stream.
+///
+/// This is the only thing that tells a client the pump is alive, and the pump can
+/// only greet when it is *entered* - which happens when the port has readable
+/// data. A client that arrives after a detach has nothing to say yet (the worker
+/// relay strips its preamble), so the pump keeps a greeting parked in the port
+/// while it is idle: without it, a second `cang attach` to the same task waited
+/// for a `Hello` that the pump had no reason to send.
+fn queue_greeting(port: &mut PortTransport) -> Result<()> {
     port.queue_frame(&Frame::Hello {
         version: PROTOCOL_VERSION,
     })?;
@@ -862,6 +879,18 @@ fn port_post_start_handshake(
         );
     }
     trace_event_from_env("guest", "hello", "direction=guest-to-host-port");
+    Ok(())
+}
+
+fn port_post_start_handshake(
+    master: &File,
+    port: &mut PortTransport,
+    terminal_state: &mut TerminalState,
+    greeting_pending: bool,
+) -> Result<bool> {
+    if !greeting_pending {
+        queue_greeting(port)?;
+    }
     let mut frames: Vec<Frame> = Vec::new();
     loop {
         frames.clear();
@@ -921,8 +950,9 @@ fn serve_attached_client_over_port(
     terminal_state: &mut TerminalState,
     attach_profile: bool,
     pty_forwarding_mode: PtyForwardingMode,
+    greeting_pending: bool,
 ) -> Result<ClientResult> {
-    if !port_post_start_handshake(master, port, terminal_state)? {
+    if !port_post_start_handshake(master, port, terminal_state, greeting_pending)? {
         // The host went away before it attached: nothing to serve.
         return Ok(ClientResult::Detached);
     }
@@ -3374,6 +3404,48 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_pump_keeps_a_greeting_parked_for_the_next_client() {
+        // After a detach the pump is idle and the next client says nothing yet
+        // (the worker relay strips its preamble), so the greeting has to be
+        // already in the port - otherwise `cang attach` waits for a `Hello` the
+        // pump has no reason to send, which is what a second attach used to see.
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        // SAFETY: the stream is consumed, so its descriptor has one owner.
+        let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
+        let mut port = crate::guest_init::runtime::pty_port::PortTransport::from_file(port_file)
+            .expect("transport");
+        let pty = Pty::open().expect("pty");
+        let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
+
+        let mut peer = peer;
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        queue_greeting(&mut port).expect("greeting");
+        // The greeting travels guest-to-host, so the client side receives it -
+        // exactly one frame, read with a deadline so a regression fails instead
+        // of parking the test on a live socket.
+        let hello = cang_attach_protocol::read_frame(&mut peer).expect("read greeting");
+        assert!(
+            matches!(
+                hello,
+                Some(Frame::Hello { version }) if version == PROTOCOL_VERSION
+            ),
+            "the idle pump must park a greeting, got {hello:?}"
+        );
+
+        // With the greeting pending, a handshake must not greet again: it reads
+        // the client's `Attach` and starts serving straight away.
+        let mut encoded = Vec::new();
+        cang_attach_protocol::write_frame(&mut encoded, &Frame::Attach).expect("attach");
+        std::io::Write::write_all(&mut peer, &encoded).expect("write attach");
+        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state, true)
+            .expect("handshake");
+        assert!(attached, "a pending greeting must not block the handshake");
+        let _ = pty.master.as_raw_fd();
+    }
+
+    #[test]
     fn a_resize_before_attach_reaches_the_pty_and_the_session_starts_attached() {
         // Ticket 04: the CLI writes its terminal's size immediately before
         // `Attach`, so the pump must apply that `Resize` - not just remember it -
@@ -3400,8 +3472,9 @@ mod tests {
         cang_attach_protocol::write_frame(&mut encoded, &Frame::Attach).expect("attach");
         std::io::Write::write_all(&mut peer, &encoded).expect("write frames");
 
-        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state)
-            .expect("handshake");
+        let attached =
+            port_post_start_handshake(&pty.master, &mut port, &mut terminal_state, false)
+                .expect("handshake");
         assert!(attached, "Attach starts the session");
         assert_eq!(
             terminal_state.size().cols,

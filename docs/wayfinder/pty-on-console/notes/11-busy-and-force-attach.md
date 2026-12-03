@@ -53,3 +53,81 @@ own attach announces itself and the guest's `Hello` still arrives.
 exercised by the smoke; it needs a task launched with `--daemon` and two attach
 clients. The mechanism is the same code path the tests drive, but that live pair is
 still owed.
+
+
+## Live, 2026-12-03: three defects between "tests pass" and "it works"
+
+The policy was unit-tested before any live run. Driving it for real - a `--daemon`
+task, client A holding the session, B refused, C taking over with `--force` - found
+three defects that no unit test could see.
+
+**1. `cang attach` to a daemon task could never work (EACCES).** The active-task
+record carried only the managed attach socket, which on the console-port arm is the
+guest's vsock port: no listener there, and owned by the guest uid, so the CLI died
+`failed to connect ... a-<hash>.sock: Permission denied`. The record now carries
+`managed_pty_socket` (written only when the port arm is active) and `attach_to_task`
+prefers it. Pinned by `attach_dials_the_console_port_socket_when_the_record_names_one`,
+whose vsock path is deliberately unbound.
+
+**2. A client attaching after a detach waited for a `Hello` that never came.** The
+pump greets when it is *entered*, and a later client says nothing yet - the worker
+relay strips its one-byte preamble - so nothing woke the pump. Two halves:
+the pump now parks a greeting while it is idle (`queue_greeting` in
+`run_port_event_loop`, re-parked after every `Detached`), and the relay no longer
+cleared that greeting: its attach path used to drop queued bytes whenever a new
+client replaced one that had gone. Pinned by
+`an_idle_pump_keeps_a_greeting_parked_for_the_next_client` and by the relay's
+`what_the_port_produced_before_a_client_attached_is_not_dropped`.
+
+**3. `--force` left the taken-over client with a dead session.** A forced-out client
+leaves no `Detach` behind (it is dropped, not closed), so the pump kept serving the
+client that was gone and never greeted the new one. The relay now sends the pump a
+protocol `Detach` when it takes a port over, which is the pump's own "the session
+ended" signal; it also clears queued output, since that belonged to the client that
+left. Pinned by an assertion in `a_forced_client_takes_the_port_from_the_attached_one`
+that the port receives a `Detach` frame on force.
+
+## The measured result
+
+One boot, `CANG_TERMINAL_TRACE=1`, three clients:
+
+```
+=== A transcript (holder):
+echo HOLDER-OK
+HOLDER-OK
+bash-5.3# cang: detached                 <- dropped by the takeover, told cleanly
+=== B transcript (refused):
+cang: cang task already has an attached client (the relay refused this one);
+      run 'cang attach --force' to take the session over     (exit 1)
+=== C transcript (after --force):
+echo AFTER-FORCE-OK
+AFTER-FORCE-OK
+bash-5.3#
+=== relay timeline:
+client attached / client left / client attached
+refusing a second client (busy)
+client took the port (force)
+=== guest pump trace after the force:
+detach direction=host-to-guest
+hello  direction=guest-to-host-port      <- the pump parked a greeting, as designed
+resize direction=host-to-guest-post-start rows=40 cols=120
+attach direction=host-to-guest-port      <- C's Attach, after its Hello
+data   direction=host-to-guest-pty-input bytes=20  (echo AFTER-FORCE-OK\r)
+pty_burst -> data direction=pty-to-host-normalized-output bytes=64
+```
+
+Both halves are now measured, not inferred: a second client is refused with a
+message that names the escape hatch, `--force` takes the session over, the holder
+is told it was detached, and the client that took over gets a working shell.
+
+Gates: `cang` 863 tests, `cang-guest-init` 457, clippy `-D warnings` on both, fmt
+clean, live smoke 5/5.
+
+## What is still not covered
+
+- A client that vanishes **without** sending `Detach` (killed, machine asleep) leaves
+  the pump mid-session: the next attach then waits for a greeting. The relay knows
+  when it dropped a client without forwarding a detach, so the same
+  "tell the pump the session ended" step belongs there too.
+- The pump's parked greeting is one frame; a client that reads it and never sends
+  `Attach` leaves it spent (the next client waits again).
