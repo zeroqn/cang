@@ -697,16 +697,36 @@ fn run_console_port_session(
     attach_profile: bool,
     modes: SessionModes,
 ) -> Result<()> {
-    let mut port = PortTransport::open_by_name(port_name)
-        .with_context(|| format!("failed to open the console port '{port_name}'"))?;
+    // Readiness for this arm is this file, not the vsock attach socket. Write a
+    // "starting" marker first, so a host that times out can tell "the pump began
+    // and wedged" from "the guest never got this far", and turn an early failure
+    // into a `failed` line instead of silence: the launch refuses to attach until
+    // this file says `ready`, so a silent failure reads as a transport problem.
+    let mut port = match PortTransport::open_by_name(port_name) {
+        Ok(port) => port,
+        Err(err) => {
+            write_pty_port_status(
+                "failed",
+                &format!("reason=cannot-open-port\nport={port_name}\nerror={err:#}\n"),
+            );
+            return Err(err)
+                .with_context(|| format!("failed to open the console port '{port_name}'"));
+        }
+    };
+    write_pty_port_status("starting", &format!("port={port_name}\n"));
     trace_event_from_env(
         "guest",
         "console-port-open",
         &format!("port={port_name} direction=guest-to-host"),
     );
-    // Readiness for this arm is this file, not the vsock attach socket.
     if let Some(device) = port.device_path() {
-        write_pty_port_status(port_name, device);
+        write_pty_port_status(
+            "ready",
+            &format!(
+                "port={port_name}\ndevice={}\npump=console-port\n",
+                device.display()
+            ),
+        );
     }
     let pty = Pty::open().context("failed to open the console-port session PTY")?;
     apply_launcher_terminfo(pty.master.as_raw_fd(), modes.launcher_terminfo)?;
@@ -736,7 +756,7 @@ fn run_console_port_session(
 /// Announce the console-port pump on the status channel, so the host's readiness
 /// gate has a fact to read instead of a guest vsock socket that this arm never
 /// binds (map `pty-on-console`, ticket 02's host half).
-fn write_pty_port_status(port_name: &str, device: &std::path::Path) {
+fn write_pty_port_status(state: &str, detail: &str) {
     let path =
         std::path::Path::new(crate::guest_init::components::env::RUN_DIR).join("pty-port.status");
     if let Some(parent) = path.parent()
@@ -748,11 +768,7 @@ fn write_pty_port_status(port_name: &str, device: &std::path::Path) {
         );
         return;
     }
-    let body = format!(
-        "state=ready\nport={port_name}\ndevice={}\npump=console-port\n",
-        device.display()
-    );
-    if let Err(err) = std::fs::write(&path, body) {
+    if let Err(err) = std::fs::write(&path, format!("state={state}\n{detail}")) {
         eprintln!(
             "cang-guest-init: failed to write '{}': {err}",
             path.display()

@@ -50,22 +50,32 @@ where
                 status_description(status)
             );
         }
-        if console_port_status_ready(managed).is_some() {
-            let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(
-                managed
-                    .guest_kernel_console_log
-                    .parent()
-                    .unwrap_or(Path::new(".")),
-            );
-            identity_scope
-                .with_namespace_root(|| repair_console_port_socket(managed, &socket, ops))
-                .with_context(|| {
-                    format!(
-                        "failed to hand the console-port relay socket '{}' to the caller",
-                        socket.display()
-                    )
-                })?;
-            return Ok(());
+        match console_port_status(managed) {
+            // The guest said why it could not serve the pump: report that instead
+            // of waiting out the whole timeout and blaming the transport.
+            Some(ConsolePortStatus::Failed(path, body)) => bail!(
+                "the console-port pump refused to start: {} says:\n{}",
+                path.display(),
+                body.trim_end()
+            ),
+            Some(ConsolePortStatus::Ready(_)) => {
+                let socket = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(
+                    managed
+                        .guest_kernel_console_log
+                        .parent()
+                        .unwrap_or(Path::new(".")),
+                );
+                identity_scope
+                    .with_namespace_root(|| repair_console_port_socket(managed, &socket, ops))
+                    .with_context(|| {
+                        format!(
+                            "failed to hand the console-port relay socket '{}' to the caller",
+                            socket.display()
+                        )
+                    })?;
+                return Ok(());
+            }
+            None => {}
         }
         if Instant::now() >= deadline {
             bail!(
@@ -112,12 +122,27 @@ fn console_port_status_paths(managed: &ManagedSessionConfig) -> Vec<PathBuf> {
         .collect()
 }
 
-fn console_port_status_ready(managed: &ManagedSessionConfig) -> Option<PathBuf> {
-    console_port_status_paths(managed).into_iter().find(|path| {
-        fs::read_to_string(path)
-            .map(|body| status_is_ready(&body))
-            .unwrap_or(false)
-    })
+/// The pump's status file, as far as the host cares: ready, failed (with the
+/// guest's own reason), or still starting.
+enum ConsolePortStatus {
+    /// The path is kept for the log line a caller may print.
+    Ready(#[allow(dead_code)] PathBuf),
+    Failed(PathBuf, String),
+}
+
+fn console_port_status(managed: &ManagedSessionConfig) -> Option<ConsolePortStatus> {
+    for path in console_port_status_paths(managed) {
+        let Ok(body) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if status_is_ready(&body) {
+            return Some(ConsolePortStatus::Ready(path));
+        }
+        if body.lines().any(|line| line.trim() == "state=failed") {
+            return Some(ConsolePortStatus::Failed(path, body));
+        }
+    }
+    None
 }
 
 fn status_is_ready(body: &str) -> bool {
@@ -1161,5 +1186,59 @@ mod tests {
         assert!(!status_is_ready(""));
         assert!(status_is_ready("state=ready\n"));
         assert!(status_is_ready("port=cang-pty\nstate=ready\n"));
+    }
+
+    #[test]
+    fn a_failed_pump_is_reported_instead_of_waiting_out_the_timeout() {
+        // The guest says why it could not serve the pump; the gate must relay that
+        // rather than sit for the whole timeout and blame the transport.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = console_port_managed_config(temp.path());
+        let status_path = console_port_status_paths(&managed)[0].clone();
+        std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
+        std::fs::write(
+            &status_path,
+            "state=failed\nreason=cannot-open-port\nport=cang-pty\nerror=no such port\n",
+        )
+        .expect("status file");
+        let started = Instant::now();
+        let err = wait_for_console_port_ready(
+            &managed,
+            Duration::from_secs(30),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || Ok(None),
+        )
+        .expect_err("a failed pump is a refusal, not a wait");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("refused to start") && message.contains("cannot-open-port"),
+            "unexpected message: {message}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the gate must report immediately, not wait out the timeout"
+        );
+    }
+
+    #[test]
+    fn a_starting_pump_is_not_readiness() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = console_port_managed_config(temp.path());
+        let status_path = console_port_status_paths(&managed)[0].clone();
+        std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
+        std::fs::write(&status_path, "state=starting\nport=cang-pty\n").expect("status file");
+        let err = wait_for_console_port_ready(
+            &managed,
+            Duration::from_millis(50),
+            &NoopSocketOps,
+            &NoopIdentityScope,
+            || Ok(None),
+        )
+        .expect_err("a starting pump is not ready");
+        assert!(
+            format!("{err:#}").contains("timed out waiting for the console-port pump status"),
+            "unexpected message: {err:#}"
+        );
     }
 }
