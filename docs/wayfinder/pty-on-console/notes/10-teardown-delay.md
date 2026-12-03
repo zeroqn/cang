@@ -91,5 +91,23 @@ Gates: `cang` 862 tests, clippy `-D warnings`, fmt clean, live smoke 5/5.
 
 ## What is still open
 
-The *thread-snapshot* arm that measured this is in `/tmp`, not the repo: making it a
-script under `scripts/` would give the next teardown bug the same 30-second answer.
+See below: the arm is in the repo as `scripts/measure-attach-teardown.sh`.
+
+## The arm behind this, now in the repo
+
+`scripts/measure-attach-teardown.sh <console|vsock>` boots a launch inside a pty,
+sends `exit` at 25 s, and reports the gap from that keystroke to the CLI being
+gone, plus a `/proc/<tid>/{comm,wchan}` snapshot 12 s after the guest exited.
+
+```
+$ bash scripts/measure-attach-teardown.sh console
+RESULT transport=console exit_to_cli_gone=0s
+$ bash scripts/measure-attach-teardown.sh vsock
+RESULT transport=vsock exit_to_cli_gone=0s
+```
+
+Both transports now report 0 s. On this host `ptrace_scope=1` refuses a `gdb`
+attach and `/proc/<tid>/syscall` and `/proc/<tid>/stack` are unreadable, so the
+snapshot (thread names + `wchan`) is the part that carries the diagnosis; the
+threads are named at spawn for exactly that reason (`cang-stdin`, `cang-out`,
+`cang-attach-out`).
