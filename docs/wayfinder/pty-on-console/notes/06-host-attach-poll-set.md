@@ -84,3 +84,44 @@ What the live arm still cannot answer: a *live* `Resize` during saturation. Chan
 pty's size from inside a `script` wrapper does not take effect (`stty` from a background
 job of the same terminal reports `Inappropriate ioctl for device`), so the resize arm
 needs a real terminal or a `TIOCSWINSZ` on the master from a helper that holds it.
+
+## `cang exec` was broken on the console-port transport (fixed, live-verified)
+
+Found while trying to look *inside* a saturated guest:
+
+```
+cang: failed to connect to cang exec socket '/tmp/cang-1000/e-<hash>.sock': Permission denied (os error 13)
+```
+
+The vsock readiness path repairs the exec socket after its attach handshake
+(`repair_exec_socket_with_namespace_root`), but `wait_for_console_port_ready` -
+which is the readiness path on the console-port default - repaired only its own
+relay socket. The worker binds the exec socket as the guest's uid, so the unprivileged
+CLI could never connect: `cang exec` was dead on the default transport, a regression
+of the flip.
+
+Both sockets are now handed over in the console-port readiness path. Pinned by
+`console_port_arm_readiness_hands_the_exec_socket_over_too`, which records the chown
+targets and requires the exec socket to be among them. Verified live immediately
+after: the same task that refused now answers `cang exec`.
+
+## The pressure arm, part two
+
+With `exec` working, the same arm can be inspected from inside the guest. A 200 KB
+burst piped through `script` now completes cleanly and reports its counters:
+
+```
+role=host event=input_writer data_high_water=1 writer_blocked_ms=0
+```
+
+i.e. with the pump no longer parking on the PTY write, the burst drains through the
+lens without the CLI's writer ever blocking, and the payload's exit reaches the host.
+The counters' *bound* behaviour (what happens when the lane really is full) is measured
+by `the_input_counters_report_the_pressure_a_stalled_session_applies`.
+
+Open, and named as a harness question rather than a product one: a 200 KB burst fed
+from a pty this repository's own Python feeder owns (`/tmp/cang-arms/pty-pressure.py`,
+kept out of the repo) leaves the CLI waiting for an `Exit` frame that the guest never
+sends, while the same burst through `script` completes. The feeder differs in holding
+the master itself and never closing it; until that is settled, the `script` arm is the
+one to trust.

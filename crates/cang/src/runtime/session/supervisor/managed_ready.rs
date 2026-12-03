@@ -32,6 +32,7 @@ const ATTACH_SOCKET_MODE: u32 = 0o600;
 /// socket is handed to the caller so the CLI can connect to it.
 fn wait_for_console_port_ready<F>(
     managed: &ManagedSessionConfig,
+    exec: Option<&ExecConfig>,
     timeout: Duration,
     ops: &impl SocketOps,
     identity_scope: &impl FilesystemIdentityScope,
@@ -73,6 +74,22 @@ where
                             socket.display()
                         )
                     })?;
+                // The exec socket is the worker's too, and this arm never runs
+                // the vsock readiness path that repairs it there: without this,
+                // `cang exec` on a console-port task fails with EACCES on the
+                // socket the worker bound as the guest's uid.
+                if let Some(exec) = exec {
+                    identity_scope
+                        .with_namespace_root(|| {
+                            repair_exec_socket_with_namespace_root(exec, ops)
+                        })
+                        .with_context(|| {
+                            format!(
+                                "failed to repair libkrun exec socket '{}' with namespace-root filesystem identity",
+                                exec.socket.display()
+                            )
+                        })?;
+                }
                 return Ok(());
             }
             None => {}
@@ -300,6 +317,7 @@ where
             // to the caller there.
             return wait_for_console_port_ready(
                 managed,
+                exec,
                 options.timeout,
                 ops,
                 identity_scope,
@@ -1116,6 +1134,66 @@ mod tests {
         }
     }
     #[test]
+    fn console_port_arm_readiness_hands_the_exec_socket_over_too() {
+        // This arm never runs the vsock readiness path that repairs the exec
+        // socket, so without this `cang exec` on a console-port task fails with
+        // EACCES on a socket the worker bound as the guest's uid - measured live
+        // while probing a stalled session.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let managed = console_port_managed_config(temp.path());
+        let status_path = console_port_status_paths(&managed)[0].clone();
+        std::fs::create_dir_all(status_path.parent().unwrap()).expect("status dir");
+        std::fs::write(&status_path, "state=ready\nport=cang-pty\n").expect("status file");
+        let exec = crate::runtime::launch::config::ExecConfig {
+            socket: temp.path().join("exec.sock"),
+            guest_port: 50_427,
+            protocol_version: PROTOCOL_VERSION,
+            // The socket this test binds carries the real identity, and the
+            // repair verifies it after chowning.
+            socket_uid: unsafe { libc::geteuid() },
+            socket_gid: unsafe { libc::getegid() },
+        };
+
+        let chowned = std::cell::RefCell::new(Vec::new());
+        struct RecordingSocketOps<'a>(&'a std::cell::RefCell<Vec<std::path::PathBuf>>);
+        impl SocketOps for RecordingSocketOps<'_> {
+            fn symlink_metadata(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+                std::fs::symlink_metadata(path)
+            }
+            fn chown(&self, path: &Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
+                self.0.borrow_mut().push(path.to_path_buf());
+                Ok(())
+            }
+            fn chmod(&self, path: &Path, mode: u32) -> std::io::Result<()> {
+                // The repair tightens the socket and then verifies it, so the
+                // recording ops must apply the mode for real.
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(path, mode)
+            }
+        }
+        // Both paths must be real Unix sockets for the repair's own verification.
+        let relay = crate::runtime::vm::libkrun::proto_pty_relay::socket_path(temp.path());
+        let _exec_listener =
+            std::os::unix::net::UnixListener::bind(&exec.socket).expect("exec socket");
+        let _relay_listener = std::os::unix::net::UnixListener::bind(&relay).expect("relay socket");
+
+        wait_for_console_port_ready(
+            &managed,
+            Some(&exec),
+            Duration::from_secs(1),
+            &RecordingSocketOps(&chowned),
+            &NoopIdentityScope,
+            || Ok(None),
+        )
+        .expect("a ready pump hands both sockets over");
+        let seen = chowned.borrow().clone();
+        assert!(
+            seen.contains(&exec.socket),
+            "the exec socket must be handed to the caller, saw {seen:?}"
+        );
+    }
+
+    #[test]
     fn console_port_arm_readiness_is_the_guest_pump_status_file() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = console_port_managed_config(temp.path());
@@ -1125,6 +1203,7 @@ mod tests {
         let mut polls = 0;
         wait_for_console_port_ready(
             &managed,
+            None,
             Duration::from_secs(1),
             &NoopSocketOps,
             &NoopIdentityScope,
@@ -1147,6 +1226,7 @@ mod tests {
         let mut polls = 0;
         let err = wait_for_console_port_ready(
             &managed,
+            None,
             Duration::from_millis(50),
             &NoopSocketOps,
             &NoopIdentityScope,
@@ -1165,6 +1245,7 @@ mod tests {
 
         let err = wait_for_console_port_ready(
             &managed,
+            None,
             Duration::from_millis(50),
             &NoopSocketOps,
             &NoopIdentityScope,
@@ -1204,6 +1285,7 @@ mod tests {
         let started = Instant::now();
         let err = wait_for_console_port_ready(
             &managed,
+            None,
             Duration::from_secs(30),
             &NoopSocketOps,
             &NoopIdentityScope,
@@ -1230,6 +1312,7 @@ mod tests {
         std::fs::write(&status_path, "state=starting\nport=cang-pty\n").expect("status file");
         let err = wait_for_console_port_ready(
             &managed,
+            None,
             Duration::from_millis(50),
             &NoopSocketOps,
             &NoopIdentityScope,
