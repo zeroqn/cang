@@ -246,7 +246,11 @@ pub(crate) fn attach_to_task(
 
 pub(crate) fn attach_to_socket(socket_path: &Path, force: bool) -> Result<AttachOutcome> {
     let stream = connect_with_retry(socket_path, ConnectPolicy::reconnect())?;
-    attach_stream(stream, force)
+    attach_stream(
+        stream,
+        force,
+        crate::runtime::vm::libkrun::proto_pty_relay::is_relay_socket(socket_path),
+    )
 }
 
 #[cfg(test)]
@@ -329,23 +333,32 @@ fn attach_to_ready_socket_with_policy(
     exit_observer: ExitObserver<'_>,
 ) -> Result<AttachOutcome> {
     let deadline = Instant::now() + policy.timeout;
+    let relay = crate::runtime::vm::libkrun::proto_pty_relay::is_relay_socket(socket_path);
     let mut last_error = None;
     while Instant::now() <= deadline {
         match UnixStream::connect(socket_path) {
-            Ok(mut stream) => match read_initial_hello(&mut stream)? {
-                InitialHello::Ready if daemon => {
-                    return attach_stream_after_hello_daemon(stream, input_policy, exit_observer);
+            Ok(mut stream) => {
+                // The relay takes a one-byte preamble; the vsock socket does not.
+                write_relay_preamble(&mut stream, false, relay)?;
+                match read_initial_hello(&mut stream)? {
+                    InitialHello::Ready if daemon => {
+                        return attach_stream_after_hello_daemon(
+                            stream,
+                            input_policy,
+                            exit_observer,
+                        );
+                    }
+                    InitialHello::Ready => {
+                        return attach_stream_after_hello(stream, input_policy, exit_observer);
+                    }
+                    InitialHello::ClosedBeforeHandshake => {
+                        last_error = Some(anyhow!("cang attach socket closed before handshake"));
+                    }
+                    InitialHello::Busy => {
+                        last_error = Some(anyhow!("cang task already has an attached client"));
+                    }
                 }
-                InitialHello::Ready => {
-                    return attach_stream_after_hello(stream, input_policy, exit_observer);
-                }
-                InitialHello::ClosedBeforeHandshake => {
-                    last_error = Some(anyhow!("cang attach socket closed before handshake"));
-                }
-                InitialHello::Busy => {
-                    last_error = Some(anyhow!("cang task already has an attached client"));
-                }
-            },
+            }
             Err(err) => {
                 last_error = Some(anyhow!(err));
             }
@@ -360,12 +373,15 @@ fn attach_to_ready_socket_with_policy(
     })
 }
 
-fn attach_stream(mut stream: UnixStream, force: bool) -> Result<AttachOutcome> {
+fn attach_stream(mut stream: UnixStream, force: bool, relay: bool) -> Result<AttachOutcome> {
+    write_relay_preamble(&mut stream, force, relay)?;
     match read_initial_hello(&mut stream)? {
         InitialHello::Ready => {
             attach_stream_after_hello(stream, AttachInputPolicy::default(), None)
         }
-        InitialHello::ClosedBeforeHandshake => bail!("cang attach socket closed before handshake"),
+        InitialHello::ClosedBeforeHandshake => bail!(
+            "cang task already has an attached client (the relay refused this one); run 'cang attach --force' to take the session over"
+        ),
         InitialHello::Busy if !force => bail!("cang task already has an attached client"),
         InitialHello::Busy => {
             trace_event_from_env("host", "force-attach", "direction=host-to-guest");
@@ -382,7 +398,25 @@ fn attach_stream(mut stream: UnixStream, force: bool) -> Result<AttachOutcome> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Tell the worker's relay socket whether this client may take the port.
+///
+/// The relay is byte-transparent for everything after this byte, and the vsock
+/// attach socket does not read a preamble at all, so this is written only for the
+/// relay (`map pty-on-console`, ticket 02's `Busy`/`ForceAttach` policy).
+fn write_relay_preamble(stream: &mut UnixStream, force: bool, relay: bool) -> Result<()> {
+    if !relay {
+        return Ok(());
+    }
+    let byte = if force {
+        crate::runtime::vm::libkrun::proto_pty_relay::RELAY_PREAMBLE_FORCE
+    } else {
+        crate::runtime::vm::libkrun::proto_pty_relay::RELAY_PREAMBLE_ATTACH
+    };
+    std::io::Write::write_all(stream, &[byte])
+        .context("failed to announce this client to the console-port relay")?;
+    Ok(())
+}
+
 enum InitialHello {
     Ready,
     ClosedBeforeHandshake,

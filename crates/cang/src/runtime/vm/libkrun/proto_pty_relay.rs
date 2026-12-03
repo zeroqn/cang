@@ -27,6 +27,92 @@ const RELAY_BUFFER_LIMIT: usize = 1024 * 1024;
 const RELAY_POLL_MS: i32 = 50;
 const RELAY_READ_CHUNK: usize = 16 * 1024;
 
+/// The first byte a client writes to the worker's relay socket: the relay strips
+/// it and uses it to decide whether this client may take the port from whoever
+/// holds it (map `pty-on-console`, ticket 02's `Busy`/`ForceAttach` policy).
+pub(in crate::runtime) const RELAY_PREAMBLE_ATTACH: u8 = b'A';
+pub(in crate::runtime) const RELAY_PREAMBLE_FORCE: u8 = b'F';
+
+/// Whether `path` is the worker's relay socket rather than the vsock attach
+/// socket: only the relay reads a preamble, so only the relay gets one.
+pub(in crate::runtime) fn is_relay_socket(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == PROTO_PTY_PORT_SOCKET)
+}
+
+/// Whether an attached client has gone away without the relay having noticed yet.
+///
+/// A newcomer must not be refused merely because the previous client's hangup is
+/// still sitting in the poll set: "busy" means someone is *there*.
+fn client_is_gone(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    if pfd.revents & libc::POLLIN != 0 {
+        let mut byte = [0u8; 1];
+        // SAFETY: a one-byte peek into our own buffer on a live descriptor.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                byte.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK,
+            )
+        };
+        return n == 0;
+    }
+    false
+}
+
+/// What a freshly accepted client announced.
+enum Preamble {
+    /// It wants the port, and is refused if someone else holds it.
+    Attach,
+    /// It takes the port from whoever holds it.
+    Force,
+    /// It left (or wrote nothing usable) before saying.
+    None,
+}
+
+/// Read the one-byte preamble the CLI writes, keeping any bytes that arrived with
+/// it: the CLI may write the preamble and its first frame in one go.
+fn read_client_preamble(stream: &mut UnixStream, to_port: &mut Vec<u8>) -> Preamble {
+    let mut byte = [0u8; 1];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => return Preamble::None,
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Preamble::None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => return Preamble::None,
+        }
+    }
+    // Everything else this client already sent belongs to the stream.
+    let mut rest = [0u8; 4096];
+    match stream.read(&mut rest) {
+        Ok(n) if n > 0 => to_port.extend_from_slice(&rest[..n]),
+        _ => {}
+    }
+    match byte[0] {
+        RELAY_PREAMBLE_FORCE => Preamble::Force,
+        _ => Preamble::Attach,
+    }
+}
+
 pub(in crate::runtime) fn socket_path(task_dir: &Path) -> PathBuf {
     task_dir.join(PROTO_PTY_PORT_SOCKET)
 }
@@ -152,18 +238,52 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
 
         if fds[listener_index].revents & libc::POLLIN != 0 {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
                     if let Err(err) = set_nonblocking(stream.as_raw_fd()) {
                         eprintln!(
                             "cang VM worker: console-port relay could not size its client: {err}"
                         );
                     } else {
-                        // Whatever the port already produced stays queued for this
-                        // client: the pump greets with `Hello` before any client can
-                        // attach, and dropping that greeting would leave the client
-                        // waiting for a frame that was thrown away.
-                        client = Some(stream);
-                        tracing::debug!("cang-pty-port-relay: client attached");
+                        match read_client_preamble(&mut stream, &mut to_port) {
+                            Preamble::Attach
+                                if client
+                                    .as_ref()
+                                    .is_some_and(|attached| !client_is_gone(attached)) =>
+                            {
+                                // Busy: the attached client keeps the port, and the
+                                // newcomer is dropped rather than left waiting for a
+                                // greeting that will never come.
+                                tracing::debug!(
+                                    "cang-pty-port-relay: refusing a second client (busy)"
+                                );
+                            }
+                            Preamble::Attach => {
+                                if client.is_some() {
+                                    // The previous client left but its hangup had not
+                                    // been processed yet: its queued output is stale.
+                                    to_client.clear();
+                                }
+                                // Whatever the port already produced stays queued for
+                                // this client: the pump greets with `Hello` before any
+                                // client can attach, and dropping that greeting would
+                                // leave the client waiting for a frame that was thrown
+                                // away.
+                                client = Some(stream);
+                                tracing::debug!("cang-pty-port-relay: client attached");
+                            }
+                            Preamble::Force => {
+                                to_client.clear();
+                                client = Some(stream);
+                                tracing::debug!(
+                                    "cang-pty-port-relay: client took the port (force)"
+                                );
+                            }
+                            Preamble::None => {
+                                tracing::debug!(
+                                    "cang-pty-port-relay: client left before announcing itself"
+                                );
+                            }
+                        }
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -296,19 +416,6 @@ mod tests {
         }
     }
 
-    fn connect(socket: &Path) -> UnixStream {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match UnixStream::connect(socket) {
-                Ok(stream) => return stream,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("relay socket never became connectable: {err}"),
-            }
-        }
-    }
-
     /// Read exactly `len` bytes, or fail: the relay may split a write.
     fn read_exact_from(stream: &mut UnixStream, len: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -334,7 +441,7 @@ mod tests {
     #[test]
     fn a_client_reaches_the_port_and_the_port_reaches_the_client() {
         let mut h = harness();
-        let mut client = connect(&h.socket);
+        let mut client = connect_with_preamble(&h.socket, RELAY_PREAMBLE_ATTACH);
         std::io::Write::write_all(&mut client, b"to-guest").expect("client write");
         assert_eq!(read_exact_from(&mut h.guest_reads, 8), b"to-guest");
 
@@ -349,7 +456,7 @@ mod tests {
         let mut h = harness();
         std::io::Write::write_all(&mut h.guest_writes, b"greeting").expect("guest write");
         std::thread::sleep(Duration::from_millis(50));
-        let mut client = connect(&h.socket);
+        let mut client = connect_with_preamble(&h.socket, RELAY_PREAMBLE_ATTACH);
         assert_eq!(read_exact_from(&mut client, 8), b"greeting");
     }
 
@@ -357,11 +464,11 @@ mod tests {
     fn a_second_client_is_served_after_the_first_leaves() {
         let mut h = harness();
         {
-            let mut first = connect(&h.socket);
+            let mut first = connect_with_preamble(&h.socket, RELAY_PREAMBLE_ATTACH);
             std::io::Write::write_all(&mut first, b"first").expect("first write");
             assert_eq!(read_exact_from(&mut h.guest_reads, 5), b"first");
         }
-        let mut second = connect(&h.socket);
+        let mut second = connect_with_preamble(&h.socket, RELAY_PREAMBLE_ATTACH);
         std::io::Write::write_all(&mut second, b"second").expect("second write");
         assert_eq!(read_exact_from(&mut h.guest_reads, 6), b"second");
         std::io::Write::write_all(&mut h.guest_writes, b"hello-2").expect("guest write");
@@ -392,5 +499,77 @@ mod tests {
         let (port_in, _guest_reads) = UnixStream::pair().expect("pair in");
         let (_guest_writes, port_out) = UnixStream::pair().expect("pair out");
         spawn(as_file(port_in), as_file(port_out), &socket).expect("bind over stale socket");
+    }
+
+    fn relay_harness() -> (tempfile::TempDir, PathBuf, UnixStream, UnixStream) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let socket = socket_path(temp.path());
+        let (port_in, guest_reads) = UnixStream::pair().expect("pair in");
+        let (guest_writes, port_out) = UnixStream::pair().expect("pair out");
+        guest_reads
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        spawn(as_file(port_in), as_file(port_out), &socket).expect("relay");
+        (temp, socket, guest_reads, guest_writes)
+    }
+
+    fn connect_with_preamble(path: &Path, byte: u8) -> UnixStream {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match UnixStream::connect(path) {
+                Ok(mut stream) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .expect("timeout");
+                    std::io::Write::write_all(&mut stream, &[byte]).expect("preamble");
+                    return stream;
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("relay socket never became connectable: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_client_is_refused_while_one_is_attached() {
+        let (_temp, socket, mut guest_reads, _guest_writes) = relay_harness();
+        let mut first = connect_with_preamble(&socket, RELAY_PREAMBLE_ATTACH);
+        std::io::Write::write_all(&mut first, b"first").expect("first write");
+        assert_eq!(read_exact_from(&mut guest_reads, 5), b"first");
+
+        // Busy: the newcomer is dropped, and the attached client keeps working.
+        let mut second = connect_with_preamble(&socket, RELAY_PREAMBLE_ATTACH);
+        let mut buf = [0u8; 16];
+        match std::io::Read::read(&mut second, &mut buf) {
+            Ok(0) => {}
+            other => panic!("a busy relay must close the newcomer, got {other:?}"),
+        }
+        std::io::Write::write_all(&mut first, b"still").expect("first write");
+        assert_eq!(read_exact_from(&mut guest_reads, 5), b"still");
+    }
+
+    #[test]
+    fn a_forced_client_takes_the_port_from_the_attached_one() {
+        let (_temp, socket, mut guest_reads, mut guest_writes) = relay_harness();
+        let mut first = connect_with_preamble(&socket, RELAY_PREAMBLE_ATTACH);
+        std::io::Write::write_all(&mut first, b"aa").expect("first write");
+        assert_eq!(read_exact_from(&mut guest_reads, 2), b"aa");
+
+        let mut second = connect_with_preamble(&socket, RELAY_PREAMBLE_FORCE);
+        std::io::Write::write_all(&mut second, b"takeover").expect("second write");
+        assert_eq!(read_exact_from(&mut guest_reads, 8), b"takeover");
+        std::io::Write::write_all(&mut guest_writes, b"hello-2").expect("guest write");
+        assert_eq!(read_exact_from(&mut second, 7), b"hello-2");
+    }
+
+    #[test]
+    fn the_preamble_byte_never_reaches_the_port() {
+        let (_temp, socket, mut guest_reads, _guest_writes) = relay_harness();
+        let mut client = connect_with_preamble(&socket, RELAY_PREAMBLE_ATTACH);
+        std::io::Write::write_all(&mut client, b"payload").expect("write");
+        // The port sees the payload only: the preamble was stripped.
+        assert_eq!(read_exact_from(&mut guest_reads, 7), b"payload");
     }
 }
