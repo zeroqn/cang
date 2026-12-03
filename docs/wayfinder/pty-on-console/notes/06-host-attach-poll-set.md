@@ -125,3 +125,50 @@ kept out of the repo) leaves the CLI waiting for an `Exit` frame that the guest 
 sends, while the same burst through `script` completes. The feeder differs in holding
 the master itself and never closing it; until that is settled, the `script` arm is the
 one to trust.
+
+## Settled: the feeder question, and what it uncovered
+
+The open question was whether a 200 KB burst fed from a pty the arm's own Python
+feeder owns behaves differently from the same burst through `script`. Settled: the
+feeder is not the difference, and neither is the transport.
+
+**What the arm actually measured**, feeding a burst from a pty this process holds
+(so the window size can change mid-flight):
+
+| payload | fed | result |
+|---|---|---|
+| `sleep 15`, no input | 0 B | exits in 18.5 s |
+| `sleep 15` | 20 KB | **hung** before the fix, exits in ~15 s after |
+| `sleep 15` | 200 KB | exits in 18.2 s, 18.5 s (2/2) |
+| `sleep 12` | 20 KB | 4/4 exit in ~15 s |
+
+The hang was intermittent before the fix (1 of 3 at 20 KB) and reproduced as a
+*pump that never reaped its payload*: the guest showed `sleep` as a zombie with
+`ppid` = the pump, while two other pump threads sat in `S`. The pump was parked in a
+write to a full PTY even though `POLLOUT` had been seen, because **the write handle
+was blocking**: `POLLOUT` on a blocking tty does not promise room for a whole chunk.
+
+Two fixes, in order, both pinned:
+
+- poll the PTY before each write (`poll_pty_writable`, zero timeout) - not enough:
+  the intermittent hang persisted, since a spurious `POLLOUT` still blocks.
+- move host input onto a **dedicated thread** (`PtyInputThread`, the shape the vsock
+  arm has always used): the pump hands frames over and never waits, the thread does
+  the blocking write, and `shutdown` deliberately does not join it, because joining
+  a thread parked in a PTY write would put the pump back where it started.
+  Pinned by `the_pump_hands_pty_input_to_its_own_thread`.
+
+The trace that named it, before the fix:
+
+```
+role=guest event=pty-input-backlog pending_before=45057 pending_after=45057 writable=false
+```
+
+i.e. 45 KB parked with the PTY never writable again.
+
+**What this arm cannot decide, and neither transport can**: `bash -c '(timeout 8 head
+-c 60000 | wc -c); sleep 2'` reports **0** bytes on the console port *and* on
+`CANG_PTY_TRANSPORT=vsock`, while the PTY echoes the input back. So a piped payload
+under a pty does not see the bytes its own line discipline echoes - identical on both
+transports, therefore not a property of this map's transport flip. Recorded as its own
+question rather than folded into this one.

@@ -974,11 +974,7 @@ fn serve_attached_client_over_port(
     let (chunk_sender, chunk_receiver) = mpsc::sync_channel(ATTACHED_PTY_READER_QUEUE_DEPTH);
     let reader =
         AttachedPtyReader::spawn(duplicate_file(master)?, chunk_sender, reader_stats.clone())?;
-    let mut pty_writer = duplicate_file(master)?;
-    // Input the PTY would not take yet. Holding it here (instead of waiting for
-    // POLLOUT inside the write) keeps the pump's own loop turning: output keeps
-    // flowing and a payload that exits is still reaped and reported.
-    let mut pending_pty_input: Vec<u8> = Vec::new();
+    let mut pty_input = PtyInputThread::spawn(master)?;
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
     let mut frames: Vec<Frame> = Vec::new();
@@ -997,12 +993,9 @@ fn serve_attached_client_over_port(
             match frame {
                 Frame::Data(data) => {
                     trace_data_from_env("guest", "host-to-guest-pty-input", &data);
-                    if pending_pty_input.is_empty() {
-                        pending_pty_input = write_pty_input_available(&mut pty_writer, &data)?;
-                    } else {
-                        // Order matters: a queued remainder goes first.
-                        pending_pty_input.extend_from_slice(&data);
-                    }
+                    // Handed to the input thread, which may block on the PTY
+                    // without stopping this loop.
+                    pty_input.data(data);
                 }
                 Frame::Resize { rows, cols } => {
                     trace_event_from_env(
@@ -1010,7 +1003,7 @@ fn serve_attached_client_over_port(
                         "resize",
                         &format!("direction=host-to-guest-attached rows={rows} cols={cols}"),
                     );
-                    set_winsize(pty_writer.as_raw_fd(), rows, cols)?;
+                    pty_input.resize(rows, cols);
                     terminal_state.resize(PtySize { rows, cols });
                 }
                 Frame::Detach => {
@@ -1031,6 +1024,7 @@ fn serve_attached_client_over_port(
             let _ = profiler.report_to(&mut std::io::stderr().lock());
             finish_attach_profile(&mut profiler, &reader_stats);
             reader.shutdown(chunk_receiver);
+            pty_input.shutdown();
             return Ok(ClientResult::Detached);
         }
 
@@ -1076,6 +1070,7 @@ fn serve_attached_client_over_port(
             let _ = port.flush_queued();
             finish_attach_profile(&mut profiler, &reader_stats);
             reader.shutdown(chunk_receiver);
+            pty_input.shutdown();
             return Ok(ClientResult::ChildExited(code));
         }
 
@@ -1113,24 +1108,12 @@ fn serve_attached_client_over_port(
             );
         }
 
-        if !pending_pty_input.is_empty() {
-            pending_pty_input = write_pty_input_available(&mut pty_writer, &pending_pty_input)?;
-        }
-
-        let mut fds = vec![libc::pollfd {
+        let mut fds = [libc::pollfd {
             fd: port.as_raw_fd(),
             events: port.poll_events(),
             revents: 0,
         }];
-        if !pending_pty_input.is_empty() {
-            fds.push(libc::pollfd {
-                fd: pty_writer.as_raw_fd(),
-                events: libc::POLLOUT,
-                revents: 0,
-            });
-        }
-        let rc =
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, POLL_TIMEOUT_MS) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -1222,6 +1205,81 @@ enum ClientResult {
     /// The new client has only been told the session was busy, so it still needs
     /// the post-start handshake before it can be served.
     Takeover(File),
+}
+
+/// PTY input for the console-port session, on its own thread.
+///
+/// Writing host input into the pty can block (a payload that stops reading fills
+/// the buffer), and the pump must not block there: it is the only thing that
+/// forwards output, reaps the payload and reports its exit. The vsock arm has
+/// always done this with a dedicated input thread; the port arm now matches it.
+/// The channel is unbounded so the pump can never park on the hand-off; in
+/// practice it holds what the transport has already buffered.
+enum PtyInput {
+    Data(Vec<u8>),
+    Resize { rows: u16, cols: u16 },
+}
+
+struct PtyInputThread {
+    sender: mpsc::Sender<PtyInput>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl PtyInputThread {
+    fn spawn(master: &File) -> Result<Self> {
+        let mut writer = duplicate_file(master)?;
+        let (sender, receiver) = mpsc::channel::<PtyInput>();
+        let handle = thread::Builder::new()
+            .name("session-pty-port-input".to_owned())
+            .spawn(move || {
+                crate::guest_init::runtime::priority::prioritise_current_thread(
+                    "session-pty-port-input",
+                    crate::guest_init::runtime::priority::INTERACTIVE_NICE,
+                );
+                while let Ok(frame) = receiver.recv() {
+                    match frame {
+                        PtyInput::Data(data) => {
+                            if let Err(err) = write_all_retrying_would_block(&mut writer, &data) {
+                                eprintln!(
+                                    "cang-guest-init: failed to write session PTY input: {err:#}"
+                                );
+                                return;
+                            }
+                        }
+                        PtyInput::Resize { rows, cols } => {
+                            if let Err(err) = set_winsize(writer.as_raw_fd(), rows, cols) {
+                                eprintln!(
+                                    "cang-guest-init: failed to size the session PTY: {err:#}"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .context("failed to spawn the console-port PTY input thread")?;
+        Ok(Self {
+            sender,
+            handle: Some(handle),
+        })
+    }
+
+    fn data(&self, data: Vec<u8>) {
+        let _ = self.sender.send(PtyInput::Data(data));
+    }
+
+    fn resize(&self, rows: u16, cols: u16) {
+        let _ = self.sender.send(PtyInput::Resize { rows, cols });
+    }
+
+    /// Stop handing input over. The thread is deliberately *not* joined: it may
+    /// be parked in a write to a PTY whose payload stopped reading, and waiting
+    /// for it would put the pump back where it started.
+    fn shutdown(&mut self) {
+        let (dead_sender, _dead_receiver) = mpsc::channel();
+        let _ = std::mem::replace(&mut self.sender, dead_sender);
+        self.handle.take(); // dropped, not joined: it ends with the process
+    }
 }
 
 /// Serve a client through its post-start handshake and attached session, and
@@ -1892,28 +1950,6 @@ fn write_all_retrying_would_block(file: &mut File, mut data: &[u8]) -> Result<()
         }
     }
     Ok(())
-}
-
-/// Write as much of `data` as the PTY accepts, without waiting.
-///
-/// Returns the bytes it could not hand over. The pump must never park here: a
-/// payload that stops reading (a busy program, a full canonical buffer) would
-/// otherwise wedge the whole session - no output forwarding, no `reap_child`, not
-/// even the exit report - which is exactly what the pressure arm measured (the
-/// host sent 45 input frames, the guest took 4, and the payload's exit was never
-/// reported). The unwritten remainder is retried from the poll loop on POLLOUT.
-fn write_pty_input_available(file: &mut File, data: &[u8]) -> Result<Vec<u8>> {
-    let mut written = 0;
-    while written < data.len() {
-        match file.write(&data[written..]) {
-            Ok(0) => bail!("failed to write PTY input: zero-length write"),
-            Ok(n) => written += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(err) => return Err(err).context("failed to write PTY input"),
-        }
-    }
-    Ok(data[written..].to_vec())
 }
 
 fn drain_detached_pty_output(master_fd: RawFd, terminal_state: &mut TerminalState) -> Result<()> {
@@ -3507,30 +3543,26 @@ mod tests {
     }
 
     #[test]
-    fn unwritten_pty_input_is_handed_back_instead_of_parking_the_pump() {
-        // A payload that stops reading fills the PTY. Parking on POLLOUT here
-        // would stop the pump serving anything else - output, reaping, the exit
-        // report - so the remainder comes back to the caller instead.
+    fn the_pump_hands_pty_input_to_its_own_thread() {
+        // Writing host input into the pty can block (a payload that stops reading
+        // fills the buffer), and the pump is the only thing forwarding output,
+        // reaping the payload and reporting its exit - so the write must not be
+        // the pump's own. Measured before this: a 60 KB burst left 45 KB parked
+        // with the pty never reporting writable again while the payload read
+        // nothing.
         let pty = Pty::open().expect("pty");
-        let mut writer = duplicate_file(&pty.master).expect("writer");
-        set_nonblocking(writer.as_raw_fd(), true).expect("nonblocking");
+        let mut input = PtyInputThread::spawn(&pty.master).expect("input thread");
 
-        // Nothing is reading the slave, so the master's buffer fills.
-        let payload = vec![b'x'; 1 << 20];
-        let mut accepted = 0usize;
-        let mut left = Vec::new();
+        // Nothing reads the slave, so this can never be written; handing it over
+        // still returns immediately, and shutting down cannot wait for the thread.
+        let started = Instant::now();
         for _ in 0..64 {
-            left = write_pty_input_available(&mut writer, &payload[accepted..]).expect("write");
-            let written = payload.len() - accepted - left.len();
-            if written == 0 {
-                break;
-            }
-            accepted += written;
+            input.data(vec![b'x'; 4096]);
         }
-        assert!(accepted > 0, "the PTY accepts at least some input");
+        input.shutdown();
         assert!(
-            !left.is_empty(),
-            "a full PTY must hand the remainder back rather than block"
+            started.elapsed() < Duration::from_millis(500),
+            "neither the hand-off nor the shutdown may wait on the PTY"
         );
     }
 
