@@ -152,11 +152,6 @@ fn run_helper_profiled_inner(
             managed_ready::wait_for_managed_attach_socket(
                 managed,
                 config.exec.as_ref(),
-                // The pump exists only when the guest was told to serve the PTY over
-                // the console port, which the launch config carries.
-                config.guest_config_env.iter().any(|(key, _)| {
-                    key == crate::runtime::session::pty_console_port::PTY_CONSOLE_PORT_ENV
-                }),
                 &mut worker,
             )
         }) {

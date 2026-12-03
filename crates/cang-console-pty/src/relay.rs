@@ -12,10 +12,11 @@
 //! until the far side drains - which is what makes the port's own stall the
 //! guest's backpressure instead of the relay growing without bound.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -148,7 +149,20 @@ pub fn spawn(input: File, output: File, socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Linux's `sun_path` limit, in bytes. The session's socket lives in the task
+/// directory, whose path the caller chooses, so this has to be checked here: the
+/// error `bind` gives otherwise names neither the limit nor the path's length.
+const SOCKET_PATH_LIMIT: usize = 107;
+
 fn bind(socket_path: &Path) -> Result<UnixListener> {
+    let bytes = socket_path.as_os_str().as_bytes().len();
+    if bytes > SOCKET_PATH_LIMIT {
+        bail!(
+            "console-port relay socket '{}' is {bytes} bytes, exceeding the Linux Unix socket \
+             pathname limit of {SOCKET_PATH_LIMIT} bytes",
+            socket_path.display()
+        );
+    }
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create '{}'", parent.display()))?;
@@ -522,6 +536,31 @@ mod tests {
         assert_eq!(read_exact_from(&mut h.guest_reads, 6), b"second");
         std::io::Write::write_all(&mut h.guest_writes, b"hello-2").expect("guest write");
         assert_eq!(read_exact_from(&mut second, 7), b"hello-2");
+    }
+
+    #[test]
+    fn a_socket_path_past_the_platform_limit_is_refused_by_name() {
+        // The session socket lives in the caller-chosen task directory, and the
+        // vsock attach socket it replaced carried this check at allocation. Without
+        // it, `bind` fails with a message that names neither the limit nor the
+        // path's length - and this socket is the session's only terminal transport.
+        let (_temp, _socket, _guest_reads, _guest_writes) = relay_harness();
+        let (input, _keep_input) = UnixStream::pair().expect("pair");
+        let (output, _keep_output) = UnixStream::pair().expect("pair");
+        let deep = PathBuf::from("/tmp")
+            .join("d".repeat(120))
+            .join(PROTO_PTY_PORT_SOCKET);
+        let err = spawn(as_file(input), as_file(output), &deep)
+            .expect_err("a path past the limit must be refused");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("exceeding the Linux Unix socket pathname limit"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains(&format!("{SOCKET_PATH_LIMIT} bytes")),
+            "the error names the limit: {message}"
+        );
     }
 
     #[test]

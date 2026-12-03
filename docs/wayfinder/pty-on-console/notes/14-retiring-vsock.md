@@ -94,3 +94,39 @@ one focused change with the file read end to end. The same applies to the record
 `DEFAULT_ATTACH_PORT`: they are dead but harmless, and their removal has to keep old
 records parsing while `attach_socket_uid`/`gid` stay (the relay socket's hand-over uses
 them).
+
+### Second pass, same day: the readiness module itself
+
+`managed_ready` is now the console-port readiness and nothing else: 1327 -> 721 lines
+(834 deletions, 228 insertions), with the unreachable vsock half removed -
+`ReadyProbeState`, `ReadyProbeError`, `prepare_attach_socket`,
+`repair_attach_socket_with_namespace_root`, `verify_repaired_socket`, the
+`HandshakeProbe` trait and its two probe types, `is_transient_*`, `socket_path_bytes`,
+`HANDSHAKE_PROBE_READ_TIMEOUT`, and `ReadyOptions`' transport selector. What it keeps is
+what a console-port session needs: the pump's status file, the relay socket's hand-over,
+the exec socket's repair, the timeouts, and the namespace-root scope the hand-overs have
+to run inside.
+
+Eleven tests stay, each a subject that still exists (status-file readiness, the exec
+hand-over, the dead-worker report, the partial status file, the timeout arithmetic). The
+eight that went tested the probe and the attach-socket preparation that no longer exist.
+
+**What the deletion exposed.** The vsock socket carried a path-length check at
+allocation; the relay socket - which lives in the caller-chosen *task directory*, and is
+now the session's only terminal transport - carried none. `bind` would have failed with a
+message naming neither the limit nor the path's length. `cang-console-pty`'s `bind` now
+checks the 107-byte `sun_path` limit and names the path, its length and the limit
+(`a_socket_path_past_the_platform_limit_is_refused_by_name`).
+
+Gates: `cang` 846, `cang-guest-init` 441, `cang-console-pty` 21 (17 unit + 4 joint),
+clippy `-D warnings` workspace-wide, fmt, `nix build .#cang`, live smoke 5/5, the
+two-client arm (refused second client, forced takeover).
+
+### What is still not done
+
+The active-task record still carries `managed_attach_socket` and `managed_guest_port`, and
+`CANG_ATTACH_PORT` / `DEFAULT_ATTACH_PORT` still feed the guest's session config and the
+record's compatibility surface. They are dead values now (the guest's session reads the
+console-port name instead), but removing them changes what an older record parses as, and
+`attach_socket_uid`/`gid` must stay because the relay socket's hand-over uses them. That
+is a record-format change with its own tolerance tests, not a rename.
