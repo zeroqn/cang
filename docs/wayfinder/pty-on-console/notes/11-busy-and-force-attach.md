@@ -125,9 +125,33 @@ clean, live smoke 5/5.
 
 ## What is still not covered
 
-- A client that vanishes **without** sending `Detach` (killed, machine asleep) leaves
-  the pump mid-session: the next attach then waits for a greeting. The relay knows
-  when it dropped a client without forwarding a detach, so the same
-  "tell the pump the session ended" step belongs there too.
 - The pump's parked greeting is one frame; a client that reads it and never sends
   `Attach` leaves it spent (the next client waits again).
+
+
+## The vanished-client case, fixed the same way (2026-12-03, later that day)
+
+A client that is *killed* sends no `Detach`, so the pump kept serving a client that
+was gone and every later attach waited for a greeting. Two halves, both measured:
+
+**Relay** - `queue_pump_detach` runs on every path that drops a client (hangup,
+EOF, and the `--force` replacement), so the pump always hears the session ended.
+A client that *did* detach is followed by a second one.
+
+**Pump** - a stray detach lands in the idle handshake, so `ClientResult::Idle`
+now distinguishes "the handshake ended, nothing was served" from
+`Detached` ("a session ended, the greeting is spent"). Only `Detached` parks a
+fresh greeting; `Idle` leaves the parked one alone, because parking another would
+put a stray `Hello` in the next client's stream. Pinned by
+`a_stray_detach_does_not_park_a_second_greeting`.
+
+Live arm: A attaches and proves itself, then `kill -9` on the client (no detach,
+relay logs `client left`), then B attaches -
+
+```
+B exit=0
+AFTER-VANISH-OK
+bash-5.3#
+```
+
+Gates: `cang` 864, `cang-guest-init` 458, clippy `-D warnings` both, fmt clean.

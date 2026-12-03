@@ -166,6 +166,24 @@ fn bind(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+/// Encode a `Detach` into the port's inbound side.
+///
+/// The relay owns client identity, so it also owns telling the pump that a
+/// session ended: a client that vanishes (killed, its host asleep) sends nothing,
+/// and without this the pump keeps serving a client that is gone while every
+/// later attach waits for a greeting. A client that *did* detach is followed by
+/// this second one, which the pump treats as a stray detach from its idle
+/// handshake and ignores - it keeps exactly one greeting parked.
+fn queue_pump_detach(to_port: &mut Vec<u8>) {
+    let mut detach = Vec::new();
+    match cang_attach_protocol::write_frame(&mut detach, &cang_attach_protocol::Frame::Detach) {
+        Ok(()) => to_port.extend_from_slice(&detach),
+        Err(err) => {
+            tracing::debug!("cang-pty-port-relay: could not encode the detach: {err}");
+        }
+    }
+}
+
 fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -276,17 +294,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                 // where it parks a fresh greeting for this client.
                                 // Queued output belonged to the client that left.
                                 to_client.clear();
-                                let mut detach = Vec::new();
-                                if let Err(err) = cang_attach_protocol::write_frame(
-                                    &mut detach,
-                                    &cang_attach_protocol::Frame::Detach,
-                                ) {
-                                    tracing::debug!(
-                                        "cang-pty-port-relay: could not encode the detach: {err}"
-                                    );
-                                } else {
-                                    to_port.extend_from_slice(&detach);
-                                }
+                                queue_pump_detach(&mut to_port);
                                 client = Some(stream);
                                 tracing::debug!(
                                     "cang-pty-port-relay: client took the port (force)"
@@ -317,6 +325,9 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                 tracing::debug!("cang-pty-port-relay: client left");
                 to_client.clear();
                 to_port.clear();
+                // The client may have left without a detach; the pump must hear
+                // the session ended either way.
+                queue_pump_detach(&mut to_port);
                 client = None;
                 continue;
             }
@@ -326,6 +337,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                         tracing::debug!("cang-pty-port-relay: client closed");
                         to_client.clear();
                         to_port.clear();
+                        queue_pump_detach(&mut to_port);
                         client = None;
                         continue;
                     }
@@ -483,6 +495,12 @@ mod tests {
             assert_eq!(read_exact_from(&mut h.guest_reads, 5), b"first");
         }
         let mut second = connect_with_preamble(&h.socket, RELAY_PREAMBLE_ATTACH);
+        // The client that left announced nothing, so the relay tells the pump
+        // its session ended before this client's bytes.
+        assert_eq!(
+            cang_attach_protocol::read_frame(&mut h.guest_reads).expect("detach frame"),
+            Some(cang_attach_protocol::Frame::Detach)
+        );
         std::io::Write::write_all(&mut second, b"second").expect("second write");
         assert_eq!(read_exact_from(&mut h.guest_reads, 6), b"second");
         std::io::Write::write_all(&mut h.guest_writes, b"hello-2").expect("guest write");
@@ -584,6 +602,20 @@ mod tests {
         assert_eq!(read_exact_from(&mut guest_reads, 8), b"takeover");
         std::io::Write::write_all(&mut guest_writes, b"hello-2").expect("guest write");
         assert_eq!(read_exact_from(&mut second, 7), b"hello-2");
+    }
+
+    #[test]
+    fn a_client_that_vanishes_is_reported_to_the_pump() {
+        // A killed client sends no detach. The pump would then keep serving it,
+        // and every later attach would wait for a greeting that never comes.
+        let (_temp, socket, mut guest_reads, _guest_writes) = relay_harness();
+        let client = connect_with_preamble(&socket, RELAY_PREAMBLE_ATTACH);
+        drop(client);
+        assert_eq!(
+            cang_attach_protocol::read_frame(&mut guest_reads).expect("detach frame"),
+            Some(cang_attach_protocol::Frame::Detach),
+            "the pump is told the session ended even though the client said nothing"
+        );
     }
 
     #[test]

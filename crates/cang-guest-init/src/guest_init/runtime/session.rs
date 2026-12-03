@@ -267,7 +267,7 @@ fn run_pre_start_event_loop(
                     result => result,
                 };
                 match result {
-                    ClientResult::Detached => {
+                    ClientResult::Detached | ClientResult::Idle => {
                         return run_event_loop(
                             pty.master,
                             child,
@@ -843,6 +843,14 @@ fn run_port_event_loop(
                     greeting_pending = true;
                     continue;
                 }
+                ClientResult::Idle => {
+                    // Nothing was served - a client that vanished without a
+                    // detach makes the relay send one, and that stray detach
+                    // lands here. The greeting parked for the next client is
+                    // untouched, so parking another would duplicate it.
+                    greeting_pending = true;
+                    continue;
+                }
                 ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
                 ClientResult::Takeover(_) => {
                     unreachable!("the console port has no takeover path")
@@ -953,8 +961,9 @@ fn serve_attached_client_over_port(
     greeting_pending: bool,
 ) -> Result<ClientResult> {
     if !port_post_start_handshake(master, port, terminal_state, greeting_pending)? {
-        // The host went away before it attached: nothing to serve.
-        return Ok(ClientResult::Detached);
+        // The host went away before it attached: nothing to serve, and the
+        // greeting parked for it is still there.
+        return Ok(ClientResult::Idle);
     }
     crate::guest_init::runtime::priority::prioritise_current_thread(
         "session-pty-port-pump",
@@ -1165,7 +1174,10 @@ fn run_event_loop(
                 attach_profile,
                 pty_forwarding_mode,
             )? {
-                ClientResult::Detached => continue,
+                // The port's `Idle` cannot originate here (this is the vsock
+                // path), but it means the same thing as `Detached`: wait for the
+                // next client.
+                ClientResult::Detached | ClientResult::Idle => continue,
                 ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
                 ClientResult::Takeover(_) => {
                     unreachable!("a forced takeover is served, not returned")
@@ -1177,7 +1189,13 @@ fn run_event_loop(
 
 #[derive(Debug)]
 enum ClientResult {
+    /// A served session ended; the session's greeting is spent, so a new one
+    /// must be parked before the next client can attach.
     Detached,
+    /// The post-start handshake ended before any session was served (the host
+    /// went away, or a stray detach arrived). A greeting is already parked, and
+    /// parking another would leave a second `Hello` in the client's stream.
+    Idle,
     ChildExited(i32),
     /// `cang attach --force` took the session over from the client that held it.
     /// The new client has only been told the session was busy, so it still needs
@@ -3401,6 +3419,48 @@ mod tests {
         attach_profile::clear_process_env();
 
         assert!(std::env::var(attach_profile::ATTACH_PROFILE_ENV).is_err());
+    }
+
+    #[test]
+    fn a_stray_detach_does_not_park_a_second_greeting() {
+        // The relay tells the pump a session ended even when the client vanished
+        // silently, so a client that *did* detach is followed by a second one.
+        // It lands in the idle handshake, and parking another greeting there
+        // would put a stray `Hello` in the next client's stream.
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        // SAFETY: the stream is consumed, so its descriptor has one owner.
+        let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
+        let mut port = crate::guest_init::runtime::pty_port::PortTransport::from_file(port_file)
+            .expect("transport");
+        let pty = Pty::open().expect("pty");
+        let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
+
+        let mut peer = peer;
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        queue_greeting(&mut port).expect("greeting");
+        let mut encoded = Vec::new();
+        cang_attach_protocol::write_frame(&mut encoded, &Frame::Detach).expect("detach");
+        std::io::Write::write_all(&mut peer, &encoded).expect("write detach");
+
+        // A stray detach ends the handshake without serving a session.
+        let idle = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state, true)
+            .expect("handshake");
+        assert!(!idle, "a stray detach is not an attach");
+
+        // Exactly one greeting is waiting, not two.
+        assert!(matches!(
+            cang_attach_protocol::read_frame(&mut peer).expect("first frame"),
+            Some(Frame::Hello { .. })
+        ));
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .expect("short timeout");
+        assert!(
+            cang_attach_protocol::read_frame(&mut peer).is_err(),
+            "no second greeting may follow a stray detach"
+        );
+        let _ = pty.master.as_raw_fd();
     }
 
     #[test]
