@@ -72,3 +72,19 @@ repost, or our per-descriptor loop); if the 4 KiB arm is far slower, it is per
 message. Then extend the hermetic rig to time `flush_rx` for 1 MiB into a mocked
 128-buffer ring, which separates our per-descriptor cost from the guest's without a
 boot.
+
+## `VIRTIO_RING_F_EVENT_IDX`: tried, and not viable through this crate
+
+Re-advertising the feature after the wake-up fix looked like free throughput (it
+saves kicks). It wedges the device instead: with the flag negotiated, the
+disable/accept/work/enable loop never exits, because
+`VringRwLock::enable_notification()` keeps answering "more work arrived while
+notifications were off" for these queues. One launch produced **6,617,104**
+`relay-pump` lines before the guest starved and cang's attach readiness failed
+("managed attach readiness pipe closed before READY"). The window re-check that
+EVENT_IDX exists for cannot be trusted through this crate, and the gain is small
+either way - the pump already kicks once per FUSE message, not once per chunk - so
+the feature stays unadvertised and the code says so.
+
+If it is ever worth revisiting: the loop needs a different exit condition (progress
+made, or the ring's own avail index changing) rather than the crate's reply.
