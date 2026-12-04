@@ -506,6 +506,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
         let unique = u64::from_le_bytes(request[8..16].try_into().unwrap());
         outcome.requests += 1;
         let started = monotonic_nanos();
+        log(&format!(
+            "relay-pump: req op={opcode} unique={unique} len={total} -> guest"
+        ));
 
         if outcome.dead {
             write_fd_all(fuse_fd, &error_reply(unique, libc::EIO))?;
@@ -524,9 +527,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
         // on, or the reply stream shifts by one message.
         if opcode == FORGET || opcode == BATCH_FORGET {
             log(&format!(
-            "relay-pump: req op={opcode} unique={unique} len={total} -> guest"
-        ));
-        if let Err(err) = transport.write_all(&request[..total]) {
+                "relay-pump: req op={opcode} unique={unique} len={total} (no reply expected)"
+            ));
+            if let Err(err) = transport.write_all(&request[..total]) {
                 log(&format!(
                     "relay-pump: write to guest failed: {err} -> EIO mode"
                 ));

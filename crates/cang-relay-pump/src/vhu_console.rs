@@ -54,7 +54,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -142,21 +142,26 @@ struct VirtioConsoleConfig {
 unsafe impl ByteValued for VirtioConsoleConfig {}
 
 /// What the pump thread and the vring worker share.
+/// Guest->host chunks waiting for the pump.
+#[derive(Default)]
+struct GuestQueue {
+    chunks: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Set when the device is gone, so the pump's read reports EOF instead of
+    /// waiting for a chunk that will never come.
+    closed: bool,
+}
+
+/// What the pump thread and the vring worker share: the request channel and the
+/// kick that wakes the worker for it. The guest->host side is deliberately *not*
+/// here - it lives in `GuestQueue`, whose lock is what makes the wake-up exact.
 struct Shared {
     /// FUSE requests, from the pump.
     to_guest: Receiver<Vec<u8>>,
-    /// Guest bytes, to the pump. Unbounded is safe: the guest cannot put more
-    /// than its ring holds in flight before it blocks in `wait_port_writable`.
-    from_guest: std::sync::mpsc::Sender<Vec<u8>>,
-    /// The pump's wake pipe: one byte per queued chunk, so its `poll(2)` set
-    /// sees guest data the way it used to see a readable socket.
-    notify: RawFd,
     /// The pump's kick eventfd, registered with the epoll handler. The backend
     /// reads it back when it handles that event, or the level-triggered event
     /// re-fires forever.
     kick: Arc<EventFd>,
-    /// Set when the frontend is gone: the pump must see EOF, not a stall.
-    dead: Arc<AtomicBool>,
 }
 
 pub struct ConsoleBackend {
@@ -168,9 +173,10 @@ pub struct ConsoleBackend {
     /// The guest has opened the port (`PORT_OPEN` value 1): host->guest writes
     /// are safe from here on.
     guest_open: Arc<AtomicBool>,
-    /// Guest->host bytes queued for the pump and not yet read by it. Shared with
-    /// the transport, which decrements as the pump consumes them.
-    from_guest_bytes: Arc<AtomicUsize>,
+    /// Guest->host queue shared with the transport.
+    from_guest: Arc<Mutex<GuestQueue>>,
+    /// The eventfd announcing a non-empty queue.
+    signal: Arc<EventFd>,
     port_name: String,
     mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
     acked_features: u64,
@@ -189,7 +195,8 @@ impl ConsoleBackend {
     fn new(
         shared: Arc<Mutex<Shared>>,
         guest_open: Arc<AtomicBool>,
-        from_guest_bytes: Arc<AtomicUsize>,
+        from_guest: Arc<Mutex<GuestQueue>>,
+        signal: Arc<EventFd>,
         port_name: String,
         debug: bool,
     ) -> Self {
@@ -197,7 +204,8 @@ impl ConsoleBackend {
             debug,
             shared,
             guest_open,
-            from_guest_bytes,
+            from_guest,
+            signal,
             port_name,
             mem: None,
             acked_features: 0,
@@ -214,12 +222,6 @@ impl ConsoleBackend {
     /// `GuestMemoryLoadGuard` only *derefs* to `GuestMemoryMmap`; both
     /// `Queue::iter` and `DescriptorChain::reader` need the memory type itself,
     /// so the guard is held here and the reference is taken from it.
-    /// Guest->host bytes queued for the pump and not yet read by it, for the
-    /// diagnostics line only: it is a counter, not a gate (see `flush_tx`).
-    fn from_guest_queued(&self) -> usize {
-        self.from_guest_bytes.load(Ordering::SeqCst)
-    }
-
     fn memory(&self) -> GuestMemoryLoadGuard<GuestMemoryMmap> {
         self.mem
             .as_ref()
@@ -455,24 +457,23 @@ impl ConsoleBackend {
                 continue;
             }
             let bytes_len = bytes.len();
-            let shared = self.shared.lock().unwrap();
-            if shared.from_guest.send(bytes).is_err() {
-                shared.dead.store(true, Ordering::SeqCst);
-                drop(shared);
-                break;
-            }
-            self.from_guest_bytes.fetch_add(bytes_len, Ordering::SeqCst);
+            let queued = {
+                let mut queue = self.from_guest.lock().unwrap();
+                if queue.closed {
+                    break;
+                }
+                queue.bytes += bytes_len;
+                queue.chunks.push_back(bytes);
+                queue.bytes
+            };
             if self.debug {
                 eprintln!(
-                    "relay-pump: vhu-console tx chunk={bytes_len} queued={} (mark {FROM_GUEST_HIGH_WATER})",
-                    self.from_guest_queued()
+                    "relay-pump: vhu-console tx chunk={bytes_len} queued={queued} (mark {FROM_GUEST_HIGH_WATER})"
                 );
             }
-            let notify = shared.notify;
-            drop(shared);
-            // Wake the pump: it polls this pipe instead of the old socket.
-            let byte = [1u8];
-            let _ = unsafe { libc::write(notify, byte.as_ptr().cast(), 1) };
+            // Arm the pump only after the chunk is visible, and under the same
+            // lock the pump clears under, so a wake-up is never a phantom.
+            let _ = self.signal.write(1);
         }
         if used {
             let _ = vring.signal_used_queue();
@@ -493,6 +494,7 @@ impl ConsoleBackend {
         let mem = self.memory();
         let mem_ref: &GuestMemoryMmap = &mem;
         let mut used = false;
+        let mut delivered = 0usize;
         loop {
             self.fill_out();
             if self.out_pos >= self.out.len() {
@@ -533,10 +535,14 @@ impl ConsoleBackend {
                 continue;
             }
             self.out_pos += take;
+            delivered += take;
             if vring.add_used(desc_chain.head_index(), take as u32).is_err() {
                 break;
             }
             used = true;
+        }
+        if self.debug && delivered > 0 {
+            eprintln!("relay-pump: vhu-console rx delivered={delivered} left={}", self.out.len() - self.out_pos);
         }
         if self.out_pos >= self.out.len() {
             self.out.clear();
@@ -684,12 +690,11 @@ impl VhostUserBackendMut for ConsoleBackend {
 /// set watches for guest data.
 pub struct RelayTransport {
     to_guest: SyncSender<Vec<u8>>,
-    from_guest: Receiver<Vec<u8>>,
+    from_guest: Arc<Mutex<GuestQueue>>,
+    signal: Arc<EventFd>,
     kick: Arc<EventFd>,
-    notify: RawFd,
     dead: Arc<AtomicBool>,
     guest_open: Arc<AtomicBool>,
-    from_guest_bytes: Arc<AtomicUsize>,
     pending: Vec<u8>,
     pending_pos: usize,
 }
@@ -724,21 +729,40 @@ impl Read for RelayTransport {
             if self.is_dead() {
                 return Ok(0);
             }
-            match self.from_guest.recv() {
-                Ok(bytes) => {
-                    // One pipe byte was written per queued chunk; consuming the
-                    // chunk consumes its wake-up, so an empty queue leaves the
-                    // pipe empty and the pump's `poll(2)` blocks again.
-                    drain_one(self.notify);
-                    self.from_guest_bytes
-                        .fetch_sub(bytes.len(), Ordering::SeqCst);
-                    self.pending = bytes;
+            {
+                // Clear the signal **before** looking at the queue, and under the
+                // same lock the device pushes under. The order is the whole point:
+                // a push after the clear re-arms the count, so the `poll` below
+                // cannot sleep through it, and a count left over from a chunk that
+                // was already consumed cannot survive into the next iteration -
+                // which is what made `poll` report a readable transport with an
+                // empty queue and sent the pump into a blocking idle read while the
+                // kernel's request sat unread in /dev/fuse.
+                let mut queue = self.from_guest.lock().unwrap();
+                let _ = self.signal.read();
+                if let Some(chunk) = queue.chunks.pop_front() {
+                    queue.bytes -= chunk.len();
+                    self.pending = chunk;
                     self.pending_pos = 0;
+                    continue;
                 }
-                Err(_) => {
+                if queue.closed {
                     self.dead.store(true, Ordering::SeqCst);
                     return Ok(0);
                 }
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.signal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
         }
     }
@@ -769,13 +793,9 @@ impl Write for RelayTransport {
 
 impl AsRawFd for RelayTransport {
     fn as_raw_fd(&self) -> RawFd {
-        self.notify
-    }
-}
-
-impl Drop for RelayTransport {
-    fn drop(&mut self) {
-        let _ = unsafe { libc::close(self.notify) };
+        // Readable exactly while a chunk is queued: armed after the push, cleared
+        // under the queue lock. That is what keeps the pump's idle path honest.
+        self.signal.as_raw_fd()
     }
 }
 
@@ -787,29 +807,21 @@ impl Drop for RelayTransport {
 /// dials, it does not listen.
 pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTransport> {
     let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    let (from_guest_tx, from_guest_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let kick = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the rx eventfd")?);
+    let signal = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the wake eventfd")?);
     let dead = Arc::new(AtomicBool::new(false));
     let guest_open = Arc::new(AtomicBool::new(false));
-    let from_guest_bytes = Arc::new(AtomicUsize::new(0));
-
-    let mut pipe = [0i32; 2];
-    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(io::Error::last_os_error()).context("failed to create the pump's wake pipe");
-    }
-    let (notify_read, notify_write) = (pipe[0], pipe[1]);
+    let from_guest = Arc::new(Mutex::new(GuestQueue::default()));
 
     let shared = Arc::new(Mutex::new(Shared {
         to_guest: to_guest_rx,
-        from_guest: from_guest_tx,
-        notify: notify_write,
         kick: Arc::clone(&kick),
-        dead: Arc::clone(&dead),
     }));
     let backend = Arc::new(RwLock::new(ConsoleBackend::new(
         Arc::clone(&shared),
         Arc::clone(&guest_open),
-        Arc::clone(&from_guest_bytes),
+        Arc::clone(&from_guest),
+        Arc::clone(&signal),
         port_name.to_owned(),
         debug,
     )));
@@ -817,6 +829,8 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
     let thread_backend = Arc::clone(&backend);
     let thread_dead = Arc::clone(&dead);
     let thread_kick = Arc::clone(&kick);
+    let thread_queue = Arc::clone(&from_guest);
+    let thread_signal = Arc::clone(&signal);
     let socket_display = socket.display().to_string();
     let socket = socket.to_path_buf();
     thread::Builder::new()
@@ -831,7 +845,7 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
                 Err(err) => {
                     eprintln!("relay-pump: failed to create the console device: {err}");
                     thread_dead.store(true, Ordering::SeqCst);
-                    wake(notify_write);
+                    close_guest_queue(&thread_queue, &thread_signal);
                     return;
                 }
             };
@@ -843,20 +857,26 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
                 ) {
                     eprintln!("relay-pump: failed to register the console kick: {err}");
                     thread_dead.store(true, Ordering::SeqCst);
-                    wake(notify_write);
+                    close_guest_queue(&thread_queue, &thread_signal);
                     return;
                 }
             }
-            if let Err(err) = daemon.serve(&socket)
-                && !thread_dead.load(Ordering::SeqCst)
-            {
-                eprintln!(
+            // Always say how the serve loop ended: an `Ok` return here means the
+            // frontend hung up, and that is indistinguishable from a stall unless
+            // it is named - the pump then sees EOF on the transport and answers
+            // every later request with EIO.
+            match daemon.serve(&socket) {
+                Ok(()) => eprintln!(
+                    "relay-pump: the console device's serve loop ended on '{}' (the frontend hung up)",
+                    socket.display()
+                ),
+                Err(err) => eprintln!(
                     "relay-pump: the console device stopped on '{}': {err}",
                     socket.display()
-                );
+                ),
             }
             thread_dead.store(true, Ordering::SeqCst);
-            wake(notify_write);
+            close_guest_queue(&thread_queue, &thread_signal);
         })
         .context("failed to start the console device thread")?;
 
@@ -865,64 +885,55 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
     }
     Ok(RelayTransport {
         to_guest: to_guest_tx,
-        from_guest: from_guest_rx,
+        from_guest,
+        signal,
         kick,
-        notify: notify_read,
         dead,
         guest_open,
-        from_guest_bytes,
         pending: Vec::new(),
         pending_pos: 0,
     })
 }
 
 /// Consume one wake-up byte, if there is one.
-fn drain_one(fd: RawFd) {
-    let mut byte = [0u8; 1];
-    let _ = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
-}
-
-fn wake(fd: RawFd) {
-    let byte = [1u8];
-    let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
+/// Wake the pump out of its signal wait: closing the queue and arming the
+/// eventfd is what makes its `read` return EOF.
+fn close_guest_queue(queue: &Arc<Mutex<GuestQueue>>, signal: &Arc<EventFd>) {
+    queue.lock().unwrap().closed = true;
+    let _ = signal.write(1);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
 
     /// A transport wired to raw channels, without a device: the data path the
     /// pump sees (`Write` -> channel -> `Read`) is what these arms pin.
-    fn transport_for_test() -> (
+    /// The pump's end, plus the handles the device side would hold.
+    type TestTransport = (
         RelayTransport,
         Receiver<Vec<u8>>,
-        std::sync::mpsc::Sender<Vec<u8>>,
-    ) {
+        Arc<Mutex<GuestQueue>>,
+        Arc<EventFd>,
+    );
+
+    fn transport_for_test() -> TestTransport {
         let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let (from_guest_tx, from_guest_rx) = channel::<Vec<u8>>();
-        let mut pipe = [0i32; 2];
-        assert_eq!(
-            unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
-            0
-        );
+        let from_guest = Arc::new(Mutex::new(GuestQueue::default()));
+        let signal = Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd"));
         let kick = Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd"));
         let transport = RelayTransport {
             to_guest: to_guest_tx,
-            from_guest: from_guest_rx,
+            from_guest: Arc::clone(&from_guest),
+            signal: Arc::clone(&signal),
             kick,
-            notify: pipe[0],
             dead: Arc::new(AtomicBool::new(false)),
             guest_open: Arc::new(AtomicBool::new(false)),
-            from_guest_bytes: Arc::new(AtomicUsize::new(0)),
             pending: Vec::new(),
             pending_pos: 0,
         };
-        (transport, to_guest_rx, from_guest_tx)
+        (transport, to_guest_rx, from_guest, signal)
     }
-
-    /// A FUSE message written by the pump reaches the backend in one piece and
-    /// in order, and guest bytes come back in one piece.
 
     /// `pop_descriptor_chain` is the descriptor discipline this device rests on
     /// (one chain per message, never a batch), so its semantics are pinned here
@@ -951,14 +962,21 @@ mod tests {
 
     #[test]
     fn frames_cross_the_transport_in_order() {
-        let (mut transport, to_guest, from_guest) = transport_for_test();
+        let (mut transport, to_guest, from_guest, signal) = transport_for_test();
         transport.write_all(&[1, 2, 3]).expect("write one");
         transport.write_all(&[4, 5]).expect("write two");
         assert_eq!(to_guest.try_recv().expect("request one"), vec![1, 2, 3]);
         assert_eq!(to_guest.try_recv().expect("request two"), vec![4, 5]);
 
-        from_guest.send(vec![9, 8]).expect("reply one");
-        from_guest.send(vec![7]).expect("reply two");
+        // The pump's own path: push under the queue lock, then arm the signal.
+        {
+            let mut queue = from_guest.lock().unwrap();
+            queue.bytes += 2;
+            queue.chunks.push_back(vec![9, 8]);
+            queue.bytes += 1;
+            queue.chunks.push_back(vec![7]);
+        }
+        signal.write(1).expect("arm the signal");
         let mut got = [0u8; 3];
         transport
             .read_exact(&mut got)
@@ -971,7 +989,7 @@ mod tests {
     /// the pump waits on before mounting.
     #[test]
     fn the_guest_open_flag_is_what_gates_the_mount() {
-        let (transport, _to_guest, _from_guest) = transport_for_test();
+        let (transport, _to_guest, _from_guest, _signal) = transport_for_test();
         let flag = transport.guest_open();
         assert!(!flag.load(Ordering::SeqCst));
         flag.store(true, Ordering::SeqCst);

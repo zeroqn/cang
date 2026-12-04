@@ -162,7 +162,20 @@ fn main() -> Result<()> {
                     eprintln!("{line}");
                 }
             });
-        pump::relay(fuse_fd, &mut transport, &mut stats, log).context("workspace relay stopped")?
+        // `CANG_RELAY_PUMP_SERIAL=1` drops the transport from the poll set, which
+        // is the shape that shipped before note 66: a guest-originated frame can
+        // then only be delivered while a request is in flight. It exists as a
+        // measurement arm for the idle-transport wake-up race (a wake byte that
+        // lands after the pump has already drained the pipe makes `poll` report a
+        // readable transport with nothing behind it, and the pump then waits for a
+        // frame the guest is not sending), not as a user-facing switch.
+        if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
+            pump::relay_serial_control(fuse_fd, &mut transport, &mut stats, log)
+                .context("workspace relay stopped")?
+        } else {
+            pump::relay(fuse_fd, &mut transport, &mut stats, log)
+                .context("workspace relay stopped")?
+        }
     };
     stats.flush();
     let _ = transport.flush();
