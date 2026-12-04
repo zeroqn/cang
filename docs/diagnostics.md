@@ -17,11 +17,8 @@ for `--log-level debug`; otherwise a scalar/global `RUST_LOG` value such as
 `debug` or `trace` can enable cang tracing. Target-specific `RUST_LOG` filters
 still drive Rust tracing, but are not guessed into a libkrun numeric level.
 
-The workspace relay's host pump (`relay-pump`) follows the same switch. It is
-also the *device* for the relay's virtio-console port (a vhost-user backend), so
-its progress lines include the guest opening that port and the device thread
-stopping. Those lines - the mount, the negotiated INIT shape, and the
-transport's death
+The workspace relay's host pump (`relay-pump`) follows the same switch. Its
+progress lines - the mount, the negotiated INIT shape, and the transport's death
 (`the transport stopped while idle (...) -> EIO mode, mount kept`) - are
 diagnostics rather than launch output: its stderr is the launch's own output, so
 a launch prints none of them unless the level is `debug` or `trace`. cang sets
@@ -202,6 +199,39 @@ cang --pty=raw,focus-report-guard,trace
 cang --pty=raw,no-focus-input,trace
 CANG_TERMINAL_TRACE=1 cang --pty=normalize
 ```
+
+## Workspace relay direction benchmark
+
+`--workspace-relay`'s traffic is a FUSE filesystem the guest serves and the host
+mounts, so a transport question is always a direction question: the bytes that
+matter are the ones the guest sends back, which on the wire are the **replies**
+of the host kernel's READs. `scripts/cang-relay-direction-benchmark.sh` measures
+that lane, with host writes (the request lane) as the control arm in the same
+launch:
+
+```bash
+scripts/cang-relay-direction-benchmark.sh \
+  --workspace-disk /var/tmp/bench.raw --size-mib 256 --iterations 3
+```
+
+It boots one VM per iteration with `--workspace-relay --profile
+--preserve-debug`, has the guest create a `SIZE` MiB file in `/workspace`, reads
+it from the host through the mount (guest-to-host) and writes a second file
+(host-to-guest), then stops the payload through the mount itself. The pump's own
+per-operation TSV (`relay.stats.tsv`, one row per relayed op with
+`opcode unique req_len reply_len nanos status`) is copied out and aggregated, so
+the report scores bytes *by lane* - READ replies for guest-to-host, WRITE
+requests for host-to-guest - instead of trusting the label, and prints p50/p95/p99
+per opcode. `metrics.jsonl`, `summary.json` and `report.txt` land under
+`.cang-bench/relay-direction/<timestamp>/`.
+
+`--self-test` drives the aggregation over a synthetic TSV with no VM (it is how
+the parser is kept honest when the only other evidence needs a boot), and
+`--dry-run` prints the exact launch and `dd` commands. `--label` names the row,
+defaulting to the branch name, which is what makes two worktrees comparable: run
+it in the vsock tree and in the vhost-user console tree and compare rows whose
+label differs. Guest page cache is deliberately warm - that isolates the
+transport - and the write arm grows the workspace disk by `SIZE` per iteration.
 
 ## PTY benchmark
 
