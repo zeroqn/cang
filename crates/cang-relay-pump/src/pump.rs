@@ -523,7 +523,10 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
         // FORGET and BATCH_FORGET have no reply by protocol: relay them and move
         // on, or the reply stream shifts by one message.
         if opcode == FORGET || opcode == BATCH_FORGET {
-            if let Err(err) = transport.write_all(&request[..total]) {
+            log(&format!(
+            "relay-pump: req op={opcode} unique={unique} len={total} -> guest"
+        ));
+        if let Err(err) = transport.write_all(&request[..total]) {
                 log(&format!(
                     "relay-pump: write to guest failed: {err} -> EIO mode"
                 ));
@@ -557,7 +560,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             continue;
         }
 
-        let reply_len = match read_reply_message(transport, &mut reply, &notifications) {
+        let reply_len = match read_reply_message(transport, &mut reply, &notifications, &log) {
             Ok(Some(len)) => len,
             Ok(None) => {
                 log("relay-pump: guest transport closed -> EIO mode, mount kept");
@@ -756,6 +759,7 @@ fn read_reply_message<T: Read>(
     transport: &mut T,
     reply: &mut [u8],
     notifications: &Notifications,
+    log: &RelayLog,
 ) -> std::io::Result<Option<usize>> {
     loop {
         let len = match read_transport_header(transport, reply)? {
@@ -771,7 +775,12 @@ fn read_reply_message<T: Read>(
         if len > OUT_HEADER_LEN {
             transport.read_exact(&mut reply[OUT_HEADER_LEN..len])?;
         }
-        if u64::from_le_bytes(reply[8..16].try_into().unwrap()) != 0 {
+        let unique = u64::from_le_bytes(reply[8..16].try_into().unwrap());
+        log(&format!(
+            "relay-pump: frame len={len} unique={unique} error={}",
+            i32::from_le_bytes(reply[4..8].try_into().unwrap())
+        ));
+        if unique != 0 {
             return Ok(Some(len));
         }
         // A notification ahead of the reply goes to the writer thread and the
