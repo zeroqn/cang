@@ -1,0 +1,30 @@
+[package]
+name = "vhost-device-scmi"
+version = "0.4.0"
+authors = ["Milan Zamazal <mzamazal@redhat.com>"]
+description = "vhost-user SCMI backend device"
+repository = "https://github.com/rust-vmm/vhost-device"
+readme = "README.md"
+keywords = ["scmi", "vhost", "virt", "backend"]
+license = "Apache-2.0 OR BSD-3-Clause"
+edition = "2021"
+
+[dependencies]
+clap = { version = "4.6",  features = ["derive"] }
+env_logger = "0.11"
+itertools = "0.15"
+log = "0.4"
+thiserror = "2.0"
+vhost = { workspace = true }
+vhost-user-backend = { workspace = true }
+virtio-bindings = { workspace = true }
+virtio-queue = { workspace = true }
+vm-memory = { workspace = true }
+vmm-sys-util = { workspace = true }
+
+[dev-dependencies]
+assert_matches = "1.5"
+virtio-queue = { workspace = true, features = ["test-utils"] }
+
+[lints]
+workspace = true
