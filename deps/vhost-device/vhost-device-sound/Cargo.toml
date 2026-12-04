@@ -1,0 +1,51 @@
+[package]
+name = "vhost-device-sound"
+version = "0.3.0"
+authors = ["Manos Pitsidianakis <manos.pitsidianakis@linaro.org>", "Dorinda Bassey <dbassey@redhat.com>", "Matias Ezequiel Vara Larsen <mvaralar@redhat.com>"]
+description = "A virtio-sound device using the vhost-user protocol."
+repository = "https://github.com/rust-vmm/vhost-device"
+readme = "README.md"
+keywords = ["vhost", "sound", "virtio-sound", "virtio-snd", "virtio"]
+categories = ["multimedia::audio", "virtualization"]
+license = "Apache-2.0 OR BSD-3-Clause"
+edition = "2021"
+
+[features]
+xen = ["vm-memory/xen", "vhost/xen", "vhost-user-backend/xen"]
+default = ["alsa-backend", "pw-backend", "gst-backend"]
+alsa-backend = ["dep:alsa"]
+pw-backend = ["pw"]
+gst-backend = ["dep:gst", "dep:gst-app", "dep:gst-audio"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+env_logger = "0.11"
+log = "0.4"
+thiserror = "2.0"
+vhost = { workspace = true }
+vhost-user-backend = { workspace = true }
+virtio-bindings = { workspace = true }
+virtio-queue = { workspace = true }
+vm-memory = { workspace = true }
+vmm-sys-util = { workspace = true }
+
+# Make alsa and pipewire backends available only on gnu
+[target.'cfg(target_env = "gnu")'.dependencies]
+alsa = { version = "0.12", optional = true }
+pw = { package = "pipewire", version = "0.9.2", optional = true }
+gst = { package = "gstreamer", version = "0.24.2", optional = true, features = ["v1_24"] }
+gst-app = { package = "gstreamer-app", version = "0.24.2", optional = true, features = ["v1_24"] }
+gst-audio = {package = "gstreamer-audio", version = "0.24.2", optional = true, features = ["v1_24"] }
+
+[dev-dependencies]
+rstest = "0.29.0"
+tempfile = "3.27"
+virtio-queue = { workspace = true, features = ["test-utils"] }
+vm-memory = { workspace = true, features = ["backend-mmap", "backend-atomic"] }
+
+[target.'cfg(target_env = "gnu")'.dev-dependencies]
+rand = { version = "0.10.0" }
+rusty-fork = { version = "0.3.1" }
+
+[lints]
+workspace = true
