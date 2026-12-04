@@ -1007,4 +1007,131 @@ mod tests {
         };
         assert_eq!(cmd.as_slice(), &[0, 0, 0, 0, 6, 0, 1, 0]);
     }
+    /// A hermetic device rig: real vrings in user memory, our backend driven
+    /// directly. Every descriptor question the live arm raised costs a boot to
+    /// answer there; here it costs milliseconds, so the discipline is pinned:
+    ///
+    /// * a descriptor popped out of the avail ring always comes back through
+    ///   `add_used` - a batch that stops early strands the guest's buffers
+    ///   forever, which is exactly what happened on the first live arm;
+    /// * the control queue writes one message per pass and leaves the rest of the
+    ///   ring untouched (the guest re-offers a control buffer only after it
+    ///   reclaims a used one);
+    /// * the data rx queue never hands back a zero-length used entry.
+    mod rig {
+        use super::*;
+        use vm_memory::Bytes as _;
+        use virtio_queue::mock::MockSplitQueue;
+        use virtio_queue::{QueueOwnedT, QueueT};
+
+        fn mem() -> GuestMemoryMmap {
+            GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x40000)])
+                .expect("guest memory")
+        }
+
+        fn backend(
+            mem: &GuestMemoryMmap,
+            port_name: &str,
+        ) -> ConsoleBackend {
+            let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+            // The pump's end is never driven here; keep the sender alive so the
+            // receiver does not report a disconnect.
+            std::mem::forget(to_guest_tx);
+            let shared = Arc::new(Mutex::new(Shared {
+                to_guest: to_guest_rx,
+                kick: Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd")),
+            }));
+            let mut backend = ConsoleBackend::new(
+                shared,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(Mutex::new(GuestQueue::default())),
+                Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd")),
+                port_name.to_owned(),
+                false,
+            );
+            backend
+                .update_memory(GuestMemoryAtomic::new(mem.clone()))
+                .expect("memory");
+            backend
+        }
+
+        /// Point a vring's queue at a `MockSplitQueue`'s tables, the way a
+        /// frontend would after `SET_VRING_ADDR`.
+        fn attach(vring: &VringRwLock, mock: &MockSplitQueue<GuestMemoryMmap>) {
+            let desc = mock.desc_table_addr().0;
+            let avail = mock.avail_addr().0;
+            let used = mock.used_addr().0;
+            // One scope: the guard `get_mut()` hands back is a temporary, and a
+            // temporary bound in a `let` lives to the end of the block.
+            let mut guard = vring.get_mut();
+            let queue = guard.get_queue_mut();
+            queue.set_desc_table_address(Some(desc as u32), Some((desc >> 32) as u32));
+            queue.set_avail_ring_address(Some(avail as u32), Some((avail >> 32) as u32));
+            queue.set_used_ring_address(Some(used as u32), Some((used >> 32) as u32));
+            queue.set_ready(true);
+        }
+
+        #[test]
+        fn a_control_pass_returns_exactly_the_descriptor_it_wrote() {
+            let mem = mem();
+            let mut mock = MockSplitQueue::new(&mem, 8);
+            let atomic = GuestMemoryAtomic::new(mem.clone());
+            let vring = VringRwLock::new(atomic, 8).expect("vring");
+            attach(&vring, &mock);
+            // Three buffers offered, one message queued: one descriptor is spent,
+            // two stay in the guest's ring. The mock's descriptors carry no flags,
+            // and a device-writable chain needs `VIRTQ_DESC_F_WRITE`, so patch it
+            // in (the flag lives at offset 12 of a split descriptor).
+            for slot in 0..3u16 {
+                mock.add_chain(1).expect("chain");
+                let index = mock.avail().ring().ref_at(slot as usize).expect("avail").load();
+                let flag_addr = vm_memory::GuestAddress(mock.desc_table_addr().0 + 16 * index as u64 + 12);
+                // VIRTQ_DESC_F_WRITE: the flag word is the third 16-bit field of a
+                // split descriptor (addr 8, len 4, flags 2, next 2).
+                const VIRTQ_DESC_F_WRITE: u16 = 2;
+                mem.write_obj(VIRTQ_DESC_F_WRITE, flag_addr)
+                    .expect("write flag");
+            }
+            let mut backend = backend(&mem, "cang-workspace-relay");
+            backend.push_ctrl(0, VIRTIO_CONSOLE_PORT_OPEN, 1, &[]);
+
+            assert!(backend.flush_ctrl(&vring), "the pass must report progress");
+            // What matters is that exactly one descriptor left the guest's ring:
+            // the other two stay available for the next message.
+            let remaining = {
+                let mut guard = vring.get_mut();
+                let queue = guard.get_queue_mut();
+                queue.iter(&mem).expect("queue").count()
+            };
+            assert_eq!(remaining, 2, "only one buffer may be consumed");
+            let used = mock.used().idx().load();
+            assert_eq!(used, 1, "and exactly one must be returned as used");
+            drop(backend);
+        }
+
+        #[test]
+        fn the_data_rx_queue_never_returns_an_empty_buffer() {
+            let mem = mem();
+            let mut mock = MockSplitQueue::new(&mem, 8);
+            let atomic = GuestMemoryAtomic::new(mem.clone());
+            let vring = VringRwLock::new(atomic, 8).expect("vring");
+            attach(&vring, &mock);
+            mock.add_chain(1).expect("chain");
+            let mut backend = backend(&mem, "cang-workspace-relay");
+
+            // Nothing to deliver: the ring must be left completely untouched, not
+            // drained into zero-length used entries (the guest reads one as EOF).
+            assert!(!backend.flush_rx(&vring), "an empty pass makes no progress");
+            let used = mock.used().idx().load();
+            assert_eq!(used, 0, "no descriptor may be consumed");
+
+            // With bytes to deliver the descriptor is used, and used with data.
+            backend.out = b"hello".to_vec();
+            backend.out_pos = 0;
+            assert!(backend.flush_rx(&vring), "a pass with data makes progress");
+            let used = mock.used().idx().load();
+            assert_eq!(used, 1, "the buffer is returned once");
+        }
+    }
+
 }
