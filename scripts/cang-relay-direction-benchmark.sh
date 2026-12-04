@@ -237,8 +237,9 @@ if [ -z "$out_dir" ]; then
   out_dir="$repo_root/.cang-bench/relay-direction/$(date -u +%Y%m%dT%H%M%SZ)"
 fi
 mkdir -p "$out_dir/logs" || die "cannot create $out_dir"
-launch_dir="$out_dir/launch-cwd"
-mkdir -p "$launch_dir" || die "cannot create $launch_dir"
+# Each iteration gets its own launch directory (`run_iteration` sets it), so a
+# mount left behind by a killed run cannot make the next launch refuse.
+launch_dir="" 
 
 # The stop file lives at the mount root, not inside a guest-created directory:
 # a `.bench/` the guest made is not writable by the host identity, so the arm
@@ -283,7 +284,7 @@ if [ "$dry_run" -eq 1 ]; then
   say "dry-run: host->guest (host writes the mount) is"
   printf '  %q' "${host_to_guest_dd[@]}"; printf '\n'
   say "dry-run: stats files are read from"
-  echo "  <task dir>/relay.stats.tsv   (this script copies it to $stats_path)"
+  echo "  <task dir>/relay-pump.stats.tsv   (this script copies it to $stats_path)"
   say "dry-run: nothing was executed"
   exit 0
 fi
@@ -355,14 +356,26 @@ run_iteration() {
   # The task dir holds the pump's TSV; find it from the launch log rather than
   # guessing the state root.
   local tasks_root task_id task_dir
+  # cang names the task after the directory it launched in, and puts it under
+  # `<state root>/<that name>/tasks/`: the state root itself is printed at debug
+  # level, so follow the launch log when it says, and fall back to the name.
   tasks_root="$(grep -ao '/[^ "]*/tasks/' "$launch_log.stderr.log" | head -1)"
+  if [ -z "$tasks_root" ]; then
+    tasks_root="$(find "$HOME/.local/state/cang" -maxdepth 2 -type d -path "*/$(basename "$launch_dir")/tasks" 2>/dev/null | head -1)/"
+  fi
   task_id="$(sed 's/\x1b\[[0-9;]*m//g' "$launch_log.stderr.log" \
              | grep -o 'task_id[^"]*"[^"]*"' | head -1 | sed 's/.*"\(.*\)"/\1/')"
   task_dir=""
   [ -n "$tasks_root" ] && [ -n "$task_id" ] && task_dir="${tasks_root%/}/$task_id"
-  if [ -n "$task_dir" ] && [ -f "$task_dir/relay.stats.tsv" ]; then
+  # cang hands the pump `--stats <task dir>/relay-pump.stats.tsv`; older builds
+  # used `relay.stats.tsv`, so accept either name and record which was read.
+  local pump_stats=""
+  for candidate in "$task_dir/relay-pump.stats.tsv" "$task_dir/relay.stats.tsv"; do
+    if [ -f "$candidate" ]; then pump_stats="$candidate"; break; fi
+  done
+  if [ -n "$task_dir" ] && [ -n "$pump_stats" ]; then
     stats_copy="$out_dir/relay.stats.iteration-$index.tsv"
-    cp "$task_dir/relay.stats.tsv" "$stats_copy"
+    cp "$pump_stats" "$stats_copy"
   else
     echo "iteration=$index: no relay stats under '${task_dir:-<unknown>}'" >&2
     stats_copy=""
@@ -445,7 +458,7 @@ if [ -n "$last_stats" ] && [ -f "$last_stats" ]; then
     done
   } > "$out_dir/summary.json"
 else
-  score "relay stats captured" 0 "the pump wrote no relay.stats.tsv"
+  score "relay stats captured" 0 "the pump wrote no relay-pump.stats.tsv in the task dir"
 fi
 score "measured iterations completed" "$([ "$measured_ok" -eq "$iterations" ] && echo 1 || echo 0)" \
       "$measured_ok/$iterations"

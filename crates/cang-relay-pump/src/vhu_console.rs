@@ -464,6 +464,14 @@ impl ConsoleBackend {
                 }
                 queue.bytes += bytes_len;
                 queue.chunks.push_back(bytes);
+                // Arm the pump *inside* the lock, so a chunk and its wake-up are
+                // one step. Arming after the unlock is a race the live arm caught:
+                // the pump takes the lock, pops the chunk, reads the count as zero
+                // (nothing to clear) and goes back to sleep - and then the device's
+                // arm lands on an empty queue. `poll` then reports a readable
+                // transport with nothing behind it, the pump blocks in its idle
+                // read, and the kernel's next request sits unread in /dev/fuse.
+                let _ = self.signal.write(1);
                 queue.bytes
             };
             if self.debug {
@@ -471,9 +479,6 @@ impl ConsoleBackend {
                     "relay-pump: vhu-console tx chunk={bytes_len} queued={queued} (mark {FROM_GUEST_HIGH_WATER})"
                 );
             }
-            // Arm the pump only after the chunk is visible, and under the same
-            // lock the pump clears under, so a wake-up is never a phantom.
-            let _ = self.signal.write(1);
         }
         if used {
             let _ = vring.signal_used_queue();
@@ -697,6 +702,9 @@ pub struct RelayTransport {
     guest_open: Arc<AtomicBool>,
     pending: Vec<u8>,
     pending_pos: usize,
+    /// Narrate each blocking wait. A wait entered with an empty queue is the
+    /// shape of the stale-flag deadlock, and it is invisible without this.
+    block_log: bool,
 }
 
 impl RelayTransport {
@@ -730,16 +738,21 @@ impl Read for RelayTransport {
                 return Ok(0);
             }
             {
-                // Clear the signal **before** looking at the queue, and under the
-                // same lock the device pushes under. The order is the whole point:
-                // a push after the clear re-arms the count, so the `poll` below
-                // cannot sleep through it, and a count left over from a chunk that
-                // was already consumed cannot survive into the next iteration -
-                // which is what made `poll` report a readable transport with an
-                // empty queue and sent the pump into a blocking idle read while the
-                // kernel's request sat unread in /dev/fuse.
+                // Clear the count before looking at the queue, under the same
+                // lock the device pushes under: a push after the clear re-arms it,
+                // so the `poll` below cannot sleep through one, and no count
+                // survives the chunk it announced.
                 let mut queue = self.from_guest.lock().unwrap();
-                let _ = self.signal.read();
+                // Take the count here, under the queue lock, and remember what it
+                // was: a count of 1 with an empty queue is a spurious arm, and the
+                // writer that made it is the bug.
+                let armed = self.signal.read().unwrap_or(0);
+                if self.block_log && armed > 0 {
+                    eprintln!(
+                        "relay-pump: transport armed={armed} queued={}",
+                        queue.chunks.len()
+                    );
+                }
                 if let Some(chunk) = queue.chunks.pop_front() {
                     queue.bytes -= chunk.len();
                     self.pending = chunk;
@@ -750,6 +763,13 @@ impl Read for RelayTransport {
                     self.dead.store(true, Ordering::SeqCst);
                     return Ok(0);
                 }
+            }
+            if self.block_log {
+                let queued = self.from_guest.lock().unwrap().chunks.len();
+                eprintln!(
+                    "relay-pump: transport blocks for guest data (queued={queued} pending_left={})",
+                    self.pending.len() - self.pending_pos
+                );
             }
             let mut pfd = libc::pollfd {
                 fd: self.signal.as_raw_fd(),
@@ -892,6 +912,7 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
         guest_open,
         pending: Vec::new(),
         pending_pos: 0,
+        block_log: debug,
     })
 }
 
@@ -931,6 +952,7 @@ mod tests {
             guest_open: Arc::new(AtomicBool::new(false)),
             pending: Vec::new(),
             pending_pos: 0,
+            block_log: false,
         };
         (transport, to_guest_rx, from_guest, signal)
     }
