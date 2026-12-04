@@ -1134,4 +1134,96 @@ mod tests {
         }
     }
 
+    /// A hand-rolled vhost-user *frontend*: enough of the protocol to prove how
+    /// the device's serve loop ends.
+    mod frontend {
+        use super::*;
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        // `vhost-user` frontend request codes and header layout: 12 bytes of
+        // `request | flags | size`, the low flag bit is protocol version 1 and
+        // `NEED_REPLY` is 0x8 (`vhost::vhost_user::message`).
+        const SET_OWNER: u32 = 3;
+        const GET_FEATURES: u32 = 1;
+        const VERSION_1: u32 = 0x1;
+        const NEED_REPLY: u32 = 0x8;
+
+        fn send(stream: &mut UnixStream, request: u32, flags: u32, payload: &[u8]) {
+            stream
+                .write_all(&request.to_le_bytes())
+                .and_then(|()| stream.write_all(&flags.to_le_bytes()))
+                .and_then(|()| stream.write_all(&(payload.len() as u32).to_le_bytes()))
+                .and_then(|()| stream.write_all(payload))
+                .expect("write a request");
+        }
+
+        /// The device must not end its serve loop on its own: it ends because the
+        /// frontend went away.
+        ///
+        /// This is the question the live arm could not answer - a relay that
+        /// worked and then turned into `-EIO` "the transport closed while idle".
+        /// The pump's EOF can only come from the device thread finishing, and the
+        /// device thread only finishes when `serve()` returns. With a frontend
+        /// that says nothing after `SET_OWNER`, `serve()` stays up; the moment the
+        /// socket closes, it returns and the pump sees the transport die - which is
+        /// exactly the sequence a live arm produces when libkrun's frontend hangs
+        /// up mid-session.
+        #[test]
+        fn the_serve_loop_ends_when_the_frontend_leaves_and_not_before() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let socket = dir.path().join("console.sock");
+            let transport = start(&socket, PORT_NAME, false).expect("device starts");
+
+            // The thread binds; the frontend dials, so wait for the socket.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !socket.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the device never bound '{}'",
+                    socket.display()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let mut frontend = UnixStream::connect(&socket).expect("connect to the device");
+            frontend
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            send(&mut frontend, SET_OWNER, VERSION_1, &[]);
+            send(&mut frontend, GET_FEATURES, VERSION_1 | NEED_REPLY, &[]);
+
+            // The reply proves the connection is being served.
+            let mut header = [0u8; 12];
+            frontend.read_exact(&mut header).expect("reply header");
+            let mut payload = [0u8; 8];
+            frontend.read_exact(&mut payload).expect("reply payload");
+            let features = u64::from_le_bytes(payload);
+            assert!(
+                features & (1 << VIRTIO_F_VERSION_1) != 0,
+                "the device must offer VIRTIO_F_VERSION_1, got {features:#x}"
+            );
+
+            // An idle moment must not end the loop. The device is left alone for
+            // longer than any live arm's gap between a request and its reply.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                !transport.is_dead(),
+                "the serve loop ended with the frontend still connected"
+            );
+
+            // The frontend leaving is what ends it.
+            drop(frontend);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !transport.is_dead() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the serve loop did not notice the frontend leaving"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
 }
