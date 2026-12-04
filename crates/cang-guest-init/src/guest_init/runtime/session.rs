@@ -812,14 +812,44 @@ fn serve_attached_client_over_port(
     let mut profiler = GuestAttachProfiler::new(attach_profile);
     let reader_stats = Arc::new(attach_profile::PtyReaderStats::new());
     let (chunk_sender, chunk_receiver) = mpsc::sync_channel(ATTACHED_PTY_READER_QUEUE_DEPTH);
-    let reader =
+    let mut reader =
         AttachedPtyReader::spawn(duplicate_file(master)?, chunk_sender, reader_stats.clone())?;
     let mut pty_input = PtyInputThread::spawn(master)?;
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
     let mut frames: Vec<Frame> = Vec::new();
     let mut host_gone = false;
+    // A round that stopped at the coalescing byte bound still has chunks queued,
+    // so the next round must not park in `poll` waiting for one.
+    let mut more_queued = false;
     loop {
+        // One wait for both sources: the port (host input, or the host going
+        // away) and the PTY reader's wake pipe (output). Polling the port alone
+        // meant a chunk could only be noticed when the timeout expired, which
+        // put a `POLL_TIMEOUT_MS` floor under every burst - measured at ~103 ms.
+        if !more_queued {
+            let mut fds = [
+                libc::pollfd {
+                    fd: port.as_raw_fd(),
+                    events: port.poll_events(),
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: reader.wake_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err).context("console port session poll failed");
+                }
+            }
+            reader.take_wake();
+        }
         if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
             fdwatch::record_and_warn(&tick);
         }
@@ -868,20 +898,24 @@ fn serve_attached_client_over_port(
             return Ok(ClientResult::Ended);
         }
 
-        let first_chunk =
-            match chunk_receiver.recv_timeout(Duration::from_millis(POLL_TIMEOUT_MS as u64)) {
-                Ok(chunk) => {
-                    profiler.record_pty_readable();
-                    Some(chunk)
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => Some(AttachedPtyChunk::Eof),
-            };
+        // Whatever the reader queued is already here: the wait above ended, so
+        // this never blocks.
+        // Whatever the reader queued is already here: the wait above ended, so
+        // this never blocks.
+        let first_chunk = match chunk_receiver.try_recv() {
+            Ok(chunk) => {
+                profiler.record_pty_readable();
+                Some(chunk)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(AttachedPtyChunk::Eof),
+        };
         let batch = coalesce_attached_pty_output(
             &chunk_receiver,
             first_chunk,
             ATTACHED_PTY_COALESCE_MAX_BYTES,
         );
+        more_queued = batch.stop == AttachedPtyCoalesceStop::ByteBound;
         let drained = batch.chunks > 0;
         if drained {
             profiler.record_pty_drain(
@@ -946,20 +980,6 @@ fn serve_attached_client_over_port(
                     port.queued_bytes()
                 ),
             );
-        }
-
-        let mut fds = [libc::pollfd {
-            fd: port.as_raw_fd(),
-            events: port.poll_events(),
-            revents: 0,
-        }];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 1, POLL_TIMEOUT_MS) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("console port session poll failed");
         }
     }
 }
@@ -1103,6 +1123,13 @@ struct AttachedPtyBatch {
 /// stalling it.
 struct AttachedPtyReader {
     stop: Option<File>,
+    /// The reader writes one byte here per queued chunk, and the pump polls it.
+    ///
+    /// Without it a chunk sitting in the channel could not wake a pump parked in
+    /// `poll` on the port alone, so every burst waited out the poll's timeout:
+    /// measured at ~103 ms per burst with `POLL_TIMEOUT_MS = 100`, i.e. ~10 Hz
+    /// delivery for output that arrived at 100 Hz.
+    wake: File,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -1112,22 +1139,39 @@ impl AttachedPtyReader {
         chunks: mpsc::SyncSender<AttachedPtyChunk>,
         stats: Arc<attach_profile::PtyReaderStats>,
     ) -> Result<Self> {
-        let mut fds = [0; 2];
-        // SAFETY: `pipe2` fills two descriptor numbers that this call then owns.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("failed to create attached PTY reader stop pipe");
-        }
-        let stop_read = unsafe { File::from_raw_fd(fds[0]) };
-        let stop_write = unsafe { File::from_raw_fd(fds[1]) };
+        let (stop_read, stop_write) = pipe_pair("attached PTY reader stop")?;
+        let (wake_read, wake_write) = pipe_pair("attached PTY reader wake")?;
         let handle = thread::Builder::new()
             .name("cang-pty-reader".to_owned())
-            .spawn(move || attached_pty_reader_loop(master, stop_read, chunks, stats))
+            .spawn(move || attached_pty_reader_loop(master, stop_read, wake_write, chunks, stats))
             .context("failed to spawn attached PTY reader")?;
         Ok(Self {
             stop: Some(stop_write),
+            wake: wake_read,
             handle: Some(handle),
         })
+    }
+
+    /// The file descriptor the pump polls to learn that a chunk was queued.
+    fn wake_fd(&self) -> RawFd {
+        self.wake.as_raw_fd()
+    }
+
+    /// Clear the wake bytes the reader left for this round.
+    ///
+    /// The pipe only ever says "something is queued", so reading what is there -
+    /// rather than counting - is enough, and a leftover byte from a chunk that
+    /// was already coalesced costs one more round, not a lost one.
+    fn take_wake(&mut self) {
+        let mut buf = [0u8; 64];
+        loop {
+            match std::io::Read::read(&mut self.wake, &mut buf) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
     }
 
     /// Stop the reader and wait for it.
@@ -1148,6 +1192,7 @@ impl AttachedPtyReader {
 fn attached_pty_reader_loop(
     mut master: File,
     stop: File,
+    wake: File,
     chunks: mpsc::SyncSender<AttachedPtyChunk>,
     stats: Arc<attach_profile::PtyReaderStats>,
 ) {
@@ -1173,6 +1218,7 @@ fn attached_pty_reader_loop(
             }
             trace_event_from_env("guest", "pty_reader_failed", &format!("reason={err}"));
             let _ = chunks.send(AttachedPtyChunk::Failed);
+            wake_pump(&wake);
             return;
         }
         // The stop pipe is the only reason the session drops its write end, so
@@ -1184,9 +1230,12 @@ fn attached_pty_reader_loop(
             continue;
         }
         let read_started = Instant::now();
+        // Every chunk this loop queues is announced on the wake pipe, so the pump
+        // never has to wait out a poll timeout to learn about it.
         match master.read(&mut buf) {
             Ok(0) => {
                 let _ = chunks.send(AttachedPtyChunk::Eof);
+                wake_pump(&wake);
                 return;
             }
             Ok(n) => {
@@ -1197,20 +1246,45 @@ fn attached_pty_reader_loop(
                 {
                     return;
                 }
+                wake_pump(&wake);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             // A master whose slave side closed reports `EIO` in place of EOF.
             Err(err) if err.raw_os_error() == Some(libc::EIO) => {
                 let _ = chunks.send(AttachedPtyChunk::Eof);
+                wake_pump(&wake);
                 return;
             }
             Err(err) => {
                 trace_event_from_env("guest", "pty_reader_failed", &format!("reason={err}"));
                 let _ = chunks.send(AttachedPtyChunk::Failed);
+                wake_pump(&wake);
                 return;
             }
         }
     }
+}
+
+/// Tell the pump that a chunk is waiting. One byte is enough: the pump drains
+/// whatever is there, and a full pipe already means a wake is pending.
+fn wake_pump(wake: &File) {
+    // SAFETY: writing one initialized byte to an open, non-blocking descriptor.
+    let _ = unsafe { libc::write(wake.as_raw_fd(), b"w".as_ptr().cast(), 1) };
+}
+
+/// A non-blocking, close-on-exec pipe: `(read, write)`.
+///
+/// Both ends are non-blocking so neither the reader (signalling) nor the pump
+/// (draining) can ever park on it.
+fn pipe_pair(what: &str) -> Result<(File, File)> {
+    let mut fds = [0; 2];
+    // SAFETY: `pipe2` fills two descriptor numbers that this call then owns.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context(format!("failed to create {what} pipe"));
+    }
+    // SAFETY: freshly created descriptors, each owned by exactly one `File`.
+    Ok(unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) })
 }
 
 /// Coalesce whatever the reader thread has already queued into one frame.
@@ -2382,6 +2456,57 @@ mod tests {
         0
     }
 
+    /// Wait for one byte on stdin, then write `first`, pause, write `second`,
+    /// and hold the slave open.
+    ///
+    /// The go-byte is what places both writes after the pump has attached and is
+    /// parked in its wait, so the second one lands inside that wait.
+    /// Reap a forked test child however the test ends.
+    ///
+    /// Without it an assertion that fires before the explicit kill leaves the
+    /// child parked in `pause()` for the life of the machine.
+    struct KillOnDrop(libc::pid_t);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                // SAFETY: signalling and reaping this test's own child.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                    let mut status = 0;
+                    libc::waitpid(self.0, &mut status, 0);
+                }
+            }
+        }
+    }
+
+    /// Write `first` on the first go-byte and `second` on the second.
+    ///
+    /// Go-bytes instead of a timer keep the measurement free of the child's own
+    /// scheduling: the test stamps the clock and writes the second byte in the
+    /// same expression, so the only question left is how long the pump needed to
+    /// notice the output.
+    fn write_on_two_goes(slave: &CStr, first: &[u8], second: &[u8]) -> i32 {
+        // SAFETY: opening the PTY slave path read-write for this child only.
+        let fd = unsafe { libc::open(slave.as_ptr(), libc::O_RDWR) };
+        if fd < 0 {
+            return 1;
+        }
+        for bytes in [first, second] {
+            let mut go = [0u8; 1];
+            // SAFETY: one byte from stdin, supplied by the test as a pipe.
+            if unsafe { libc::read(libc::STDIN_FILENO, go.as_mut_ptr().cast(), 1) } != 1 {
+                return 1;
+            }
+            if !write_all_fd(fd, bytes) {
+                return 1;
+            }
+        }
+        loop {
+            unsafe { libc::pause() };
+        }
+    }
+
     /// Write `data` to the PTY slave and then hold it open until the test signals
     /// this child.
     ///
@@ -2629,6 +2754,128 @@ mod tests {
             .expect("handshake");
         assert!(attached, "a pending greeting must not block the handshake");
         let _ = pty.master.as_raw_fd();
+    }
+
+    #[test]
+    fn output_queued_while_the_pump_waits_is_forwarded_without_the_poll_timeout() {
+        // The pump used to wait on the console port alone, so a chunk the reader
+        // had already queued could only be noticed when `POLL_TIMEOUT_MS`
+        // expired: measured live, 42 bursts for 60 lines emitted at ~10 ms, with
+        // the gaps pinned at 103 ms. The reader now signals a wake pipe that the
+        // pump polls together with the port, so the second burst below arrives
+        // after the child's own 20 ms pause, not after another timeout.
+        use std::os::fd::IntoRawFd;
+        let pty = Pty::open().expect("pty");
+        set_winsize(pty.master.as_raw_fd(), 24, 80).expect("winsize");
+        let slave = pty_slave_cstring(&pty);
+
+        // The child waits for this byte, so the pump is attached and parked in
+        // its wait before anything is written.
+        let mut go = [0; 2];
+        // SAFETY: `pipe` fills two descriptor numbers this call then owns.
+        assert_eq!(unsafe { libc::pipe(go.as_mut_ptr()) }, 0);
+        let (go_read, go_write) = (go[0], go[1]);
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        let child = KillOnDrop(child);
+        if child.0 == 0 {
+            // SAFETY: the child gives itself the go-pipe as stdin and keeps only
+            // stdio, so it inherits nothing else from the harness.
+            unsafe {
+                libc::dup2(go_read, libc::STDIN_FILENO);
+                libc::close(go_write);
+            }
+            close_inherited_fds();
+            // Nothing reads this child's stdio, and holding a caller's pipe open
+            // would keep that pipe from ever seeing EOF.
+            // SAFETY: closing this child's own stdio descriptors.
+            unsafe {
+                libc::close(libc::STDOUT_FILENO);
+                libc::close(libc::STDERR_FILENO);
+            }
+            let code = write_on_two_goes(&slave, b"first-burst\r\n", b"second-burst\r\n");
+            // SAFETY: the forked child leaves through `_exit` and nothing else.
+            unsafe { libc::_exit(code) }
+        }
+        // SAFETY: the parent keeps only the write end.
+        assert_eq!(unsafe { libc::close(go_read) }, 0);
+        let mut go_write = unsafe { File::from_raw_fd(go_write) };
+
+        let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        // SAFETY: the stream is consumed, so its descriptor has one owner.
+        let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
+        let mut port = PortTransport::from_file(port_file).expect("transport");
+        queue_greeting(&mut port).expect("greeting");
+
+        let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
+        let mut peer = peer;
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("read timeout");
+        let server = thread::spawn(move || {
+            serve_attached_client_over_port(
+                &pty.master,
+                child.0,
+                &mut port,
+                &mut terminal_state,
+                false,
+                PtyForwardingMode::Normalized,
+            )
+        });
+
+        assert_eq!(
+            read_frame(&mut peer).expect("greeting"),
+            Some(Frame::Hello {
+                version: PROTOCOL_VERSION
+            })
+        );
+        write_frame(&mut peer, &Frame::Attach).expect("attach");
+        // The repaint is the session's first frame; the screen is still empty.
+        let first = read_data_frame(&mut peer, "restore frame after Attach");
+        assert!(
+            !String::from_utf8_lossy(&first).contains("first-burst"),
+            "nothing may be on the screen before the child is released"
+        );
+
+        go_write.write_all(b"1").expect("release the first burst");
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("first-burst") {
+            let data = read_data_frame(&mut peer, "the first burst's frame");
+            seen.extend_from_slice(&data);
+        }
+        // The pump has finished that round and is entering its wait; give it a
+        // moment to get there, far less than the timeout that follows.
+        thread::sleep(Duration::from_millis(2));
+
+        let started = Instant::now();
+        go_write.write_all(b"2").expect("release the second burst");
+        let mut second_at = None;
+        while started.elapsed() < Duration::from_secs(5) {
+            let data = read_data_frame(&mut peer, "a PTY output frame");
+            seen.extend_from_slice(&data);
+            if String::from_utf8_lossy(&seen).contains("second-burst") {
+                second_at = Some(started.elapsed());
+                break;
+            }
+        }
+        let second_at = second_at.expect("the second burst never arrived");
+        // The pump was parked waiting when these bytes were queued. Waiting for
+        // the poll to time out takes `POLL_TIMEOUT_MS` (100 ms) from that
+        // instant; a wake takes microseconds. The whole timeout is the margin.
+        // Half the timeout: the wait still had almost all of it left when these
+        // bytes were queued, so the old shape needed ~`POLL_TIMEOUT_MS` while a
+        // wake needs microseconds. The margin on each side is ~50 ms.
+        assert!(
+            second_at < Duration::from_millis(POLL_TIMEOUT_MS as u64 / 2),
+            "the second burst took {second_at:?}: output queued while the pump \\
+             waits must wake it instead of waiting out the poll timeout"
+        );
+
+        write_frame(&mut peer, &Frame::Detach).expect("detach");
+        assert!(matches!(
+            server.join().expect("server thread").expect("served"),
+            ClientResult::Ended
+        ));
+        // Dropping the guard reaps the child, whether the assertions passed or not.
     }
 
     #[test]

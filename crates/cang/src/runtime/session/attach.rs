@@ -396,12 +396,19 @@ fn attach_to_ready_socket_with_policy(
     })
 }
 
-fn attach_stream(mut stream: UnixStream, force: bool, relay: bool) -> Result<AttachOutcome> {
+fn attach_stream(stream: UnixStream, force: bool, relay: bool) -> Result<AttachOutcome> {
+    attach_stream_with_policy(stream, force, relay, AttachInputPolicy::default())
+}
+
+fn attach_stream_with_policy(
+    mut stream: UnixStream,
+    force: bool,
+    relay: bool,
+    input_policy: AttachInputPolicy,
+) -> Result<AttachOutcome> {
     write_relay_preamble(&mut stream, force, relay)?;
     match read_initial_hello(&mut stream)? {
-        InitialHello::Ready => {
-            attach_stream_after_hello(stream, AttachInputPolicy::default(), None)
-        }
+        InitialHello::Ready => attach_stream_after_hello(stream, input_policy, None),
         InitialHello::ClosedBeforeHandshake => bail!(
             "cang task already has an attached client (the relay refused this one); run 'cang attach --force' to take the session over"
         ),
@@ -410,9 +417,7 @@ fn attach_stream(mut stream: UnixStream, force: bool, relay: bool) -> Result<Att
             trace_event_from_env("host", "force-attach", "direction=host-to-guest");
             write_frame(&mut stream, &Frame::ForceAttach)?;
             match read_initial_hello(&mut stream)? {
-                InitialHello::Ready => {
-                    attach_stream_after_hello(stream, AttachInputPolicy::default(), None)
-                }
+                InitialHello::Ready => attach_stream_after_hello(stream, input_policy, None),
                 _ => bail!(
                     "cang task did not release its attached client for a forced takeover; the guest init in this image may predate cang attach --force"
                 ),
@@ -2177,17 +2182,8 @@ mod tests {
             write_frame(&mut client, &Frame::Exit { code: 7 }).unwrap();
         });
 
-        // The launcher's policy, not the interactive default: the harness's own
-        // stdin is at EOF, and an interactive attach treats EOF as "the caller's
-        // terminal is gone, detach now" - which would end this attach before the
-        // guest's exit frame is read, exactly as it should on a real closed
-        // terminal. This test is about the retry and the exit status.
-        let outcome = attach_to_ready_socket_with_input_policy(
-            &socket,
-            false,
-            AttachInputPolicy::default().end_session_input_on_stdin_eof(),
-        )
-        .unwrap();
+        let outcome =
+            attach_to_ready_socket_with_input_policy(&socket, false, test_attach_policy()).unwrap();
 
         assert_eq!(outcome, AttachOutcome::Exited(7));
         server.join().unwrap();
@@ -2427,8 +2423,7 @@ mod tests {
         });
 
         let outcome =
-            attach_to_ready_socket_with_input_policy(&socket, false, AttachInputPolicy::default())
-                .unwrap();
+            attach_to_ready_socket_with_input_policy(&socket, false, test_attach_policy()).unwrap();
 
         assert_eq!(outcome, AttachOutcome::Exited(0));
         server.join().unwrap();
@@ -2455,10 +2450,26 @@ mod tests {
             write_frame(&mut client, &Frame::Exit { code: 0 }).unwrap();
         });
 
-        let outcome = attach_to_socket(&socket, true).unwrap();
+        let outcome = attach_to_socket_under_test(&socket, true).unwrap();
 
         assert_eq!(outcome, AttachOutcome::Exited(0));
         server.join().unwrap();
+    }
+
+    /// The policy these tests attach with.
+    ///
+    /// The harness's own stdin is at EOF, and the interactive default reads that
+    /// as "the caller's terminal is gone, detach now" - which can win the race
+    /// against the exit frame under test. The launcher policy keeps the session
+    /// and hands the guest PTY the end-of-input byte, so the frames decide.
+    fn test_attach_policy() -> AttachInputPolicy {
+        AttachInputPolicy::default().end_session_input_on_stdin_eof()
+    }
+
+    /// Attach through the relay, with the policy above.
+    fn attach_to_socket_under_test(socket: &Path, force: bool) -> Result<AttachOutcome> {
+        let stream = connect_with_retry(socket, ConnectPolicy::reconnect())?;
+        attach_stream_with_policy(stream, force, true, test_attach_policy())
     }
 
     /// Consume the client's preamble the way the relay does.
