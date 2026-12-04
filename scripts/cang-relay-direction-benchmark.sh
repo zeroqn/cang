@@ -240,11 +240,13 @@ mkdir -p "$out_dir/logs" || die "cannot create $out_dir"
 launch_dir="$out_dir/launch-cwd"
 mkdir -p "$launch_dir" || die "cannot create $launch_dir"
 
-payload="mkdir -p /workspace/.bench
-rm -f /workspace/.bench/stop
+# The stop file lives at the mount root, not inside a guest-created directory:
+# a `.bench/` the guest made is not writable by the host identity, so the arm
+# would finish and then hang waiting for a stop it cannot send.
+payload="rm -f /workspace/relay-bench-stop
 head -c $((size_mib * 1024 * 1024)) /dev/zero > /workspace/benchfile
 echo RELAY-BENCH-READY
-while [ ! -e /workspace/.bench/stop ]; do sleep 0.05; done
+while [ ! -e /workspace/relay-bench-stop ]; do sleep 0.05; done
 echo RELAY-BENCH-DONE"
 
 say "cang:          $cang_bin"
@@ -257,8 +259,12 @@ say "size:          ${size_mib} MiB, warmup=${warmup}, iterations=${iterations}"
 # The launch: one VM per iteration, the relay forced on (a trailing command skips
 # it by default), `--profile` so the pump writes its per-op TSV, and
 # `--preserve-debug` so that TSV and the task dir survive teardown.
+# `--log-level debug` is what makes the launch name its task directory (the pump's
+# stats file lives there); without it a run cannot find the numbers it just
+# produced.
 launch_cmd=("$cang_bin" --workspace-disk "$workspace_disk" --workspace-relay
-            --profile --preserve-debug --root --guest-init "$guest_init")
+            --profile --preserve-debug --root --log-level debug
+            --guest-init "$guest_init")
 launch_cmd+=("${cang_extra_args[@]}")
 launch_cmd+=(-- bash -lc "$payload")
 
@@ -286,6 +292,14 @@ now_ns() { date +%s%N; }
 
 run_iteration() {
   local index="$1" measured="$2" launch_log="$out_dir/logs/iteration-$index"
+  # A fresh directory per iteration: the previous iteration's mount is unmounted
+  # when its cang exits, but a mount that outlived a kill makes the next launch
+  # refuse - and a reused path also hides whether the relay seeded it afresh.
+  launch_dir="$out_dir/launch-cwd-$index"
+  mkdir -p "$launch_dir" || { echo "iteration=$index cannot create $launch_dir" >&2; return 1; }
+  # The dd arms embed the directory, so rebuild them per iteration.
+  guest_to_host_dd=(timeout "$arm_timeout_seconds" dd if="$launch_dir/benchfile" of=/dev/null bs=4M)
+  host_to_guest_dd=(timeout "$arm_timeout_seconds" dd if=/dev/zero of="$launch_dir/benchwrite.img" bs=1M count="$size_mib")
   local launch_pid stats_copy
   (
     cd "$launch_dir" || exit 1
@@ -334,7 +348,7 @@ run_iteration() {
   echo "iteration=$index direction=host-to-guest status=$write_status elapsed_ms=$write_ms"
 
   # Stop the payload through the mount: control traffic on the same relay.
-  : > "$launch_dir/.bench/stop" 2>/dev/null
+  : > "$launch_dir/relay-bench-stop" 2>/dev/null
   wait "$launch_pid"
   local launch_status=$?
 

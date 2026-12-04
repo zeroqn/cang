@@ -1138,7 +1138,6 @@ mod tests {
     /// the device's serve loop ends.
     mod frontend {
         use super::*;
-        use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
 
@@ -1224,6 +1223,50 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+
+    /// The wake-up flag must never outlive the chunk it announced.
+    ///
+    /// The pump polls the transport and, when it says readable, takes its idle
+    /// path *blocking* in `read`. A count left behind by a chunk that
+    /// `read_reply_message` already consumed therefore parks the pump forever
+    /// with the kernel's next request unread in /dev/fuse - five 1 MiB replies and
+    /// then nothing, which is what the live arm measured. So: after a chunk is
+    /// consumed the fd must be *unready*, and a fresh push must make it ready
+    /// again.
+    #[test]
+    fn consuming_a_chunk_disarms_the_wake_up() {
+        let (mut transport, _to_guest, from_guest, signal) = transport_for_test();
+        let fd = {
+            use std::os::fd::AsRawFd as _;
+            transport.as_raw_fd()
+        };
+        let ready = |fd: i32| {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            assert!(unsafe { libc::poll(&mut pfd, 1, 0) } >= 0, "poll must not fail");
+            pfd.revents & libc::POLLIN != 0
+        };
+
+        {
+            let mut queue = from_guest.lock().unwrap();
+            queue.bytes += 4;
+            queue.chunks.push_back(vec![1, 2, 3, 4]);
+        }
+        signal.write(1).expect("arm");
+        assert!(ready(fd), "a queued chunk must show as readable");
+
+        let mut buf = [0u8; 4];
+        transport.read_exact(&mut buf).expect("read the chunk");
+        assert_eq!(buf, [1, 2, 3, 4]);
+        assert!(!ready(fd), "the consumed chunk must leave the flag disarmed");
+
+        {
+            let mut queue = from_guest.lock().unwrap();
+            queue.bytes += 1;
+            queue.chunks.push_back(vec![9]);
+        }
+        signal.write(1).expect("arm again");
+        assert!(ready(fd), "a fresh push must re-arm the flag");
     }
 
 }
