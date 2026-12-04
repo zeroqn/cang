@@ -88,3 +88,32 @@ the feature stays unadvertised and the code says so.
 
 If it is ever worth revisiting: the loop needs a different exit condition (progress
 made, or the ring's own avail index changing) rather than the crate's reply.
+
+## Cross-transport: the console port against the vsock it replaced
+
+Same harness, same 64 MiB payloads, same workspace disk, one boot per iteration.
+The vsock arm runs `main`'s cang 0.29.2 and its image; the console arm runs this
+branch. Numbers are `elapsed_ms` for a 64 MiB `dd`, and per-op means from each
+transport's own stats.
+
+| arm | guest -> host | host -> guest |
+|---|---|---|
+| console port (this branch) | **326 / 396 ms** | **2099 / 1964 ms** |
+| vsock (`main` 0.29.2) | 1593 / 1324 ms | 3031 / 4242 ms |
+
+Per op, at 1 MiB per operation:
+
+| op | console port | vsock | ratio |
+|---|---|---|---|
+| READ reply (guest -> host) | 4.9 ms | 18.3 ms | **3.7x faster** |
+| WRITE request (host -> guest) | 28.6 ms | 64.2 ms | **2.2x faster** |
+
+So the transport move is a win on both directions, and by more on the direction
+the relay actually runs in (guest -> host: the guest serves the host's requests).
+Both arms' scored checks PASS - each direction moved 67,109,888 / 67,113,984 bytes
+across 64 READs / 64 WRITEs - so the comparison is between two working relays, not
+between a working one and a stalling one.
+
+Caveat worth stating: this prices the *transport*, with a warm guest page cache
+(the file was just written) and one serial FUSE request in flight, which is the
+relay's own shape. It is not a claim about a workload that pipelines many requests.
