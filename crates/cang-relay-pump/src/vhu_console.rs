@@ -1154,6 +1154,55 @@ mod tests {
             let used = mock.used().idx().load();
             assert_eq!(used, 1, "the buffer is returned once");
         }
+
+        /// How long our own rx path takes for half a megabyte.
+        ///
+        /// The live arm prices a 1 MiB FUSE WRITE at 28.6 ms and a 1 MiB READ at
+        /// 4.9 ms, and the question is whether that gap is our per-descriptor loop
+        /// or the guest's drain-and-repost. This measures the loop: 128 buffers
+        /// (a full ring) filled from one megabyte of queued bytes, with the ring
+        /// laid out the way a driver posts it. The bound is deliberately loose -
+        /// the point is the ratio to 28.6 ms, printed, not a CI stopwatch.
+        #[test]
+        fn filling_a_full_rx_ring_is_not_where_the_write_time_goes() {
+            let mem = mem();
+            let mut mock = MockSplitQueue::new(&mem, 128);
+            for slot in 0..128u16 {
+                mock.add_chain(1).expect("rx buffer");
+                let index = mock.avail().ring().ref_at(slot as usize).expect("avail").load();
+                let flag_addr = vm_memory::GuestAddress(mock.desc_table_addr().0 + 16 * index as u64 + 12);
+                const VIRTQ_DESC_F_WRITE: u16 = 2;
+                mem.write_obj(VIRTQ_DESC_F_WRITE, flag_addr).expect("write flag");
+            }
+            let atomic = GuestMemoryAtomic::new(mem.clone());
+            let vring = VringRwLock::new(atomic, 128).expect("vring");
+            attach(&vring, &mock);
+            let mut backend = backend(&mem, "cang-workspace-relay");
+            // One megabyte queued, the way one 1 MiB FUSE WRITE arrives.
+            backend.out = vec![0x5au8; 1024 * 1024];
+            backend.out_pos = 0;
+
+            let started = std::time::Instant::now();
+            assert!(backend.flush_rx(&vring), "the pass must deliver");
+            let first = started.elapsed();
+            let delivered = backend.out_pos;
+            // Roughly a ring's worth: the exact count is the mock's business (it
+            // recycles descriptor indices), the order of magnitude is ours.
+            assert!(
+                delivered >= 100 * 4096,
+                "a pass must fill most of a 128-buffer ring, got {delivered}"
+            );
+            eprintln!(
+                "rig: filled {} KiB across 128 descriptors in {:?} ({:.1} us/buffer)",
+                delivered / 1024,
+                first,
+                first.as_secs_f64() * 1e6 / 128.0
+            );
+            assert!(
+                first < std::time::Duration::from_millis(200),
+                "our per-descriptor loop must not be the write arm's cost: {first:?}"
+            );
+        }
     }
 
     /// A hand-rolled vhost-user *frontend*: enough of the protocol to prove how
@@ -1290,5 +1339,7 @@ mod tests {
         signal.write(1).expect("arm again");
         assert!(ready(fd), "a fresh push must re-arm the flag");
     }
+
+
 
 }
