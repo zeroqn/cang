@@ -62,7 +62,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT};
-use virtio_queue::QueueOwnedT;
+use virtio_queue::QueueT;
 use vm_memory::{
     ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap,
 };
@@ -87,10 +87,8 @@ pub const QUEUE_SIZE: u16 = 128;
 /// backpressure the guest's own buffers would otherwise not provide.
 const OUT_HIGH_WATER: usize = 2 * 1024 * 1024;
 
-/// How many guest->host bytes may wait for the pump before the backend stops
-/// consuming tx descriptors. Unconsumed descriptors stay in the guest's ring, so
-/// the guest's next `write(2)` parks in `wait_port_writable` instead of the host
-/// growing a queue.
+/// The guest->host counter's own high-water mark, used only by the diagnostics
+/// line: crossing it is worth a log, never a gate (see `flush_tx`).
 const FROM_GUEST_HIGH_WATER: usize = 2 * 1024 * 1024;
 
 const NUM_QUEUES: usize = 4;
@@ -106,7 +104,6 @@ const BACKEND_RX_EVENT: u16 = NUM_QUEUES as u16 + 1;
 // from `virtio-bindings`: they are frozen ABI numbers.
 const VIRTIO_F_NOTIFY_ON_EMPTY: u64 = 24;
 const VIRTIO_RING_F_INDIRECT_DESC: u64 = 28;
-const VIRTIO_RING_F_EVENT_IDX: u64 = 29;
 const VIRTIO_F_VERSION_1: u64 = 32;
 const VIRTIO_CONSOLE_F_MULTIPORT: u64 = 1;
 
@@ -154,11 +151,19 @@ struct Shared {
     /// The pump's wake pipe: one byte per queued chunk, so its `poll(2)` set
     /// sees guest data the way it used to see a readable socket.
     notify: RawFd,
+    /// The pump's kick eventfd, registered with the epoll handler. The backend
+    /// reads it back when it handles that event, or the level-triggered event
+    /// re-fires forever.
+    kick: Arc<EventFd>,
     /// Set when the frontend is gone: the pump must see EOF, not a stall.
     dead: Arc<AtomicBool>,
 }
 
 pub struct ConsoleBackend {
+    /// The pump's `CANG_RELAY_PUMP_DEBUG` switch, which makes the device narrate
+    /// the control handshake. A device that silently never gets its port named is
+    /// otherwise indistinguishable from one whose port the guest ignores.
+    debug: bool,
     shared: Arc<Mutex<Shared>>,
     /// The guest has opened the port (`PORT_OPEN` value 1): host->guest writes
     /// are safe from here on.
@@ -169,9 +174,9 @@ pub struct ConsoleBackend {
     port_name: String,
     mem: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
     acked_features: u64,
-    event_idx: bool,
-    /// Control messages waiting for a guest buffer on the control rx queue.
-    ctrl_out: VecDeque<Vec<u8>>,
+    /// Control messages waiting for a guest buffer on the control rx queue, with
+    /// the event id last so a debug line can name what is stuck.
+    ctrl_out: VecDeque<(u16, Vec<u8>)>,
     /// Host->guest bytes that did not fit the last buffer, in order.
     out: Vec<u8>,
     out_pos: usize,
@@ -186,15 +191,16 @@ impl ConsoleBackend {
         guest_open: Arc<AtomicBool>,
         from_guest_bytes: Arc<AtomicUsize>,
         port_name: String,
+        debug: bool,
     ) -> Self {
         Self {
+            debug,
             shared,
             guest_open,
             from_guest_bytes,
             port_name,
             mem: None,
             acked_features: 0,
-            event_idx: false,
             ctrl_out: VecDeque::new(),
             out: Vec::new(),
             out_pos: 0,
@@ -208,9 +214,10 @@ impl ConsoleBackend {
     /// `GuestMemoryLoadGuard` only *derefs* to `GuestMemoryMmap`; both
     /// `Queue::iter` and `DescriptorChain::reader` need the memory type itself,
     /// so the guard is held here and the reference is taken from it.
-    /// Whether the pump has drained enough guest->host bytes to take more.
-    fn pump_has_room(&self) -> bool {
-        self.from_guest_bytes.load(Ordering::SeqCst) < FROM_GUEST_HIGH_WATER
+    /// Guest->host bytes queued for the pump and not yet read by it, for the
+    /// diagnostics line only: it is a counter, not a gate (see `flush_tx`).
+    fn from_guest_queued(&self) -> usize {
+        self.from_guest_bytes.load(Ordering::SeqCst)
     }
 
     fn memory(&self) -> GuestMemoryLoadGuard<GuestMemoryMmap> {
@@ -224,13 +231,23 @@ impl ConsoleBackend {
         let mut buf = Vec::with_capacity(8 + payload.len());
         buf.extend_from_slice(VirtioConsoleControl { id, event, value }.as_slice());
         buf.extend_from_slice(payload);
-        self.ctrl_out.push_back(buf);
+        if self.debug {
+            eprintln!("relay-pump: vhu-console queued control event={event} len={}", buf.len());
+        }
+        self.ctrl_out.push_back((event, buf));
     }
 
     /// Make the port visible and writable: its name (so the guest can find the
     /// node) and `PORT_OPEN` (so the guest's writes are accepted). Deliberately
     /// **not** `CONSOLE_PORT`: see the module docs.
     fn announce_port(&mut self) {
+        if self.debug {
+            eprintln!(
+                "relay-pump: vhu-console announcing port 0 as '{}' ({} bytes) + PORT_OPEN",
+                self.port_name,
+                self.port_name.len()
+            );
+        }
         self.push_ctrl(0, VIRTIO_CONSOLE_PORT_OPEN, 1, &[]);
         let name = self.port_name.clone();
         self.push_ctrl(0, VIRTIO_CONSOLE_PORT_NAME, 1, name.as_bytes());
@@ -238,6 +255,12 @@ impl ConsoleBackend {
     }
 
     fn handle_control(&mut self, cmd: VirtioConsoleControl) {
+        if self.debug {
+            eprintln!(
+                "relay-pump: vhu-console control id={} event={} value={}",
+                cmd.id, cmd.event, cmd.value
+            );
+        }
         match cmd.event {
             VIRTIO_CONSOLE_DEVICE_READY => {
                 if cmd.value != 1 {
@@ -289,39 +312,66 @@ impl ConsoleBackend {
     }
 
     /// Write queued control messages into the guest's control rx buffers.
+    ///
+    /// One descriptor is popped per message, never a batch: a descriptor taken out
+    /// of the guest's avail ring must come back through `add_used`, and the guest
+    /// re-offers a control buffer only after reclaiming a used one. A batch that
+    /// stopped early therefore strands the rest forever - which is exactly what the
+    /// first live arm showed: `PORT_ADD` went out, 127 collected buffers were
+    /// abandoned, and `PORT_OPEN`/`PORT_NAME` then had nowhere to go, so the port
+    /// existed in the guest, unnamed and never opened.
     fn flush_ctrl(&mut self, vring: &VringRwLock) -> bool {
-        if self.ctrl_out.is_empty() {
-            return false;
+        if self.debug {
+            eprintln!("relay-pump: vhu-console flush_ctrl enter queued={}", self.ctrl_out.len());
         }
         let mem = self.memory();
         let mem_ref: &GuestMemoryMmap = &mem;
-        let requests: Vec<_> = match vring.get_mut().get_queue_mut().iter(mem_ref) {
-            Ok(iter) => iter.collect(),
-            Err(_) => return false,
-        };
         let mut used = false;
-        for desc_chain in requests {
-            let Some(message) = self.ctrl_out.pop_front() else {
+        while !self.ctrl_out.is_empty() {
+            let Some(desc_chain) = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref)
+            else {
+                if self.debug {
+                    let ready = vring.get_mut().get_queue_mut().ready();
+                    eprintln!(
+                        "relay-pump: vhu-console ctrl: no descriptor (queued {}), ready={ready}",
+                        self.ctrl_out.len()
+                    );
+                }
                 break;
             };
             let Ok(mut writer) = desc_chain.clone().writer(mem_ref) else {
-                self.ctrl_out.push_front(message);
-                break;
+                let _ = vring.add_used(desc_chain.head_index(), 0);
+                used = true;
+                continue;
             };
-            if writer.available_bytes() < message.len() {
-                // A truncated control message is worse than a delayed one.
-                self.ctrl_out.push_front(message);
-                break;
-            }
-            if writer.write_all(&message).is_err() {
-                self.ctrl_out.push_front(message);
-                break;
+            let (event, message) = self.ctrl_out.pop_front().expect("checked not empty above");
+            if writer.available_bytes() < message.len() || writer.write_all(&message).is_err() {
+                if self.debug {
+                    eprintln!(
+                        "relay-pump: vhu-console control event={event} needs {} bytes, buffer has {}",
+                        message.len(),
+                        writer.available_bytes()
+                    );
+                }
+                // Too small (or unwritable): keep the message for a later buffer
+                // and give this one back empty - the driver drops a short control
+                // message rather than acting on it.
+                self.ctrl_out.push_front((event, message));
+                let _ = vring.add_used(desc_chain.head_index(), 0);
+                used = true;
+                continue;
             }
             if vring
                 .add_used(desc_chain.head_index(), message.len() as u32)
                 .is_err()
             {
                 break;
+            }
+            if self.debug {
+                eprintln!(
+                    "relay-pump: vhu-console wrote control event={event} len={}",
+                    message.len()
+                );
             }
             used = true;
         }
@@ -332,27 +382,32 @@ impl ConsoleBackend {
     }
 
     /// Read the guest's control messages (device ready, port ready, port open).
+    ///
+    /// Every descriptor the guest offered is served and returned: a control message
+    /// cannot be deferred, because it is the guest's only way to advance the
+    /// handshake.
     fn flush_ctrl_tx(&mut self, vring: &VringRwLock) -> bool {
         let mem = self.memory();
         let mem_ref: &GuestMemoryMmap = &mem;
-        let requests: Vec<_> = match vring.get_mut().get_queue_mut().iter(mem_ref) {
-            Ok(iter) => iter.collect(),
-            Err(_) => return false,
-        };
         let mut used = false;
-        for desc_chain in requests {
-            let Ok(mut reader) = desc_chain.clone().reader(mem_ref) else {
-                break;
-            };
-            let Ok(cmd) = reader.read_obj::<VirtioConsoleControl>() else {
-                break;
-            };
-            let consumed = reader.bytes_read() as u32;
+        loop {
+            // Bound in its own statement: the `get_mut()` guard is a temporary,
+            // and a temporary inside a `while let` condition lives for the whole
+            // body, so the `add_used` below would try to lock the same vring
+            // again and deadlock the device thread.
+            let popped = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref);
+            let Some(desc_chain) = popped else { break };
+            let mut consumed = 0u32;
+            if let Ok(mut reader) = desc_chain.clone().reader(mem_ref)
+                && let Ok(cmd) = reader.read_obj::<VirtioConsoleControl>()
+            {
+                consumed = reader.bytes_read() as u32;
+                self.handle_control(cmd);
+            }
             if vring.add_used(desc_chain.head_index(), consumed).is_err() {
                 break;
             }
             used = true;
-            self.handle_control(cmd);
         }
         if used {
             let _ = vring.signal_used_queue();
@@ -361,31 +416,44 @@ impl ConsoleBackend {
     }
 
     /// Hand the guest's FUSE bytes to the pump.
+    ///
+    /// All of it, always: these are the guest's own bytes and nothing may be
+    /// deferred, so every popped descriptor comes back through `add_used` (with a
+    /// zero length if it could not be read), and the pump's bounded channel is
+    /// where backpressure lives.
     fn flush_tx(&mut self, vring: &VringRwLock) -> bool {
-        if !self.pump_has_room() {
-            return false;
-        }
+        // No host-side gate here, deliberately. The pump relays one request at a
+        // time, so the guest can have at most one reply (<= 1 MiB) outstanding,
+        // and that is the whole bound on what this queue holds. Gating here
+        // instead (-"stop consuming until the pump drains"-) deadlocks the
+        // stream: with no `VIRTIO_RING_F_EVENT_IDX` the device is only woken by a
+        // guest kick, and a guest parked in `wait_port_writable` never kicks
+        // again. Measured as a first 1 MiB read that never completes.
         let mem = self.memory();
         let mem_ref: &GuestMemoryMmap = &mem;
-        let requests: Vec<_> = match vring.get_mut().get_queue_mut().iter(mem_ref) {
-            Ok(iter) => iter.collect(),
-            Err(_) => return false,
-        };
         let mut used = false;
-        for desc_chain in requests {
-            let Ok(mut reader) = desc_chain.clone().reader(mem_ref) else {
-                break;
-            };
-            let len = reader.available_bytes();
-            let mut bytes = vec![0u8; len];
-            if reader.read_exact(&mut bytes).is_err() {
-                break;
+        loop {
+            // Same reason as `flush_ctrl_tx`: the guard must not outlive its
+            // statement, or `add_used` deadlocks on it.
+            let popped = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref);
+            let Some(desc_chain) = popped else { break };
+            let mut bytes = Vec::new();
+            let mut consumed = 0u32;
+            if let Ok(mut reader) = desc_chain.clone().reader(mem_ref) {
+                let len = reader.available_bytes();
+                let mut buf = vec![0u8; len];
+                if reader.read_exact(&mut buf).is_ok() {
+                    consumed = reader.bytes_read() as u32;
+                    bytes = buf;
+                }
             }
-            let consumed = reader.bytes_read() as u32;
             if vring.add_used(desc_chain.head_index(), consumed).is_err() {
                 break;
             }
             used = true;
+            if bytes.is_empty() {
+                continue;
+            }
             let bytes_len = bytes.len();
             let shared = self.shared.lock().unwrap();
             if shared.from_guest.send(bytes).is_err() {
@@ -393,10 +461,16 @@ impl ConsoleBackend {
                 drop(shared);
                 break;
             }
-            // Wake the pump: it polls this pipe instead of the old socket.
-            let notify = shared.notify;
             self.from_guest_bytes.fetch_add(bytes_len, Ordering::SeqCst);
+            if self.debug {
+                eprintln!(
+                    "relay-pump: vhu-console tx chunk={bytes_len} queued={} (mark {FROM_GUEST_HIGH_WATER})",
+                    self.from_guest_queued()
+                );
+            }
+            let notify = shared.notify;
             drop(shared);
+            // Wake the pump: it polls this pipe instead of the old socket.
             let byte = [1u8];
             let _ = unsafe { libc::write(notify, byte.as_ptr().cast(), 1) };
         }
@@ -407,45 +481,62 @@ impl ConsoleBackend {
     }
 
     /// Feed queued host->guest bytes into the guest's rx buffers.
+    ///
+    /// A descriptor is popped only when there are bytes to put in it: a used
+    /// buffer of length zero on a *data* port reads as EOF to the guest, so unlike
+    /// the control queue this one must never hand one back empty. That is why the
+    /// loop is gated on `out` rather than iterating the ring.
     fn flush_rx(&mut self, vring: &VringRwLock) -> bool {
         if !self.guest_open.load(Ordering::SeqCst) {
             return false;
         }
-        self.fill_out();
-        if self.out_pos >= self.out.len() {
-            return false;
-        }
         let mem = self.memory();
         let mem_ref: &GuestMemoryMmap = &mem;
-        let requests: Vec<_> = match vring.get_mut().get_queue_mut().iter(mem_ref) {
-            Ok(iter) => iter.collect(),
-            Err(_) => return false,
-        };
         let mut used = false;
-        for desc_chain in requests {
-            let Ok(mut writer) = desc_chain.clone().writer(mem_ref) else {
+        loop {
+            self.fill_out();
+            if self.out_pos >= self.out.len() {
                 break;
+            }
+            let Some(desc_chain) = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref)
+            else {
+                if self.debug {
+                    let ready = vring.get_mut().get_queue_mut().ready();
+                    eprintln!(
+                        "relay-pump: vhu-console ctrl: no descriptor (queued {}), ready={ready}",
+                        self.ctrl_out.len()
+                    );
+                }
+                break;
+            };
+            let Ok(mut writer) = desc_chain.clone().writer(mem_ref) else {
+                // Cannot be written; give it back with no data so the guest's
+                // ring is not drained of it forever.
+                let _ = vring.add_used(desc_chain.head_index(), 0);
+                used = true;
+                continue;
             };
             let room = writer.available_bytes();
             let left = self.out.len() - self.out_pos;
             if room == 0 || left == 0 {
-                break;
+                let _ = vring.add_used(desc_chain.head_index(), 0);
+                used = true;
+                continue;
             }
             let take = room.min(left);
             if writer
                 .write_all(&self.out[self.out_pos..self.out_pos + take])
                 .is_err()
             {
-                break;
+                let _ = vring.add_used(desc_chain.head_index(), 0);
+                used = true;
+                continue;
             }
             self.out_pos += take;
             if vring.add_used(desc_chain.head_index(), take as u32).is_err() {
                 break;
             }
             used = true;
-            if self.out_pos == self.out.len() {
-                break;
-            }
         }
         if self.out_pos >= self.out.len() {
             self.out.clear();
@@ -458,12 +549,35 @@ impl ConsoleBackend {
     }
 
     fn step(&mut self, event: u16, vrings: &[VringRwLock]) -> bool {
+        if self.debug {
+            eprintln!("relay-pump: vhu-console step event={event}");
+        }
         match event as usize {
             QUEUE_RX => self.flush_rx(&vrings[QUEUE_RX]),
             QUEUE_TX => self.flush_tx(&vrings[QUEUE_TX]),
             QUEUE_CTRL_RX => self.flush_ctrl(&vrings[QUEUE_CTRL_RX]),
-            QUEUE_CTRL_TX => self.flush_ctrl_tx(&vrings[QUEUE_CTRL_TX]),
+            QUEUE_CTRL_TX => {
+                // A control message from the guest usually produces one back
+                // (`DEVICE_READY` -> `PORT_ADD`, `PORT_READY` -> `PORT_OPEN` +
+                // `PORT_NAME`), and this is the only place that pair is pumped:
+                // the guest's control rx queue is already full of buffers, so the
+                // reply has to be flushed here or the handshake stops dead after
+                // the guest's first message. That is exactly how the port's name
+                // never reached the guest in the first live arm.
+                let handled = self.flush_ctrl_tx(&vrings[QUEUE_CTRL_TX]);
+                self.flush_ctrl(&vrings[QUEUE_CTRL_RX]) || handled
+            }
             _ if event == BACKEND_RX_EVENT => {
+                // Consume the wake-up before doing anything else. The kick is a
+                // level-triggered eventfd: leaving its count in place makes the
+                // epoll handler re-fire immediately, so the worker spins on this
+                // event instead of serving the queues - measured as 30 million
+                // debug lines and a relay that never delivered another buffer.
+                let kick = {
+                    let shared = self.shared.lock().unwrap();
+                    Arc::clone(&shared.kick)
+                };
+                let _ = kick.read();
                 // The pump queued a request: deliver it, and try the control
                 // replies that may be waiting on a buffer.
                 let progressed = self.flush_rx(&vrings[QUEUE_RX]);
@@ -489,7 +603,6 @@ impl VhostUserBackendMut for ConsoleBackend {
     fn features(&self) -> u64 {
         (1 << VIRTIO_F_VERSION_1)
             | (1 << VIRTIO_F_NOTIFY_ON_EMPTY)
-            | (1 << VIRTIO_RING_F_EVENT_IDX)
             | (1 << VIRTIO_RING_F_INDIRECT_DESC)
             | (1 << VIRTIO_CONSOLE_F_MULTIPORT)
             | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits()
@@ -497,6 +610,13 @@ impl VhostUserBackendMut for ConsoleBackend {
 
     fn acked_features(&mut self, features: u64) {
         self.acked_features = features;
+        if self.debug {
+            eprintln!(
+                "relay-pump: vhu-console acked features {features:#x} (MULTIPORT={}, VERSION_1={})",
+                features & (1 << VIRTIO_CONSOLE_F_MULTIPORT) != 0,
+                features & (1 << VIRTIO_F_VERSION_1) != 0
+            );
+        }
     }
 
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
@@ -507,6 +627,11 @@ impl VhostUserBackendMut for ConsoleBackend {
     }
 
     fn get_config(&self, offset: u32, size: u32) -> Vec<u8> {
+        if self.debug {
+            eprintln!(
+                "relay-pump: vhu-console config read offset={offset} size={size} max_nr_ports=1"
+            );
+        }
         let config = VirtioConsoleConfig {
             cols: 0,
             rows: 0,
@@ -521,8 +646,9 @@ impl VhostUserBackendMut for ConsoleBackend {
         out
     }
 
-    fn set_event_idx(&mut self, enabled: bool) {
-        self.event_idx = enabled;
+    fn set_event_idx(&mut self, _enabled: bool) {
+        // Requested only when EVENT_IDX is negotiated, which this device does not
+        // advertise; recorded nowhere on purpose, see `handle_event`.
     }
 
     fn update_memory(&mut self, mem: GuestMemoryAtomic<GuestMemoryMmap>) -> io::Result<()> {
@@ -537,33 +663,20 @@ impl VhostUserBackendMut for ConsoleBackend {
         vrings: &[VringRwLock],
         _thread_id: usize,
     ) -> io::Result<()> {
-        if self.event_idx {
-            // With EVENT_IDX the guest's kick is a hint: keep going until a pass
-            // makes no progress.
-            let vring = if device_event == BACKEND_RX_EVENT {
-                &vrings[QUEUE_RX]
-            } else if (device_event as usize) < NUM_QUEUES {
-                &vrings[device_event as usize]
-            } else {
-                return Err(io::Error::other(format!(
-                    "unexpected vhost-user console event {device_event}"
-                )));
-            };
-            loop {
-                vring.disable_notification().map_err(io::Error::other)?;
-                let progressed = self.step(device_event, vrings);
-                match vring.enable_notification() {
-                    Ok(_) => {}
-                    Err(err) => return Err(io::Error::other(format!("{err:?}"))),
-                }
-                if !progressed {
-                    break;
-                }
-            }
-        } else {
+        // One pass per kick. `VIRTIO_RING_F_EVENT_IDX` is deliberately not
+        // advertised: with it the guest suppresses its next kick once it believes
+        // the device is watching, so a pass that ends between "driver added a
+        // buffer" and "device re-enabled notifications" loses the wake-up for
+        // good. That is not a theory - it is what stalled the relay after exactly
+        // eight 1 MiB replies. A serial relay pays nothing for a kick per request.
+        if device_event == BACKEND_RX_EVENT || (device_event as usize) < NUM_QUEUES {
             self.step(device_event, vrings);
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "unexpected vhost-user console event {device_event}"
+            )))
         }
-        Ok(())
     }
 }
 
@@ -672,7 +785,7 @@ impl Drop for RelayTransport {
 /// The socket is created by the serving thread, so the caller must wait for
 /// `socket` to exist before it lets the VM attach the device: the frontend
 /// dials, it does not listen.
-pub fn start(socket: &Path, port_name: &str) -> Result<RelayTransport> {
+pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTransport> {
     let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let (from_guest_tx, from_guest_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let kick = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the rx eventfd")?);
@@ -690,6 +803,7 @@ pub fn start(socket: &Path, port_name: &str) -> Result<RelayTransport> {
         to_guest: to_guest_rx,
         from_guest: from_guest_tx,
         notify: notify_write,
+        kick: Arc::clone(&kick),
         dead: Arc::clone(&dead),
     }));
     let backend = Arc::new(RwLock::new(ConsoleBackend::new(
@@ -697,11 +811,13 @@ pub fn start(socket: &Path, port_name: &str) -> Result<RelayTransport> {
         Arc::clone(&guest_open),
         Arc::clone(&from_guest_bytes),
         port_name.to_owned(),
+        debug,
     )));
 
     let thread_backend = Arc::clone(&backend);
     let thread_dead = Arc::clone(&dead);
     let thread_kick = Arc::clone(&kick);
+    let socket_display = socket.display().to_string();
     let socket = socket.to_path_buf();
     thread::Builder::new()
         .name("relay-vhu-console".to_owned())
@@ -744,6 +860,9 @@ pub fn start(socket: &Path, port_name: &str) -> Result<RelayTransport> {
         })
         .context("failed to start the console device thread")?;
 
+    if debug {
+        eprintln!("relay-pump: vhu-console device listening on '{socket_display}'");
+    }
     Ok(RelayTransport {
         to_guest: to_guest_tx,
         from_guest: from_guest_rx,
@@ -804,6 +923,32 @@ mod tests {
 
     /// A FUSE message written by the pump reaches the backend in one piece and
     /// in order, and guest bytes come back in one piece.
+
+    /// `pop_descriptor_chain` is the descriptor discipline this device rests on
+    /// (one chain per message, never a batch), so its semantics are pinned here
+    /// rather than assumed: a chain the guest offered comes back once, and the
+    /// next call reports none. `MockSplitQueue` lays out a real split virtqueue in
+    /// guest memory, so this runs without a VM.
+    #[test]
+    fn popping_a_descriptor_chain_is_one_at_a_time() {
+        use virtio_queue::mock::MockSplitQueue;
+        use virtio_queue::Queue;
+
+        let mem: GuestMemoryMmap =
+            GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)])
+                .expect("guest memory");
+        let mut queue_mock = MockSplitQueue::new(&mem, 4);
+        // One descriptor chain (a single 4 KiB buffer at 0x1000) offered on the
+        // avail ring; `add_chain` writes both, which is what the queue reads.
+        queue_mock.add_chain(1).expect("one descriptor");
+        let mut queue: Queue = queue_mock.create_queue().expect("queue");
+
+        let first = queue.pop_descriptor_chain(&mem);
+        assert!(first.is_some(), "the offered chain must come back");
+        let second = queue.pop_descriptor_chain(&mem);
+        assert!(second.is_none(), "the queue must then be empty");
+    }
+
     #[test]
     fn frames_cross_the_transport_in_order() {
         let (mut transport, to_guest, from_guest) = transport_for_test();

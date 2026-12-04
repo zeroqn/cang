@@ -35,12 +35,26 @@ impl ConsolePort {
         }
         let started = Instant::now();
         let mut last = format!("no virtio-ports class directory at {CLASS_DIR}");
+        // A port that never appears is this module's silent failure mode, and the
+        // guest-init gate above it has a shorter deadline than the wait here, so
+        // the wait narrates what it sees: one line when it starts, then one per
+        // second naming the ports that do exist. stderr is inherited, which is how
+        // these lines reach the launch's log.
+        eprintln!("relay: waiting up to {deadline:?} for the console port named '{name}' ({CLASS_DIR}: {})", describe_ports());
+        let mut next_report = Instant::now() + Duration::from_secs(1);
         loop {
+            if Instant::now() >= next_report {
+                eprintln!("relay: still waiting for '{name}' ({CLASS_DIR}: {})", describe_ports());
+                next_report = Instant::now() + Duration::from_secs(1);
+            }
             match find_node(name) {
                 Ok(Some(node)) => {
                     let path = format!("/dev/{node}");
                     match File::options().read(true).write(true).open(&path) {
-                        Ok(file) => return Ok(Self { file }),
+                        Ok(file) => {
+                            eprintln!("relay: console port '{name}' is {path}");
+                            return Ok(Self { file });
+                        }
                         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                             last = format!(
                                 "'{path}' is not openable by this identity ({err}); \
@@ -75,6 +89,30 @@ impl ConsolePort {
     /// The port as the serve loop's writer.
     pub fn into_file(self) -> File {
         self.file
+    }
+}
+
+/// What the guest's virtio-ports class directory currently holds, for the wait
+/// lines above: `node=name` pairs, or the reason there are none.
+fn describe_ports() -> String {
+    let entries = match std::fs::read_dir(CLASS_DIR) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return "absent".to_owned(),
+        Err(err) => return format!("unreadable ({err})"),
+    };
+    let mut found: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let node = entry.file_name().to_string_lossy().into_owned();
+        let name = std::fs::read_to_string(entry.path().join("name"))
+            .map(|name| name.trim().to_owned())
+            .unwrap_or_else(|_| "<no name file>".to_owned());
+        found.push(format!("{node}={name}"));
+    }
+    if found.is_empty() {
+        "no ports".to_owned()
+    } else {
+        found.sort();
+        found.join(" ")
     }
 }
 

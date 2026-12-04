@@ -33,6 +33,7 @@ warmup=1
 dry_run=0
 self_test=0
 timeout_seconds=900
+arm_timeout_seconds=300
 cang_extra_args=()
 
 usage() {
@@ -46,8 +47,10 @@ Options:
       --cang PATH           cang binary (default: $CANG_BIN or ./result/bin/cang)
       --guest-init PATH     cang-guest-init from the same tree (default: beside
                             the binary, or ./result-musl/bin/cang-guest-init)
-      --workspace-disk PATH raw btrfs image a launch can serve (required; see
-                            `cang workspace init --help`)
+      --workspace-disk PATH directory holding the launch's btrfs workspace image
+                            (`PATH/workspace.raw`, created on first use; a regular
+                            file is refused by cang). Required: the relay serves a
+                            disk image, not a host directory.
       --size-mib N          payload size in MiB (default: 256)
       --iterations N        measured iterations (default: 3)
       --warmup N            unmeasured warmup iterations (default: 1)
@@ -56,6 +59,9 @@ Options:
       --out-dir DIR         artifacts (default: .cang-bench/relay-direction/<ts>)
       --cang-arg ARG        repeatable extra argument for the launch
       --timeout SECONDS     per-launch timeout (default: 900)
+      --arm-timeout SECONDS per-direction dd timeout (default: 300); a device that
+                            stops answering fails that iteration instead of holding
+                            the run
       --dry-run             print the launch/dd/stats commands and exit
       --self-test           exercise the stats parser on a synthetic TSV and exit
                             (no VM: proves the aggregation is not vacuous)
@@ -93,6 +99,7 @@ while [ "$#" -gt 0 ]; do
     --out-dir) out_dir="$2"; shift 2 ;;
     --cang-arg) cang_extra_args+=("$2"); shift 2 ;;
     --timeout) timeout_seconds="$2"; shift 2 ;;
+    --arm-timeout) arm_timeout_seconds="$2"; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --self-test) self_test=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -215,7 +222,13 @@ fi
 [ -n "$guest_init" ] && [ -x "$guest_init" ] \
   || die "no cang-guest-init (pass --guest-init, or build .#cang-musl)"
 [ -n "$workspace_disk" ] || die "--workspace-disk is required (the relay serves a disk image)"
-[ -f "$workspace_disk" ] || die "no workspace disk image at $workspace_disk"
+if [ -e "$workspace_disk" ] && [ ! -d "$workspace_disk" ]; then
+  die "--workspace-disk must be a directory (cang refuses a regular file and says how to move it)"
+fi
+# Deliberately not created here: cang owns the directory from its user namespace
+# and refuses one the caller made (`podman unshare chown -R 1:1 PATH` repairs it),
+# so an absent path is left for the launch to create on first use.
+[ -d "$workspace_disk" ] || say "note: $workspace_disk does not exist yet; the launch creates it"
 
 if [ -z "$label" ]; then
   label="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
@@ -249,8 +262,11 @@ launch_cmd=("$cang_bin" --workspace-disk "$workspace_disk" --workspace-relay
 launch_cmd+=("${cang_extra_args[@]}")
 launch_cmd+=(-- bash -lc "$payload")
 
-guest_to_host_dd=(dd if="$launch_dir/benchfile" of=/dev/null bs=4M)
-host_to_guest_dd=(dd if=/dev/zero of="$launch_dir/benchwrite.img" bs=1M count="$size_mib")
+# Each arm is bounded: a device that stops answering must fail the iteration with
+# a named timeout instead of holding the run (a hung `dd` through the mount blocks
+# forever, which is exactly how the first arm burned forty minutes).
+guest_to_host_dd=(timeout "$arm_timeout_seconds" dd if="$launch_dir/benchfile" of=/dev/null bs=4M)
+host_to_guest_dd=(timeout "$arm_timeout_seconds" dd if=/dev/zero of="$launch_dir/benchwrite.img" bs=1M count="$size_mib")
 stats_path="$out_dir/relay.stats.tsv"
 
 if [ "$dry_run" -eq 1 ]; then

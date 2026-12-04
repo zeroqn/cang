@@ -60,6 +60,11 @@ struct Args {
     /// The vhost-user socket this pump binds for libkrun's console frontend.
     #[arg(long)]
     socket: PathBuf,
+    /// The console port's name, which the guest finds in
+    /// `/sys/class/virtio-ports/*/name`. cang always passes it, so the two halves
+    /// agree by that argument; the default is the same word for a hand-run pump.
+    #[arg(long, default_value = vhu_console::PORT_NAME)]
+    port_name: String,
     /// The host directory to mount the guest's tree at.
     #[arg(long)]
     mountpoint: PathBuf,
@@ -84,7 +89,7 @@ fn main() -> Result<()> {
     report(&args.state_file, "starting");
 
     let fusermount_program = fusermount::program();
-    let mut transport = match vhu_console::start(&args.socket, vhu_console::PORT_NAME) {
+    let mut transport = match vhu_console::start(&args.socket, &args.port_name, diagnostics) {
         Ok(transport) => transport,
         Err(err) => {
             report(&args.state_file, &format!("error device {err:#}"));
@@ -275,6 +280,48 @@ mod tests {
         let err = wait_for_guest_open(&open, Duration::from_secs(30), || true)
             .expect_err("a dead device must not pass");
         assert!(format!("{err:#}").contains("went away"), "{err:#}");
+    }
+
+    /// The pump's argument surface has to keep accepting exactly what cang
+    /// passes it: the two halves are separate crates (this one is a helper
+    /// binary), so a flag added on cang's side and not here fails at launch time as
+    /// `unexpected argument` - which is how this test came to exist. `pump_command` in `crates/cang/src/runtime/session/workspace_relay.rs`
+    /// is the other half of the pair; its own test pins the same list.
+    #[test]
+    fn the_command_line_cang_builds_parses() {
+        let args = Args::try_parse_from([
+            "relay-pump",
+            "--socket",
+            "/tmp/cang-1000/wr-task.sock",
+            "--port-name",
+            "cang-workspace-relay",
+            "--mountpoint",
+            "/home/dev/work",
+            "--options",
+            "fsname=cang-workspace",
+            "--state-file",
+            "/tmp/tasks/task/relay-pump.state",
+            "--stats",
+            "/tmp/tasks/task/relay.stats.tsv",
+        ])
+        .expect("the argv cang builds must parse");
+        assert_eq!(args.port_name, "cang-workspace-relay");
+        assert_eq!(args.socket.to_string_lossy(), "/tmp/cang-1000/wr-task.sock");
+    }
+
+    /// The port name is one definition in this crate, so the default must be it:
+    /// a hand-run pump and a cang-run pump then announce the same port.
+    #[test]
+    fn the_port_name_default_is_the_device_constant() {
+        let args = Args::try_parse_from([
+            "relay-pump",
+            "--socket",
+            "/tmp/s.sock",
+            "--mountpoint",
+            "/tmp/m",
+        ])
+        .expect("minimal argv parses");
+        assert_eq!(args.port_name, vhu_console::PORT_NAME);
     }
 
     /// The progress lines are opt-in, so a launch that sets nothing prints
