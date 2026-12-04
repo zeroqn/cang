@@ -43,3 +43,32 @@ Two fixes were needed, because the arm is a race:
 a test shows the serve loop survives an idle moment and ends only when the socket
 closes. That rules the backend out as the cause of a mid-session EOF, and
 `relay-pump` now says which of the two it saw ("the frontend hung up").
+
+## The host -> guest asymmetry, measured per op
+
+Both arms move exactly the same 64 MiB, and the pump's per-op records name the
+difference precisely:
+
+| arm | ops | request | reply | mean per op |
+|---|---|---|---|---|
+| guest -> host | 64 READs | 80 B | 1,048,592 B | **4.1 - 4.9 ms** |
+| host -> guest | 64 WRITEs | 1,048,656 B | 16 B | **28.6 - 31.6 ms** |
+
+So a 1 MiB WRITE costs ~6x a 1 MiB READ. That is not the transport's framing: the
+pump hands the backend one channel message per FUSE message and kicks once per
+message (`RelayTransport::write`), so this is not a per-4-KiB-chunk wake-up storm.
+
+The shape points at the direction itself. A READ reply is one contiguous
+`port_write` from the guest: the driver fills its tx ring buffer by buffer inside a
+single `write(2)` and kicks once. A WRITE is the guest *receiving* 1 MiB, which
+must be spread over its posted rx buffers - one `add_used` per 4 KiB buffer, and
+with a 128-buffer ring that is two full ring loads per megabyte - so the guest's
+driver is woken, drains 512 KiB, reposts, and is woken again, while its relay half
+does a `read(2)` per buffer and appends to the file.
+
+Next measurement, cheapest first: run the write arm at `bs=4K count=16384` against
+`bs=1M count=64`. If the totals match, the cost is per buffer (guest-side drain and
+repost, or our per-descriptor loop); if the 4 KiB arm is far slower, it is per
+message. Then extend the hermetic rig to time `flush_rx` for 1 MiB into a mocked
+128-buffer ring, which separates our per-descriptor cost from the guest's without a
+boot.
