@@ -1,10 +1,20 @@
-//! The host half of cang's workspace reverse share: a `/dev/fuse` <-> vsock pump.
+//! The host half of cang's workspace reverse share: a `/dev/fuse` <-> console
+//! port pump.
 //!
 //! With `--workspace-relay` cang mounts the launch directory on the host and
 //! answers every operation from the *guest*, which serves the btrfs tree it
 //! mounted at `/workspace`. This crate is the host end of that: it owns the
 //! mount, owns `/dev/fuse`, and relays one FUSE message at a time to the guest
-//! over the unix socket libkrun bound for the guest's vsock listener.
+//! over a **virtio-console port it also implements the device for**
+//! ([`vhu_console`]).
+//!
+//! The port is cang's own virtio-console device rather than a port on the
+//! launch's single virtio-vsock device: the guest kernel refuses a second vsock
+//! (`virtio_vsock_probe` -> `-EBUSY`), so a vsock-carried relay shares three
+//! virtqueues and one host muxer thread with the PTY, `cang exec`, the Pulse
+//! bridge, waypipe and (in TSI mode) the guest's network. A console port has its
+//! own rx/tx pair, and the device is a vhost-user one, so its emulation lives in
+//! this process and not in the VM worker.
 //!
 //! # Why this is not run under cang's Landlock/seccomp
 //!
@@ -41,3 +51,4 @@
 pub mod fusermount;
 pub mod mount;
 pub mod pump;
+pub mod vhu_console;

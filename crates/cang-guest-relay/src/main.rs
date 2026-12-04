@@ -1,16 +1,17 @@
 //! `cang-guest-relay`: the guest half of cang's workspace reverse share.
 //!
 //! Started by `cang-guest-init` (after it mounted `/workspace` from the
-//! workspace disk) when the launch set `CANG_WORKSPACE_RELAY_PORT`:
+//! workspace disk) when the launch set `CANG_WORKSPACE_RELAY_PORT_NAME`:
 //!
 //! ```text
-//! cang-guest-relay --port 50430 --root /workspace
+//! cang-guest-relay --port-name cang-workspace-relay --root /workspace
 //! ```
 //!
-//! It binds the vsock port first, prints [`READY_MARKER`] (guest-init holds the
-//! task command until it sees that line), then serves one host connection at a
-//! time with a fresh `PassthroughFs` per connection - the host pump is the only
-//! client, and a second concurrent stream is out of scope for stage 1.
+//! It opens the named virtio-console port first, prints [`READY_MARKER`]
+//! (guest-init holds the task command until it sees that line), then serves the
+//! FUSE protocol on it with a fresh `PassthroughFs`. The port is
+//! single-opener, and the host pump is its only client, so there is exactly one
+//! connection for the life of the device.
 //!
 //! With `--watch` (or `CANG_WORKSPACE_RELAY_WATCH=1` in the guest environment,
 //! which is what the launch forwards) it also watches the served tree and sends
@@ -29,11 +30,16 @@ use std::sync::Arc;
 use cang_guest_relay::READY_MARKER;
 use cang_guest_relay::inval::{Notifier, SharedWriter};
 use cang_guest_relay::server::RelayServer;
-use cang_guest_relay::vsock::VsockListener;
+use cang_guest_relay::console_port::ConsolePort;
 use cang_guest_relay::watch::{self, WatchThread};
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// How long the guest waits for the console port to appear. The host's device
+/// exists before the VM starts, so this only has to outlast the driver's probe
+/// and `guest-init`'s own start-up.
+const PORT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -42,9 +48,10 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
     about = "Serve the guest's /workspace to the host over a FUSE relay"
 )]
 struct Args {
-    /// The vsock port to listen on inside the guest.
+    /// The name the host gave the console port
+    /// (`/sys/class/virtio-ports/*/name`).
     #[arg(long)]
-    port: u32,
+    port_name: String,
     /// The tree to serve. The workspace disk is mounted here by guest-init.
     #[arg(long, default_value = "/workspace")]
     root: String,
@@ -59,8 +66,13 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let listener = VsockListener::bind(args.port)?;
-    println!("{READY_MARKER} port={} root={}", args.port, args.root);
+    // The port's node appears when the host's device is up and its name a moment
+    // later, so the wait is bounded but generous: it only has to outlast boot.
+    let port = ConsolePort::open_by_name(&args.port_name, PORT_WAIT)?;
+    println!(
+        "{READY_MARKER} port_name={} root={}",
+        args.port_name, args.root
+    );
     let _ = std::io::stdout().flush();
 
     let watch = watch::watch_enabled(args.watch, std::env::var(watch::WATCH_ENV).ok().as_deref());
@@ -76,66 +88,59 @@ fn main() -> Result<()> {
             "O_PATH descriptors (no CAP_DAC_READ_SEARCH)"
         }
     );
-    loop {
-        let connection = listener
-            .accept()
-            .context("the workspace relay's listener stopped accepting")?;
-        // A fresh server per connection: the passthrough's inode table belongs to
-        // the connection that opened its handles, and the host pump opening a new
-        // one (after a restart) simply gets a fresh view. The host's own cache
-        // timeouts make that invisible (note 62 §10).
-        let server = RelayServer::new(&args.root, config.clone())?;
-        // Reading and writing are separate handles onto one connection: a
-        // notification must be able to go out while the serve loop is blocked
-        // reading the next request, so the reader must not hold the writer's
-        // lock.
-        let mut reader = connection
-            .try_clone()
-            .context("failed to duplicate the relay connection for reading")?;
-        let writer = SharedWriter::new(connection);
-        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line: &str| println!("{line}"));
+    let connection = port;
+    let server = RelayServer::new(&args.root, config.clone())?;
+    // Reading and writing are separate handles onto one connection: a
+    // notification must be able to go out while the serve loop is blocked
+    // reading the next request, so the reader must not hold the writer's
+    // lock.
+    let mut reader = connection
+        .try_clone()
+        .context("failed to duplicate the relay connection for reading")?;
+    let writer = SharedWriter::new(connection.into_file());
+    let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line: &str| println!("{line}"));
 
-        let watcher = if watch {
-            match WatchThread::start(
-                Path::new(&args.root),
-                server.node_ids(),
-                Notifier::new(writer.clone()),
-                Arc::clone(&log),
-            ) {
-                Ok(watcher) => Some(watcher),
-                // The mount is still correct without it; only freshness is lost,
-                // so it is named and the connection is served anyway.
-                Err(err) => {
-                    println!("relay: the invalidation watcher did not start: {err}");
-                    None
-                }
+    let watcher = if watch {
+        match WatchThread::start(
+            Path::new(&args.root),
+            server.node_ids(),
+            Notifier::new(writer.clone()),
+            Arc::clone(&log),
+        ) {
+            Ok(watcher) => Some(watcher),
+            // The mount is still correct without it; only freshness is lost,
+            // so it is named and the connection is served anyway.
+            Err(err) => {
+                println!("relay: the invalidation watcher did not start: {err}");
+                None
             }
-        } else {
-            println!(
-                "relay: invalidation watcher off (--watch or CANG_WORKSPACE_RELAY_WATCH=1 selects it)"
-            );
-            None
-        };
+        }
+    } else {
+        println!(
+            "relay: invalidation watcher off (--watch or CANG_WORKSPACE_RELAY_WATCH=1 selects it)"
+        );
+        None
+    };
 
-        let mut output = writer.clone();
-        let served = server.serve(&mut reader, &mut output, |line| println!("{line}"));
-        let _ = output.flush();
-        drop(output);
-        if let Some(watcher) = watcher {
-            watcher.stop();
-        }
-        match served {
-            Ok(summary) => println!(
-                "relay: connection closed after {} frames{}",
-                summary.frames,
-                match summary.init {
-                    Some(shape) => format!(" ({})", shape.log_line()),
-                    None => String::new(),
-                }
-            ),
-            Err(err) => println!("relay: connection ended: {err:#}"),
-        }
-        println!("relay: ops{}", server.ops.render());
-        let _ = std::io::stdout().flush();
+    let mut output = writer.clone();
+    let served = server.serve(&mut reader, &mut output, |line| println!("{line}"));
+    let _ = output.flush();
+    drop(output);
+    if let Some(watcher) = watcher {
+        watcher.stop();
     }
+    match served {
+        Ok(summary) => println!(
+            "relay: connection closed after {} frames{}",
+            summary.frames,
+            match summary.init {
+                Some(shape) => format!(" ({})", shape.log_line()),
+                None => String::new(),
+            }
+        ),
+        Err(err) => println!("relay: connection ended: {err:#}"),
+    }
+    println!("relay: ops{}", server.ops.render());
+    let _ = std::io::stdout().flush();
+    Ok(())
 }

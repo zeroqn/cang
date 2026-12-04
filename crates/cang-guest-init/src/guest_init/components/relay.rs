@@ -1,11 +1,10 @@
 //! `cang-guest-relay`: the guest half of `--workspace-relay`.
 //!
-//! The launch sets `CANG_WORKSPACE_RELAY_PORT` (and, in principle,
+//! The launch sets `CANG_WORKSPACE_RELAY_PORT_NAME` (and, in principle,
 //! `CANG_WORKSPACE_RELAY_ROOT`) when the host intends to mount the workspace
-//! tree; this component starts the guest's FUSE server on that vsock port and
-//! waits for its `READY` line, so the task command cannot run before the tree is
-//! being served. The host pump retries its connection, so "ready" costs a retry
-//! and "not ready" costs a stall - hence the wait rather than a fire-and-forget.
+//! tree; this component starts the guest's FUSE server on that virtio-console
+//! port and waits for its `READY` line, so the task command cannot run before the
+//! tree is being served.
 //!
 //! The binary is a sibling of this executable: both come from the same static
 //! musl package (`cang-guest-relay` beside `cang-guest-init`), so no store path
@@ -22,7 +21,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The line the relay prints once its vsock listener is bound.
+/// The line the relay prints once the console port is open.
 /// Must match `cang_guest_relay::READY_MARKER`; the relay crate's own test pins
 /// the literal, and this constant is the guest-init side of that pair (the two
 /// crates do not depend on each other: guest-init must not gain a FUSE server).
@@ -45,15 +44,16 @@ pub(in crate::guest_init) fn sibling_binary() -> Result<PathBuf> {
     Ok(relay)
 }
 
-/// Start the guest relay for `root` on `port` and wait for its ready line.
-pub(in crate::guest_init) fn start(port: u32, root: &str) -> Result<()> {
-    if port == 0 {
-        bail!("CANG_WORKSPACE_RELAY_PORT is zero: the guest relay needs a vsock port");
+/// Start the guest relay for `root` on the console port `port_name` and wait for
+/// its ready line.
+pub(in crate::guest_init) fn start(port_name: &str, root: &str) -> Result<()> {
+    if port_name.trim().is_empty() {
+        bail!("CANG_WORKSPACE_RELAY_PORT_NAME is empty: the guest relay needs a console port");
     }
     let relay = sibling_binary()?;
     let mut child = Command::new(&relay)
-        .arg("--port")
-        .arg(port.to_string())
+        .arg("--port-name")
+        .arg(port_name)
         .arg("--root")
         .arg(root)
         .stdin(Stdio::null())
@@ -88,7 +88,7 @@ pub(in crate::guest_init) fn start(port: u32, root: &str) -> Result<()> {
         match ready_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(true) => return Ok(()),
             Ok(false) => bail!(
-                "the guest relay '{}' exited before its ready line on port {port}",
+                "the guest relay '{}' exited before its ready line on port '{port_name}'",
                 relay.display()
             ),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -112,8 +112,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_zero_port_is_refused_by_name() {
-        let err = start(0, "/workspace").expect_err("zero port");
-        assert!(format!("{err:#}").contains("CANG_WORKSPACE_RELAY_PORT is zero"));
+    fn an_empty_port_name_is_refused_by_name() {
+        let err = start("  ", "/workspace").expect_err("empty port name");
+        assert!(
+            format!("{err:#}").contains("CANG_WORKSPACE_RELAY_PORT_NAME is empty"),
+            "{err:#}"
+        );
     }
 }

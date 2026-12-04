@@ -19,5 +19,8 @@ libkrun = { path = "../../deps/libkrun/src/libkrun", features = [
   "net",
   "gpu",
   "input",
+  # The workspace relay's console port is a vhost-user device whose backend is
+  # the relay pump (`crates/cang-relay-pump`), not the VM worker.
+  "vhost-user",
 ] }
 krun-init-blob = { path = "../../deps/libkrun/init/init-blob", features = ["krun"] }

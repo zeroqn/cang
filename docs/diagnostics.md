@@ -17,8 +17,11 @@ for `--log-level debug`; otherwise a scalar/global `RUST_LOG` value such as
 `debug` or `trace` can enable cang tracing. Target-specific `RUST_LOG` filters
 still drive Rust tracing, but are not guessed into a libkrun numeric level.
 
-The workspace relay's host pump (`relay-pump`) follows the same switch. Its
-progress lines - the mount, the negotiated INIT shape, and the transport's death
+The workspace relay's host pump (`relay-pump`) follows the same switch. It is
+also the *device* for the relay's virtio-console port (a vhost-user backend), so
+its progress lines include the guest opening that port and the device thread
+stopping. Those lines - the mount, the negotiated INIT shape, and the
+transport's death
 (`the transport stopped while idle (...) -> EIO mode, mount kept`) - are
 diagnostics rather than launch output: its stderr is the launch's own output, so
 a launch prints none of them unless the level is `debug` or `trace`. cang sets

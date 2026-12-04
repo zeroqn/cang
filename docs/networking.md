@@ -54,8 +54,9 @@ knowing before choosing the mode:
   listener fails with `ENODEV` for every address tried (`127.0.0.1`, the host's
   LAN address, the default-route gateway). Only the `-p` two-hop mappings above
   work, and only in their documented direction.
-- `cang`'s own channels are vsock, so exec, attach and the workspace relay do not
-  depend on this. The **service registry does**: its guest side is one outbound
+- `cang`'s own channels are virtio devices (vsock for `cang exec`, a
+  virtio-console port for attach, a vhost-user virtio-console device for the
+  workspace relay), so none of them depends on this. The **service registry does**: its guest side is one outbound
   HTTP request, so it needs the default network mode
   (`docs/service-discovery.md`).
 Cang still does not create a shared/global rootless network namespace.

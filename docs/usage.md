@@ -306,11 +306,18 @@ path itself (`cang workspace init` seeds *from* that very directory), so the
 refusal says to move the disk outside the tree or launch interactively.
 `--no-workspace-relay` has nothing to suppress in a launch without a disk image.
 
-The mount is a FUSE filesystem served by the guest over vsock: every host
-operation is a round trip to the VM (measured ~143 us, so `git status` on this
-repository takes about 75 ms against 11 ms inside the guest). That is the whole
-point - writes and reads on a hot build path never leave the guest, and only the
-lower-frequency host tooling pays the trip.
+The mount is a FUSE filesystem served by the guest: every host operation is a
+round trip to the VM, so `git status` on this repository takes about 75 ms
+against 11 ms inside the guest, and writes and reads on a hot build path never
+leave the guest - only the lower-frequency host tooling pays the trip.
+
+The port it travels on is the relay's **own virtio-console device**, a
+vhost-user one whose backend is the host pump: not a port on the launch's single
+virtio-vsock device, which the guest kernel refuses to duplicate and which the
+PTY, `cang exec`, the Pulse bridge, waypipe and (in TSI mode) the guest's network
+already share. The per-operation round trip that used to be measured at ~143 us
+was measured on that shared vsock; the console port's own figure is not recorded
+here yet.
 
 What it promises, and what it does not:
 

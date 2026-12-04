@@ -13,6 +13,11 @@ anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
+vhost.workspace = true
+vhost-user-backend.workspace = true
+virtio-queue.workspace = true
+vm-memory.workspace = true
+vmm-sys-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
