@@ -138,6 +138,126 @@ else
     && score "relay started in the worker" 1 \
     || score "relay started in the worker" 0 "no relay line in helper.stderr.log"
 fi
+# --- the detach lifecycle, `ctrl-\ ctrl-\`, on a real pty -------------------
+#
+# The failure this exists for: pressing `ctrl-\ ctrl-\` failed a launch with
+# `unexpected cang attach frame from guest: Hello { version: 1 }` instead of
+# detaching the terminal - the pump answers a detach with the greeting it parks
+# for whoever attaches next, the leaving client read that greeting, and the CLI
+# treated it as a session-ending frame. The launcher then tore the VM down, so a
+# detach both errored and lost the session. The escape sequence only exists on a
+# real terminal (raw mode + the host filter), so the arm drives `cang` inside a
+# pty and then re-attaches to the task it detached.
+detach_dir="$out_dir/detach"
+mkdir -p "$detach_dir"
+detach_marker="PTY-DETACH-SMOKE-OK"
+# Assembled by the guest shell, so the client's own echo of the typed line
+# (`echo PTY-REATTACH-...`) cannot satisfy the check that the session ran it.
+# Single quotes: the *guest* shell must evaluate the arithmetic, so the marker
+# exists only in its output - never in the host pty's echo of the typed line.
+reattach_command='echo PTY-REATTACH-$((6 * 7 + 13))-OK'
+reattach_marker="PTY-REATTACH-55-OK"
+
+say "booting a long-lived payload and detaching it with ctrl-\\ ctrl-\\"
+(
+  waited=0
+  while ! grep -aq "$detach_marker" "$detach_dir/launch.stdout.log" 2>/dev/null; do
+    sleep 0.5
+    waited=$((waited + 1))
+    if [ "$waited" -gt 240 ]; then
+      echo "detach arm: the payload never reported within 120 s" >&2
+      exit 1
+    fi
+  done
+  sleep 1
+  printf '\x1c\x1c'
+) | timeout 600 script -q -e -c \
+  "$cang_bin --root --preserve-debug --log-level debug --guest-init $guest_init -- bash -lc 'echo $detach_marker; exec bash -l'" \
+  "$detach_dir/launch.typescript.log" > "$detach_dir/launch.stdout.log" 2> "$detach_dir/launch.stderr.log"
+detach_status=$?
+echo "detach_launch_exit=$detach_status" >> "$out_dir/report.txt"
+
+detached_task=""
+for log in "$detach_dir/launch.stdout.log" "$detach_dir/launch.stderr.log"; do
+  [ -n "$detached_task" ] && continue
+  detached_task="$(sed 's/\x1b\[[0-9;]*m//g' "$log" 2>/dev/null \
+    | grep -o 'task_id[^"]*"[^"]*"' | head -1 | sed 's/.*"\(.*\)"/\1/')"
+done
+[ -n "$detached_task" ] && echo "detached_task=$detached_task" >> "$out_dir/report.txt"
+
+[ "$detach_status" -eq 0 ] \
+  && score "ctrl-\\ ctrl-\\ detaches the launch" 1 "exit $detach_status" \
+  || score "ctrl-\\ ctrl-\\ detaches the launch" 0 "exit $detach_status (see $detach_dir/launch.stdout.log)"
+grep -aq 'unexpected cang attach frame from guest' "$detach_dir/launch.stdout.log" \
+  && score "a detach is not an attach-protocol error" 0 "the parked greeting was read as a session end" \
+  || score "a detach is not an attach-protocol error" 1
+grep -aq "$detach_marker" "$detach_dir/launch.stdout.log" \
+  && score "the payload ran before the detach" 1 \
+  || score "the payload ran before the detach" 0 "no marker in the detached launch's output"
+
+task_running=0
+task_row=""
+if [ -n "$detached_task" ]; then
+  task_row="$("$cang_bin" ps 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -F "$detached_task" | head -1)"
+  case "$task_row" in
+    *running*) task_running=1 ;;
+  esac
+fi
+[ "$task_running" -eq 1 ] \
+  && score "the detached task kept running" 1 "$task_row" \
+  || score "the detached task kept running" 0 "${task_row:-no running row for ${detached_task:-<unrecorded>}}"
+
+if [ "$task_running" -eq 1 ]; then
+  say "re-attaching to $detached_task"
+  (
+    # Offer the command until the session answers rather than once after a fixed
+    # wait: a busy host can take longer than the attach handshake to reach the
+    # guest, and a single early write is then a flake, not a finding.
+    attempts=0
+    while [ "$attempts" -lt 15 ]; do
+      printf '%s\r' "$reattach_command"
+      sleep 2
+      attempts=$((attempts + 1))
+      grep -aq "$reattach_marker" "$detach_dir/attach.stdout.log" 2>/dev/null && break
+    done
+    grep -aq 'cang: detached' "$detach_dir/attach.stdout.log" 2>/dev/null && exit 0
+    sleep 1
+    printf '\x1c\x1c'
+    sleep 2
+  ) | timeout 180 script -q -e -c "$cang_bin attach $detached_task" \
+    "$detach_dir/attach.typescript.log" > "$detach_dir/attach.stdout.log" 2> "$detach_dir/attach.stderr.log"
+  reattach_status=$?
+  echo "reattach_exit=$reattach_status" >> "$out_dir/report.txt"
+  [ "$reattach_status" -eq 0 ] \
+    && score "cang attach reaches the detached session" 1 "exit $reattach_status" \
+    || score "cang attach reaches the detached session" 0 "exit $reattach_status (see $detach_dir/attach.stdout.log)"
+  grep -aq "$reattach_marker" "$detach_dir/attach.stdout.log" \
+    && score "the re-attached session runs a command" 1 \
+    || score "the re-attached session runs a command" 0 "no marker from $reattach_marker"
+  # The reattach must repaint the screen it never saw, not resume on a blank
+  # terminal: the pump sends the cached screen as the session's first frame.
+  # The marker below was printed by the *detached* launch, so its presence in
+  # this client's own output can only come from that repaint.
+  grep -aq "$detach_marker" "$detach_dir/attach.stdout.log" \
+    && score "the re-attached client is repainted from the detached screen" 1 \
+    || score "the re-attached client is repainted from the detached screen" 0 "no $detach_marker in the reattached client's output"
+  grep -aq 'cang: detached' "$detach_dir/attach.stdout.log" \
+    && score "the re-attached client detaches cleanly" 1 \
+    || score "the re-attached client detaches cleanly" 0 "no 'cang: detached' in its output"
+  if "$cang_bin" kill "$detached_task" > "$detach_dir/kill.stdout.log" 2>&1; then
+    score "cang kill reaps the detached task" 1
+  else
+    score "cang kill reaps the detached task" 0 "see $detach_dir/kill.stdout.log"
+  fi
+else
+  for name in "cang attach reaches the detached session" \
+              "the re-attached session runs a command" \
+              "the re-attached client detaches cleanly" \
+              "cang kill reaps the detached task"; do
+    score "$name" 0 "skipped: the detached task was not running"
+  done
+fi
+[ -n "$detached_task" ] && "$cang_bin" kill "$detached_task" >/dev/null 2>&1
 
 say "report: $out_dir/report.txt"
 if [ "$fail" -ne 0 ]; then

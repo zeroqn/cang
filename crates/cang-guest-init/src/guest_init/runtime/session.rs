@@ -542,6 +542,7 @@ fn run_console_port_session(
     let effective_size = apply_initial_winsize(pty.master.as_raw_fd(), None)?;
     let child = spawn_pty_child(&pty, command, identity, permissions, drop_to_identity)?;
     let mut terminal_state = TerminalState::new(effective_size);
+    queue_greeting(&mut port)?;
     match serve_attached_client_over_port(
         &pty.master,
         child,
@@ -549,10 +550,9 @@ fn run_console_port_session(
         &mut terminal_state,
         attach_profile,
         modes.pty_forwarding,
-        false,
     )? {
         ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
-        _ => run_port_event_loop(
+        ClientResult::Ended => run_port_event_loop(
             pty.master,
             child,
             port,
@@ -598,10 +598,14 @@ fn run_port_event_loop(
 ) -> Result<()> {
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
-    // The session that just ended left no greeting behind: park one, so a client
-    // that arrives later is greeted without having to wake the pump first (the
-    // worker relay strips its preamble, so it has nothing else to say yet).
-    let mut greeting_pending = true;
+    // A client says nothing until it has read a `Hello` (the worker relay strips
+    // its one-byte preamble), so the pump keeps one parked in the port whenever it
+    // is idle - and parks a fresh one on every return to this loop, because
+    // whatever greeting the last client saw is gone: it read it, or the relay
+    // dropped it with that client's output. Measured live: after `ctrl-\ ctrl-\`
+    // the leaving client read the greeting parked for the *next* client, and
+    // without a fresh park a later `cang attach` waited for a `Hello` that never
+    // came.
     queue_greeting(&mut port)?;
     loop {
         if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
@@ -635,29 +639,19 @@ fn run_port_event_loop(
             drain_detached_pty_output(master.as_raw_fd(), &mut terminal_state)?;
         }
         if fds[0].revents != 0 {
-            let result = serve_attached_client_over_port(
+            match serve_attached_client_over_port(
                 &master,
                 child,
                 &mut port,
                 &mut terminal_state,
                 attach_profile,
                 pty_forwarding_mode,
-                greeting_pending,
-            )?;
-            match result {
-                ClientResult::Detached => {
-                    // The session consumed the greeting; park a fresh one for
-                    // whoever attaches next, then keep the payload running.
+            )? {
+                ClientResult::Ended => {
+                    // A served session or a stray detach ended here. Either way
+                    // the greeting that client could have read is spent, so the
+                    // next one needs a fresh park; the payload keeps running.
                     queue_greeting(&mut port)?;
-                    greeting_pending = true;
-                    continue;
-                }
-                ClientResult::Idle => {
-                    // Nothing was served - a client that vanished without a
-                    // detach makes the relay send one, and that stray detach
-                    // lands here. The greeting parked for the next client is
-                    // untouched, so parking another would duplicate it.
-                    greeting_pending = true;
                     continue;
                 }
                 ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
@@ -666,45 +660,85 @@ fn run_port_event_loop(
     }
 }
 
-/// The control-port's post-start handshake: greet the host with `Hello` and wait
-/// for its `Attach`, the way the vsock session does. A `Resize` before `Attach`
-/// is applied and the wait continues; `Detach` or a closed host ends it.
-/// Leave the pump's greeting in the port's outbound stream.
+/// The pump's greeting: the one frame that tells a client the pump is alive.
 ///
-/// This is the only thing that tells a client the pump is alive, and the pump can
-/// only greet when it is *entered* - which happens when the port has readable
-/// data. A client that arrives after a detach has nothing to say yet (the worker
-/// relay strips its preamble), so the pump keeps a greeting parked in the port
-/// while it is idle: without it, a second `cang attach` to the same task waited
-/// for a `Hello` that the pump had no reason to send.
+/// It has to be in the port *before* the client speaks, because a client says
+/// nothing until it has read one; the idle loop parks it on every return to idle.
 fn queue_greeting(port: &mut PortTransport) -> Result<()> {
     port.queue_frame(&Frame::Hello {
         version: PROTOCOL_VERSION,
     })?;
+    flush_port(port, "handshake")?;
+    trace_event_from_env("guest", "hello", "direction=guest-to-host-port");
+    Ok(())
+}
+
+/// Push queued frames at the port, naming a stall rather than hiding it.
+///
+/// A stall is not an error: the bytes stay queued and the pump's poll waits for
+/// `POLLOUT` to retry them. What it must not be is silent, or a wedged port looks
+/// like a pump with nothing to say.
+fn flush_port(port: &mut PortTransport, phase: &str) -> Result<()> {
     if port.flush_queued()? == PortFlush::Stalled {
         trace_event_from_env(
             "guest",
             "console-port-stall",
             &format!(
-                "phase=handshake stalls={} queued={}",
+                "phase={phase} stalls={} queued={}",
                 port.stalls(),
                 port.queued_bytes()
             ),
         );
     }
-    trace_event_from_env("guest", "hello", "direction=guest-to-host-port");
     Ok(())
 }
 
+/// Repaint a client that just attached, and wake the PTY's foreground program.
+///
+/// The pump records the session's screen while no client is attached
+/// (`drain_detached_pty_output` in the idle loop), and a client that attaches
+/// later has seen none of it: its terminal is blank. So the first `Data` frame of
+/// the session is the restored screen, and a `SIGWINCH` tells a full-screen
+/// program to draw itself into it. Both are what the retired vsock arm's
+/// `serve_client` did on every attach; the port arm had lost them, which
+/// `docs/usage.md` still promised (`notes/15`).
+///
+/// The restore goes out before the PTY reader starts, so live output can never
+/// overtake it.
+fn repaint_attached_client(
+    master: &File,
+    port: &mut PortTransport,
+    terminal_state: &mut TerminalState,
+) -> Result<()> {
+    drain_detached_pty_output(master.as_raw_fd(), terminal_state)?;
+    let restore = terminal_state.render_restore();
+    if !restore.is_empty() {
+        trace_data_from_env("guest", "restore-to-host-output", &restore);
+        port.queue_frame(&Frame::Data(restore))?;
+        flush_port(port, "restore")?;
+    }
+    let foreground_pgid = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+    if foreground_pgid < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to read managed PTY foreground process group");
+    }
+    if unsafe { libc::kill(-foreground_pgid, libc::SIGWINCH) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to request managed PTY foreground redraw");
+    }
+    Ok(())
+}
+
+/// The port's post-start handshake: wait for the client's `Attach`.
+///
+/// The greeting is already parked (`queue_greeting`) - this must not park another,
+/// or one client would see two `Hello`s. A `Resize` before `Attach` is applied and
+/// the wait continues; `Detach` or a closed host ends it.
 fn port_post_start_handshake(
     master: &File,
     port: &mut PortTransport,
     terminal_state: &mut TerminalState,
-    greeting_pending: bool,
 ) -> Result<bool> {
-    if !greeting_pending {
-        queue_greeting(port)?;
-    }
     let mut frames: Vec<Frame> = Vec::new();
     loop {
         frames.clear();
@@ -764,13 +798,13 @@ fn serve_attached_client_over_port(
     terminal_state: &mut TerminalState,
     attach_profile: bool,
     pty_forwarding_mode: PtyForwardingMode,
-    greeting_pending: bool,
 ) -> Result<ClientResult> {
-    if !port_post_start_handshake(master, port, terminal_state, greeting_pending)? {
-        // The host went away before it attached: nothing to serve, and the
-        // greeting parked for it is still there.
-        return Ok(ClientResult::Idle);
+    if !port_post_start_handshake(master, port, terminal_state)? {
+        // The host went away - or the relay reported a client that left -
+        // before it attached: nothing was served here.
+        return Ok(ClientResult::Ended);
     }
+    repaint_attached_client(master, port, terminal_state)?;
     crate::guest_init::runtime::priority::prioritise_current_thread(
         "session-pty-port-pump",
         crate::guest_init::runtime::priority::INTERACTIVE_NICE,
@@ -831,7 +865,7 @@ fn serve_attached_client_over_port(
             finish_attach_profile(&mut profiler, &reader_stats);
             reader.shutdown(chunk_receiver);
             pty_input.shutdown();
-            return Ok(ClientResult::Detached);
+            return Ok(ClientResult::Ended);
         }
 
         let first_chunk =
@@ -932,13 +966,10 @@ fn serve_attached_client_over_port(
 
 #[derive(Debug)]
 enum ClientResult {
-    /// A served session ended; the session's greeting is spent, so a new one
-    /// must be parked before the next client can attach.
-    Detached,
-    /// The post-start handshake ended before any session was served (the host
-    /// went away, or a stray detach arrived). A greeting is already parked, and
-    /// parking another would leave a second `Hello` in the client's stream.
-    Idle,
+    /// The pump is idle again: a served session ended, or the handshake ended
+    /// before any session was served (the host went away, or the relay reported
+    /// a client that left). The next client needs a greeting parked for it.
+    Ended,
     ChildExited(i32),
 }
 
@@ -2269,6 +2300,27 @@ mod tests {
         assert_eq!(received, expected);
     }
 
+    /// Read exactly one `Data` frame, or fail naming what never arrived.
+    ///
+    /// Bounded rather than blocking: a regression that stops sending the frame
+    /// must fail this test, not park it (and the forked child it waits on).
+    fn read_data_frame<T>(client: &mut T, expectation: &str) -> Vec<u8>
+    where
+        T: Read,
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match read_frame(client) {
+                Ok(Some(Frame::Data(data))) => return data,
+                Ok(frame) => panic!("expected {expectation}, got {frame:?}"),
+                Err(err) if is_would_block(&err) && std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => panic!("no {expectation} within 30 s: {err:#}"),
+            }
+        }
+    }
+
     fn restored_screen(terminal_state: &TerminalState) -> vt100::Parser {
         let size = terminal_state.size();
         let mut restored = vt100::Parser::new(size.rows, size.cols, 0);
@@ -2437,11 +2489,52 @@ mod tests {
     }
 
     #[test]
-    fn a_stray_detach_does_not_park_a_second_greeting() {
-        // The relay tells the pump a session ended even when the client vanished
-        // silently, so a client that *did* detach is followed by a second one.
-        // It lands in the idle handshake, and parking another greeting there
-        // would put a stray `Hello` in the next client's stream.
+    fn the_handshake_never_parks_a_greeting_of_its_own() {
+        // The idle loop parks one before every handshake, so the handshake itself
+        // must add none: a second `Hello` would land in the same client's stream
+        // after its `Attach`, and a client reads the greeting as "a pump is here",
+        // not as a session end (measured live: `ctrl-\ ctrl-\` used to detach by
+        // failing the launch on exactly that frame).
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        // SAFETY: the stream is consumed, so its descriptor has one owner.
+        let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
+        let mut port =
+            cang_console_pty::port::PortTransport::from_file(port_file).expect("transport");
+        let pty = Pty::open().expect("pty");
+        let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
+
+        let mut peer = peer;
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        queue_greeting(&mut port).expect("greeting");
+        assert!(matches!(
+            cang_attach_protocol::read_frame(&mut peer).expect("first frame"),
+            Some(Frame::Hello { .. })
+        ));
+
+        let mut encoded = Vec::new();
+        cang_attach_protocol::write_frame(&mut encoded, &Frame::Attach).expect("attach");
+        std::io::Write::write_all(&mut peer, &encoded).expect("write attach");
+        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state)
+            .expect("handshake");
+        assert!(attached, "Attach starts the session");
+
+        peer.set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .expect("short timeout");
+        assert!(
+            cang_attach_protocol::read_frame(&mut peer).is_err(),
+            "the handshake must not park a second greeting"
+        );
+        let _ = pty.master.as_raw_fd();
+    }
+
+    #[test]
+    fn a_stray_detach_ends_the_handshake_without_serving_it() {
+        // The relay tells the pump a client left even when that client vanished
+        // silently, so a detach can land while the pump is idle. It ends the
+        // handshake without serving, and the idle loop parks a fresh greeting for
+        // the next client (the one the departed client could have read is gone).
         use std::os::fd::{AsRawFd, IntoRawFd};
         let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
         // SAFETY: the stream is consumed, so its descriptor has one owner.
@@ -2459,22 +2552,16 @@ mod tests {
         cang_attach_protocol::write_frame(&mut encoded, &Frame::Detach).expect("detach");
         std::io::Write::write_all(&mut peer, &encoded).expect("write detach");
 
-        // A stray detach ends the handshake without serving a session.
-        let idle = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state, true)
+        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state)
             .expect("handshake");
-        assert!(!idle, "a stray detach is not an attach");
+        assert!(!attached, "a stray detach is not an attach");
 
-        // Exactly one greeting is waiting, not two.
+        // What `run_port_event_loop` does on that return: park for the next client.
+        queue_greeting(&mut port).expect("fresh greeting");
         assert!(matches!(
-            cang_attach_protocol::read_frame(&mut peer).expect("first frame"),
+            cang_attach_protocol::read_frame(&mut peer).expect("greeting"),
             Some(Frame::Hello { .. })
         ));
-        peer.set_read_timeout(Some(std::time::Duration::from_millis(200)))
-            .expect("short timeout");
-        assert!(
-            cang_attach_protocol::read_frame(&mut peer).is_err(),
-            "no second greeting may follow a stray detach"
-        );
         let _ = pty.master.as_raw_fd();
     }
 
@@ -2538,10 +2625,103 @@ mod tests {
         let mut encoded = Vec::new();
         cang_attach_protocol::write_frame(&mut encoded, &Frame::Attach).expect("attach");
         std::io::Write::write_all(&mut peer, &encoded).expect("write attach");
-        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state, true)
+        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state)
             .expect("handshake");
         assert!(attached, "a pending greeting must not block the handshake");
         let _ = pty.master.as_raw_fd();
+    }
+
+    #[test]
+    fn an_attach_repaints_the_detached_screen_and_wakes_the_foreground_group() {
+        use std::os::fd::IntoRawFd;
+        // `docs/usage.md` promises that a reattach "repaints the current visible
+        // terminal screen ... so a detached shell or TUI should be usable without
+        // pressing `Enter`". The vsock arm did it in `serve_client`; the port arm
+        // dropped it with the transport (`notes/15`), so a reattached client got a
+        // live session behind a blank terminal.
+        let pty = Pty::open().expect("pty");
+        set_winsize(pty.master.as_raw_fd(), 24, 80).expect("winsize");
+        let slave = pty_slave_cstring(&pty);
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            close_inherited_fds();
+            let code = run_sigwinch_redraw_pty_child(&slave);
+            // SAFETY: the forked child leaves through `_exit` and nothing else.
+            unsafe { libc::_exit(code) }
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        // The screen the session produced while no client was attached.
+        let mut terminal_state = TerminalState::new(PtySize { rows: 24, cols: 80 });
+        drain_detached_pty_output(pty.master.as_raw_fd(), &mut terminal_state).expect("drain");
+
+        let (peer, host_side) = std::os::unix::net::UnixStream::pair().expect("pair");
+        // SAFETY: the stream is consumed, so its descriptor has one owner.
+        let port_file = unsafe { std::fs::File::from_raw_fd(host_side.into_raw_fd()) };
+        let mut port = PortTransport::from_file(port_file).expect("transport");
+        // The idle pump parks the greeting; the handshake itself must not.
+        queue_greeting(&mut port).expect("greeting");
+
+        let mut peer = peer;
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("read timeout");
+        let server = thread::spawn(move || {
+            serve_attached_client_over_port(
+                &pty.master,
+                child,
+                &mut port,
+                &mut terminal_state,
+                false,
+                PtyForwardingMode::Normalized,
+            )
+        });
+
+        assert_eq!(
+            read_frame(&mut peer).expect("greeting"),
+            Some(Frame::Hello {
+                version: PROTOCOL_VERSION
+            })
+        );
+        write_frame(&mut peer, &Frame::Resize { rows: 24, cols: 80 }).expect("resize");
+        write_frame(&mut peer, &Frame::Attach).expect("attach");
+
+        // The first frame the client sees is the screen it missed, including the
+        // input modes the program set - not the redraw this is about to ask for.
+        let restore = read_data_frame(&mut peer, "restore frame after Attach");
+        for mouse_mode in [b"\x1b[?1003h".as_slice(), b"\x1b[?1006h"] {
+            assert!(
+                restore
+                    .windows(mouse_mode.len())
+                    .any(|bytes| bytes == mouse_mode),
+                "restore is missing cached mouse mode {mouse_mode:?}"
+            );
+        }
+        let mut restored = vt100::Parser::new(24, 80, 0);
+        restored.process(&restore);
+        assert!(restored.screen().contents().contains("detached-visible"));
+        assert!(
+            !restored.screen().contents().contains("redraw-visible"),
+            "the restore carries the screen the session had, not the redraw"
+        );
+        // ... and the `SIGWINCH` makes the foreground program draw into it.
+        assert_data_frames_eq(&mut peer, b"redraw-visible\r\n");
+
+        thread::sleep(Duration::from_millis(50));
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) },
+            0,
+            "the payload must still be running: a repaint is not a restart"
+        );
+
+        write_frame(&mut peer, &Frame::Detach).expect("detach");
+        assert!(matches!(
+            server.join().expect("server thread").expect("served"),
+            ClientResult::Ended
+        ));
+        assert_eq!(unsafe { libc::kill(child, libc::SIGTERM) }, 0);
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     }
 
     #[test]
@@ -2571,9 +2751,8 @@ mod tests {
         cang_attach_protocol::write_frame(&mut encoded, &Frame::Attach).expect("attach");
         std::io::Write::write_all(&mut peer, &encoded).expect("write frames");
 
-        let attached =
-            port_post_start_handshake(&pty.master, &mut port, &mut terminal_state, false)
-                .expect("handshake");
+        let attached = port_post_start_handshake(&pty.master, &mut port, &mut terminal_state)
+            .expect("handshake");
         assert!(attached, "Attach starts the session");
         assert_eq!(
             terminal_state.size().cols,

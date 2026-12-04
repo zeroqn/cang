@@ -33,6 +33,12 @@ const INPUT_QUEUE_POLL_MS: u64 = 5;
 /// service routine it runs meanwhile costs nothing when nothing changed.
 const INPUT_PUSH_RETRY_MS: u64 = 5;
 const ATTACH_IO_POLL_MS: i32 = 100;
+/// How long the attached reader waits for a guest frame before it re-checks
+/// whether this client has asked to leave. A detach is this client's own
+/// decision, so it may not wait on the guest to answer - but the wait must not
+/// block either, or a pump that is busy (or wedged on its PTY) would hold the
+/// host terminal for as long as it stayed that way.
+const DETACH_POLL: Duration = Duration::from_millis(50);
 const DAEMON_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 const FRAME_HEADER_LEN: usize = 5;
@@ -213,6 +219,8 @@ pub(crate) type ExitObserver<'a> = Option<&'a dyn Fn(i32) -> Result<()>>;
 struct AttachProxyOptions<'a> {
     input_policy: &'a AttachInputPolicy,
     exit_observer: ExitObserver<'a>,
+    /// The client's own decision to leave, once its stdin has sent a `Detach`.
+    detach: &'a AtomicBool,
 }
 
 fn observe_exit(observer: ExitObserver<'_>, code: i32) -> Result<()> {
@@ -461,15 +469,19 @@ fn attach_stream_after_hello(
     write_initial_attach_frames(&mut stream, initial_size)?;
     let (writer, writer_thread) = InputSink::spawn(stream.try_clone()?)?;
     let active = Arc::new(AtomicBool::new(true));
+    // Set by this client's stdin the moment it sends the guest a `Detach`, and
+    // the reader's only reason to stop. See `proxy_remote_loop`.
+    let detach = Arc::new(AtomicBool::new(false));
     let stdin_sink = writer.clone();
     let stdin_active = active.clone();
     let stdin_input_policy = input_policy.clone();
+    let stdin_detach = detach.clone();
     let stdin_thread = thread::Builder::new()
         .name("cang-stdin".into())
-        .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy))
+        .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy, stdin_detach))
         .expect("spawn stdin proxy");
 
-    let outcome = proxy_remote(stream, &input_policy, exit_observer);
+    let outcome = proxy_remote(stream, &input_policy, exit_observer, &detach);
     tracing::debug!("attach teardown: remote loop done");
     if let Some(raw) = raw.as_mut() {
         raw.restore_now();
@@ -502,12 +514,14 @@ fn attach_stream_after_hello_daemon_with_tty_check(
     write_initial_attach_frames(&mut stream, initial_size)?;
     let (writer, writer_thread) = InputSink::spawn(stream.try_clone()?)?;
     let active = Arc::new(AtomicBool::new(true));
+    let detach = Arc::new(AtomicBool::new(false));
     let stdin_sink = writer.clone();
     let stdin_active = active.clone();
     let stdin_input_policy = input_policy.clone();
+    let stdin_detach = detach.clone();
     let stdin_thread = thread::Builder::new()
         .name("cang-stdin".into())
-        .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy))
+        .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy, stdin_detach))
         .expect("spawn stdin proxy");
 
     let mut stdout = std::io::stdout().lock();
@@ -517,8 +531,11 @@ fn attach_stream_after_hello_daemon_with_tty_check(
         &mut stdout,
         DAEMON_BOOTSTRAP_TIMEOUT,
         DAEMON_OUTPUT_IDLE_TIMEOUT,
-        &input_policy,
-        exit_observer,
+        AttachProxyOptions {
+            input_policy: &input_policy,
+            exit_observer,
+            detach: &detach,
+        },
     );
     if let Some(raw) = raw.as_mut() {
         raw.restore_now();
@@ -596,6 +613,7 @@ fn proxy_stdin(
     sink: InputSink,
     active: Arc<AtomicBool>,
     input_policy: AttachInputPolicy,
+    detach: Arc<AtomicBool>,
 ) -> Result<()> {
     let mut filter = DetachFilter::default();
     let mut input = std::io::stdin().lock();
@@ -657,6 +675,7 @@ fn proxy_stdin(
                             "direction=host-to-guest reason=stdin-eof",
                         );
                         let _ = write_to_guest(&sink, Frame::Detach);
+                        detach.store(true, Ordering::Release);
                     }
                     StdinEofAction::SendEndOfInput => {
                         trace_event_from_env(
@@ -706,6 +725,10 @@ fn proxy_stdin(
                 "direction=host-to-guest reason=detach-key",
             );
             write_to_guest(&sink, Frame::Detach)?;
+            // The guest has been told; the reader stops for it. It must not wait
+            // for the pump to answer, because the pump's answer is the greeting
+            // it parks for the *next* client (`handle_remote_control_frame`).
+            detach.store(true, Ordering::Release);
             return Ok(());
         }
         write_host_input_data_to_guest(
@@ -1213,6 +1236,7 @@ fn proxy_remote(
     mut stream: UnixStream,
     input_policy: &AttachInputPolicy,
     exit_observer: ExitObserver<'_>,
+    detach: &AtomicBool,
 ) -> Result<AttachOutcome> {
     // The terminal is a thread's job, not the reader's: the reader keeps taking
     // frames (and stdin keeps flowing) while this side drains.
@@ -1225,6 +1249,7 @@ fn proxy_remote(
         &mut profiler,
         input_policy,
         exit_observer,
+        detach,
     );
     let stats = sink.finish();
     profiler.merge_outbound(stats);
@@ -1235,14 +1260,44 @@ fn proxy_remote(
     result
 }
 
+/// A detach flag no test sets: the helpers below keep their old shapes for the
+/// flows that are not about a client leaving.
+#[cfg(test)]
+static NOT_DETACHED: AtomicBool = AtomicBool::new(false);
+
 #[cfg(test)]
 fn proxy_remote_unix_with_profile<W, E>(
+    stream: &mut UnixStream,
+    stdout: &mut W,
+    stderr: &mut E,
+    profiler: HostAttachProfiler,
+    input_policy: &AttachInputPolicy,
+    exit_observer: ExitObserver<'_>,
+) -> Result<AttachOutcome>
+where
+    W: Write,
+    E: Write,
+{
+    proxy_remote_unix_with_profile_and_detach(
+        stream,
+        stdout,
+        stderr,
+        profiler,
+        input_policy,
+        exit_observer,
+        &NOT_DETACHED,
+    )
+}
+
+#[cfg(test)]
+fn proxy_remote_unix_with_profile_and_detach<W, E>(
     stream: &mut UnixStream,
     stdout: &mut W,
     stderr: &mut E,
     mut profiler: HostAttachProfiler,
     input_policy: &AttachInputPolicy,
     exit_observer: ExitObserver<'_>,
+    detach: &AtomicBool,
 ) -> Result<AttachOutcome>
 where
     W: Write,
@@ -1255,6 +1310,7 @@ where
         &mut profiler,
         input_policy,
         exit_observer,
+        detach,
     );
     let report = profiler.report_to(stderr);
     if let Err(err) = report {
@@ -1282,6 +1338,7 @@ where
         &mut profiler,
         &AttachInputPolicy::default(),
         None,
+        &NOT_DETACHED,
     );
     let report = profiler.report_to(stderr);
     if let Err(err) = report {
@@ -1296,12 +1353,29 @@ fn proxy_remote_loop<S, W>(
     profiler: &mut HostAttachProfiler,
     input_policy: &AttachInputPolicy,
     exit_observer: ExitObserver<'_>,
+    detach: &AtomicBool,
 ) -> Result<AttachOutcome>
 where
     S: RemoteFrameSource,
     W: Write,
 {
     loop {
+        // Leaving is this client's own decision: once its stdin has sent the
+        // guest a `Detach` there is nothing left to wait for. The session the
+        // pump keeps running is not this terminal's any more, and the pump will
+        // answer with the greeting it parks for the *next* client - which is not
+        // a session end and must not be read as one.
+        if detach.load(Ordering::Acquire) {
+            trace_event_from_env(
+                "host",
+                "detach",
+                "direction=host-to-guest reason=client-detached",
+            );
+            return Ok(AttachOutcome::Detached);
+        }
+        if !source.wait_readable(DETACH_POLL)? {
+            continue;
+        }
         let frame = source.read_frame(profiler)?;
         match frame {
             Some(Frame::Data(data)) => {
@@ -1325,7 +1399,12 @@ where
                         }
                         TryRemoteFrame::Frame(frame) => {
                             batch.flush_to(stdout, profiler)?;
-                            return handle_remote_control_frame(frame, exit_observer);
+                            if let Some(outcome) =
+                                handle_remote_control_frame(frame, exit_observer)?
+                            {
+                                return Ok(outcome);
+                            }
+                            break;
                         }
                         TryRemoteFrame::NotReady => {
                             batch.flush_to(stdout, profiler)?;
@@ -1338,7 +1417,11 @@ where
                     }
                 }
             }
-            Some(frame) => return handle_remote_control_frame(frame, exit_observer),
+            Some(frame) => {
+                if let Some(outcome) = handle_remote_control_frame(frame, exit_observer)? {
+                    return Ok(outcome);
+                }
+            }
             None => return Ok(AttachOutcome::Detached),
         }
     }
@@ -1347,6 +1430,12 @@ where
 trait RemoteFrameSource {
     fn read_frame(&mut self, profiler: &mut HostAttachProfiler) -> Result<Option<Frame>>;
     fn try_read_frame(&mut self, profiler: &mut HostAttachProfiler) -> Result<TryRemoteFrame>;
+    /// Wait until a frame could be read, or `timeout` passes. `false` means the
+    /// wait ended with nothing to read, which is what lets the reader notice a
+    /// detach instead of parking on a silent guest.
+    fn wait_readable(&mut self, _timeout: Duration) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 enum TryRemoteFrame {
@@ -1493,6 +1582,17 @@ impl RemoteFrameSource for UnixRemoteFrameReader<'_> {
             self.try_read_frame_now()
         }
     }
+
+    fn wait_readable(&mut self, timeout: Duration) -> Result<bool> {
+        // A whole frame may already be buffered from the batcher's last read.
+        if !self.buffer.is_empty() {
+            return Ok(true);
+        }
+        Ok(matches!(
+            wait_for_remote_frame(self.stream.as_raw_fd(), timeout)?,
+            RemoteReadiness::Readable
+        ))
+    }
 }
 
 fn read_profiled_frame<R: Read>(
@@ -1567,20 +1667,40 @@ impl StdoutBatch {
     }
 }
 
+/// What a control frame decided about this session.
+///
+/// `None` means the frame said nothing about it ending - see `Frame::Hello`.
 fn handle_remote_control_frame(
     frame: Frame,
     exit_observer: ExitObserver<'_>,
-) -> Result<AttachOutcome> {
-    match frame {
+) -> Result<Option<AttachOutcome>> {
+    let outcome = match frame {
         Frame::Exit { code } => {
             observe_exit(exit_observer, code)?;
-            Ok(AttachOutcome::Exited(code))
+            AttachOutcome::Exited(code)
         }
-        Frame::Detach => Ok(AttachOutcome::Detached),
+        Frame::Detach => AttachOutcome::Detached,
+        // The pump greets a client only while it has no session to serve, and it
+        // greets a `Hello` per return to idle, so one can reach an attached
+        // client: the pump parks a fresh greeting the moment it sees this
+        // client's detach, and a client that read the parked greeting without
+        // attaching leaves an extra one behind. This session ends on its own
+        // detach, on `Exit`, or on the stream's EOF - never on a greeting. (It
+        // used to be an error here, so `ctrl-\ ctrl-\` failed the launch with
+        // `unexpected cang attach frame from guest: Hello { version: 1 }`.)
+        Frame::Hello { version } => {
+            trace_event_from_env(
+                "host",
+                "hello",
+                &format!("direction=guest-to-host-stdout version={version}"),
+            );
+            return Ok(None);
+        }
         Frame::Busy => bail!("cang task already has an attached client"),
         Frame::Error(message) => bail!("cang attach failed: {message}"),
         frame => bail!("unexpected cang attach frame from guest: {frame:?}"),
-    }
+    };
+    Ok(Some(outcome))
 }
 
 fn proxy_remote_until_daemon_idle<W: Write>(
@@ -1589,8 +1709,7 @@ fn proxy_remote_until_daemon_idle<W: Write>(
     stdout: &mut W,
     startup_timeout: Duration,
     idle_timeout: Duration,
-    input_policy: &AttachInputPolicy,
-    exit_observer: ExitObserver<'_>,
+    options: AttachProxyOptions<'_>,
 ) -> Result<AttachOutcome> {
     let mut stderr = std::io::stderr().lock();
     proxy_remote_until_daemon_idle_with_profile(
@@ -1603,10 +1722,7 @@ fn proxy_remote_until_daemon_idle<W: Write>(
             idle: idle_timeout,
         },
         HostAttachProfiler::from_process_env(),
-        AttachProxyOptions {
-            input_policy,
-            exit_observer,
-        },
+        options,
     )
 }
 
@@ -1631,8 +1747,7 @@ fn proxy_remote_until_daemon_idle_with_profile<W: Write, E: Write>(
         stdout,
         timeouts,
         &mut profiler,
-        options.input_policy,
-        options.exit_observer,
+        options,
     );
     let report = profiler.report_to(stderr);
     if let Err(err) = report {
@@ -1647,12 +1762,15 @@ fn proxy_remote_until_daemon_idle_loop<W: Write>(
     stdout: &mut W,
     timeouts: DaemonIdleTimeouts,
     profiler: &mut HostAttachProfiler,
-    input_policy: &AttachInputPolicy,
-    exit_observer: ExitObserver<'_>,
+    options: AttachProxyOptions<'_>,
 ) -> Result<AttachOutcome> {
     let startup_deadline = Instant::now() + timeouts.startup;
     let mut saw_output = false;
     loop {
+        // A detach during the bootstrap is the same decision as anywhere else.
+        if options.detach.load(Ordering::Acquire) {
+            return Ok(AttachOutcome::Detached);
+        }
         let timeout = if saw_output {
             timeouts.idle
         } else {
@@ -1675,7 +1793,7 @@ fn proxy_remote_until_daemon_idle_loop<W: Write>(
         let frame = read_profiled_frame(stream, profiler)?;
         match frame {
             Some(Frame::Data(data)) => {
-                input_policy.observe_guest_output(&data);
+                options.input_policy.observe_guest_output(&data);
                 trace_data_from_env("host", "guest-to-host-stdout", &data);
                 let mut batch = StdoutBatch::new();
                 batch.push_data(data, profiler);
@@ -1683,10 +1801,19 @@ fn proxy_remote_until_daemon_idle_loop<W: Write>(
                 saw_output = true;
             }
             Some(Frame::Exit { code }) => {
-                observe_exit(exit_observer, code)?;
+                observe_exit(options.exit_observer, code)?;
                 return Ok(AttachOutcome::Exited(code));
             }
             Some(Frame::Detach) | None => return Ok(AttachOutcome::Detached),
+            // The greeting the pump parks per return to idle is not a session
+            // end; the idle timeout below is what ends the bootstrap attach.
+            Some(Frame::Hello { version }) => {
+                trace_event_from_env(
+                    "host",
+                    "hello",
+                    &format!("direction=guest-to-host-stdout version={version}"),
+                );
+            }
             Some(Frame::Busy) => bail!("cang task already has an attached client"),
             Some(Frame::Error(message)) => bail!("cang attach failed: {message}"),
             Some(frame) => bail!("unexpected cang attach frame from guest: {frame:?}"),
@@ -2050,9 +2177,17 @@ mod tests {
             write_frame(&mut client, &Frame::Exit { code: 7 }).unwrap();
         });
 
-        let outcome =
-            attach_to_ready_socket_with_input_policy(&socket, false, AttachInputPolicy::default())
-                .unwrap();
+        // The launcher's policy, not the interactive default: the harness's own
+        // stdin is at EOF, and an interactive attach treats EOF as "the caller's
+        // terminal is gone, detach now" - which would end this attach before the
+        // guest's exit frame is read, exactly as it should on a real closed
+        // terminal. This test is about the retry and the exit status.
+        let outcome = attach_to_ready_socket_with_input_policy(
+            &socket,
+            false,
+            AttachInputPolicy::default().end_session_input_on_stdin_eof(),
+        )
+        .unwrap();
 
         assert_eq!(outcome, AttachOutcome::Exited(7));
         server.join().unwrap();
@@ -2168,8 +2303,11 @@ mod tests {
             &mut output,
             Duration::from_secs(1),
             Duration::from_millis(20),
-            &AttachInputPolicy::default(),
-            None,
+            AttachProxyOptions {
+                input_policy: &AttachInputPolicy::default(),
+                exit_observer: None,
+                detach: &NOT_DETACHED,
+            },
         )
         .unwrap();
 
@@ -2195,8 +2333,11 @@ mod tests {
             &mut output,
             Duration::from_secs(1),
             Duration::from_millis(20),
-            &policy,
-            None,
+            AttachProxyOptions {
+                input_policy: &policy,
+                exit_observer: None,
+                detach: &NOT_DETACHED,
+            },
         )
         .unwrap();
 
@@ -2222,8 +2363,11 @@ mod tests {
             &mut output,
             Duration::from_secs(1),
             Duration::from_millis(200),
-            &AttachInputPolicy::default(),
-            None,
+            AttachProxyOptions {
+                input_policy: &AttachInputPolicy::default(),
+                exit_observer: None,
+                detach: &NOT_DETACHED,
+            },
         )
         .unwrap();
 
@@ -2244,8 +2388,11 @@ mod tests {
             &mut output,
             Duration::from_millis(20),
             Duration::from_millis(20),
-            &AttachInputPolicy::default(),
-            None,
+            AttachProxyOptions {
+                input_policy: &AttachInputPolicy::default(),
+                exit_observer: None,
+                detach: &NOT_DETACHED,
+            },
         )
         .expect_err("daemon bootstrap should require initial output before detach");
 
@@ -2384,6 +2531,7 @@ mod tests {
             &mut profiler,
             &AttachInputPolicy::default(),
             Some(&observer),
+            &NOT_DETACHED,
         )
         .unwrap();
 
@@ -2716,6 +2864,83 @@ mod tests {
     }
 
     #[test]
+    fn a_greeting_in_the_middle_of_a_session_is_not_a_session_end() {
+        // The pump parks a `Hello` for whichever client attaches next, and one can
+        // reach a client that is already attached: the pump re-parks the moment it
+        // sees this client's detach, and a client that read a parked greeting
+        // without attaching leaves one behind. Treating it as the session end (or
+        // as an error, which is what this used to be) broke `ctrl-\ ctrl-\` on a
+        // live guest: the launch failed with `unexpected cang attach frame from
+        // guest: Hello { version: 1 }` instead of detaching.
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_frame(&mut server, &Frame::Data(b"before".to_vec())).unwrap();
+        write_frame(
+            &mut server,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        write_frame(&mut server, &Frame::Data(b"after".to_vec())).unwrap();
+        write_frame(&mut server, &Frame::Exit { code: 0 }).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let outcome = proxy_remote_unix_with_profile(
+            &mut client,
+            &mut stdout,
+            &mut stderr,
+            HostAttachProfiler::new(false),
+            &AttachInputPolicy::default(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AttachOutcome::Exited(0));
+        assert_eq!(
+            stdout, b"beforeafter",
+            "the greeting is not output, and the frames around it still arrive"
+        );
+    }
+
+    #[test]
+    fn a_client_detach_ends_the_attach_without_a_frame_from_the_guest() {
+        // `ctrl-\ ctrl-\` must give the terminal back even when the guest says
+        // nothing more: the pump may be busy with the payload, blocked on its PTY,
+        // or simply still painting. The client's own stdin is what ends the attach.
+        let (mut client, _server) = UnixStream::pair().unwrap();
+        let detach = Arc::new(AtomicBool::new(false));
+        let flag = detach.clone();
+        let setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            flag.store(true, Ordering::Release);
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let started = Instant::now();
+        let outcome = proxy_remote_unix_with_profile_and_detach(
+            &mut client,
+            &mut stdout,
+            &mut stderr,
+            HostAttachProfiler::new(false),
+            &AttachInputPolicy::default(),
+            None,
+            &detach,
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AttachOutcome::Detached);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a detach may not wait for the guest; it took {:?}",
+            started.elapsed()
+        );
+        assert!(stdout.is_empty());
+        setter.join().unwrap();
+    }
+
+    #[test]
     fn daemon_attach_profile_reports_output_path() {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         let (writer, _writer_thread) = InputSink::spawn(client.try_clone().unwrap()).unwrap();
@@ -2739,6 +2964,7 @@ mod tests {
             AttachProxyOptions {
                 input_policy: &AttachInputPolicy::default(),
                 exit_observer: None,
+                detach: &NOT_DETACHED,
             },
         )
         .unwrap();
