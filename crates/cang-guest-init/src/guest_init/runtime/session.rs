@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest_init::runtime::attach_profile::{self, GuestAttachProfiler};
 use crate::guest_init::runtime::exit_status;
+use crate::guest_init::runtime::pump_status::{self, PumpStatus};
 use cang_console_pty::port::{PortFlush, PortRead, PortTransport};
 
 use crate::guest_init::components::env::GuestPermissions;
@@ -506,6 +507,12 @@ fn run_console_port_session(
     attach_profile: bool,
     modes: SessionModes,
 ) -> Result<()> {
+    // A pump thread that dies takes both directions with it: nothing forwards PTY
+    // output and nothing reads host input, so a freeze looks the same whether the
+    // pump panicked, parked or spun. The hook names the thread in the status file
+    // the host can already read (see `pump_status`).
+    let run_dir = std::path::Path::new(crate::guest_init::components::env::RUN_DIR);
+    pump_status::install_panic_hook(run_dir);
     // Readiness for this arm is this file, not the vsock attach socket. Write a
     // "starting" marker first, so a host that times out can tell "the pump began
     // and wedged" from "the guest never got this far", and turn an early failure
@@ -528,15 +535,21 @@ fn run_console_port_session(
         "console-port-open",
         &format!("port={port_name} direction=guest-to-host"),
     );
+    let status_header = format!(
+        "state=ready\nport={port_name}\ndevice={}\n",
+        port.device_path()
+            .map(|device| device.display().to_string())
+            .unwrap_or_else(|| "<unnamed>".to_owned())
+    );
     if let Some(device) = port.device_path() {
         write_pty_port_status(
             "ready",
-            &format!(
-                "port={port_name}\ndevice={}\npump=console-port\n",
-                device.display()
-            ),
+            &format!("port={port_name}\ndevice={}\n", device.display()),
         );
     }
+    // Publishes beside the `state=ready` line above: the launch's readiness gate
+    // reads that line, a freeze report reads the pump state and counters.
+    let mut pump_status = PumpStatus::new(run_dir, status_header, "idle", Instant::now());
     let pty = Pty::open().context("failed to open the console-port session PTY")?;
     apply_launcher_terminfo(pty.master.as_raw_fd(), modes.launcher_terminfo)?;
     let effective_size = apply_initial_winsize(pty.master.as_raw_fd(), None)?;
@@ -550,6 +563,7 @@ fn run_console_port_session(
         &mut terminal_state,
         attach_profile,
         modes.pty_forwarding,
+        &mut pump_status,
     )? {
         ClientResult::ChildExited(code) => exit_status::report_and_exit(code),
         ClientResult::Ended => run_port_event_loop(
@@ -559,6 +573,7 @@ fn run_console_port_session(
             terminal_state,
             attach_profile,
             modes.pty_forwarding,
+            pump_status,
         ),
     }
 }
@@ -595,6 +610,7 @@ fn run_port_event_loop(
     mut terminal_state: TerminalState,
     attach_profile: bool,
     pty_forwarding_mode: PtyForwardingMode,
+    mut pump_status: PumpStatus,
 ) -> Result<()> {
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
@@ -608,6 +624,10 @@ fn run_port_event_loop(
     // came.
     queue_greeting(&mut port)?;
     loop {
+        // Idle is the state a frozen session is usually reported from: the pump
+        // has nothing to forward and no client, and this heartbeat is the only
+        // thing that keeps proving it is alive (rate-limited inside).
+        pump_status.heartbeat("idle", Instant::now());
         if let Some(tick) = fd_watch.poll(Instant::now(), &fd_env) {
             fdwatch::record_and_warn(&tick);
         }
@@ -646,6 +666,7 @@ fn run_port_event_loop(
                 &mut terminal_state,
                 attach_profile,
                 pty_forwarding_mode,
+                &mut pump_status,
             )? {
                 ClientResult::Ended => {
                     // A served session or a stray detach ended here. Either way
@@ -798,6 +819,7 @@ fn serve_attached_client_over_port(
     terminal_state: &mut TerminalState,
     attach_profile: bool,
     pty_forwarding_mode: PtyForwardingMode,
+    pump_status: &mut PumpStatus,
 ) -> Result<ClientResult> {
     if !port_post_start_handshake(master, port, terminal_state)? {
         // The host went away - or the relay reported a client that left -
@@ -805,6 +827,7 @@ fn serve_attached_client_over_port(
         return Ok(ClientResult::Ended);
     }
     repaint_attached_client(master, port, terminal_state)?;
+    pump_status.transition("attached", Instant::now());
     crate::guest_init::runtime::priority::prioritise_current_thread(
         "session-pty-port-pump",
         crate::guest_init::runtime::priority::INTERACTIVE_NICE,
@@ -856,7 +879,14 @@ fn serve_attached_client_over_port(
         // Input first: a resize must land before the next output batch.
         frames.clear();
         match port.read_frames(&mut frames)? {
-            PortRead::HostGone => host_gone = true,
+            PortRead::HostGone => {
+                // `PORT_OPEN 0`: the device saw the host end of the port go away.
+                // A client detaching cannot cause this - the relay keeps its fds -
+                // so this state names a relay or worker that dropped its end, which
+                // is otherwise indistinguishable from a pump that never woke.
+                host_gone = true;
+                pump_status.transition("host-gone", Instant::now());
+            }
             PortRead::Frames | PortRead::WouldBlock => {}
         }
         for frame in frames.drain(..) {
@@ -878,6 +908,7 @@ fn serve_attached_client_over_port(
                 }
                 Frame::Detach => {
                     trace_event_from_env("guest", "detach", "direction=host-to-guest");
+                    pump_status.transition("detached", Instant::now());
                     host_gone = true;
                 }
                 Frame::Attach => {
@@ -926,6 +957,7 @@ fn serve_attached_client_over_port(
         }
 
         if let Some(code) = reap_child(child)? {
+            pump_status.transition("exited", Instant::now());
             forward_attached_pty_batch(
                 &batch,
                 port,
@@ -967,6 +999,11 @@ fn serve_attached_client_over_port(
                 pty_forwarding_mode,
             );
         }
+        // Counters only: while output is flowing nothing is written, and a pump
+        // that has gone quiet publishes on the heartbeat interval instead, so the
+        // file's `age_ms` is what tells a parked pump from a dead one.
+        pump_status.record_forwarded(batch.chunks as u64, batch.bytes.len() as u64, port.stalls());
+        pump_status.heartbeat("attached", Instant::now());
         // One attempt per round; a stall is counted by the transport and the
         // poll below waits for POLLOUT to retry it.
         let flushed = port.flush_queued()?;
@@ -2812,6 +2849,11 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_millis(50)))
             .expect("read timeout");
         let server = thread::spawn(move || {
+            // The pump publishes its state to a file the host reads; this test has
+            // no status channel, so it publishes into a throwaway directory.
+            let status_dir = tempfile::tempdir().expect("status dir");
+            let mut pump_status =
+                PumpStatus::new(status_dir.path(), String::new(), "idle", Instant::now());
             serve_attached_client_over_port(
                 &pty.master,
                 child.0,
@@ -2819,6 +2861,7 @@ mod tests {
                 &mut terminal_state,
                 false,
                 PtyForwardingMode::Normalized,
+                &mut pump_status,
             )
         });
 
@@ -2914,6 +2957,11 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_millis(50)))
             .expect("read timeout");
         let server = thread::spawn(move || {
+            // The pump publishes its state to a file the host reads; this test has
+            // no status channel, so it publishes into a throwaway directory.
+            let status_dir = tempfile::tempdir().expect("status dir");
+            let mut pump_status =
+                PumpStatus::new(status_dir.path(), String::new(), "idle", Instant::now());
             serve_attached_client_over_port(
                 &pty.master,
                 child,
@@ -2921,6 +2969,7 @@ mod tests {
                 &mut terminal_state,
                 false,
                 PtyForwardingMode::Normalized,
+                &mut pump_status,
             )
         });
 

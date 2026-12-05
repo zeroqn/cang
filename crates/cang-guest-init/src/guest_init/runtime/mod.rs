@@ -39,6 +39,9 @@ pub(in crate::guest_init) mod cpu_bound;
 mod exec;
 mod exit_status;
 mod priority;
+/// The pump's host-visible state file: a freeze diagnosis channel (see the
+/// module docs).
+mod pump_status;
 /// Prototype transport for the guest PTY pump (map `pty-on-console`, ticket 05).
 #[allow(dead_code)] // wired into `serve_attached_client` by the next step of ticket 05
 mod session;

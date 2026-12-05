@@ -200,6 +200,55 @@ cang --pty=raw,no-focus-input,trace
 CANG_TERMINAL_TRACE=1 cang --pty=normalize
 ```
 
+## Diagnosing a frozen PTY session
+
+A frozen terminal is silent by construction: the guest pump is the only thing that
+forwards PTY output *and* reads host input, so when it stops serving, both
+directions go quiet at once and a dead pump, a parked pump and a spinning pump
+look identical from the host. The pump therefore publishes its own state into the
+status file the launch already gates on, and the host can read it while the
+session is stuck.
+
+The guest writes `/run/cang/pty-port.status`, which is the rendezvous share's
+`status` directory, so it appears on the host at
+`<task>/rootfs-btrfs-snapshot/status/pty-port.status` for a block-root launch and
+`<task>/prepared-root/status/pty-port.status` otherwise. Launch with
+`--preserve-debug` to keep the task directory after the session ends.
+
+The body is replaced, never appended, and keeps the readiness line the launch
+waits for:
+
+```
+state=ready
+port=cang-pty
+device=/dev/vport0p1
+pump=attached
+frames=4
+bytes=312
+stalls=0
+age_ms=118
+```
+
+`pump=` is the state the pump last recorded: `idle` (no client, parking a
+greeting), `attached` (serving a client), `detached` (a client detach frame
+arrived), `host-gone` (the device reported the host end of the port gone - the
+worker's relay dropped it, which a client detach does not cause), `exited` (the
+payload exited), or `starting`/`failed` from the readiness handshake. `frames`,
+`bytes` and `stalls` are cumulative, and `age_ms` is how long since the pump last
+forwarded anything - small while output flows, growing once it does not.
+
+Writes happen on a state change and at most once every 2 seconds otherwise, so a
+reading is never older than that and a busy pump costs one small write per
+interval. A live pump's file therefore keeps changing; a pump that has stopped
+forwarding keeps writing with `frames` frozen and `age_ms` growing; a pump that is
+gone stops writing altogether. That difference is the point: a wedged session's
+status file says whether the guest was still there.
+
+`state=failed` with `reason=panic` means a pump thread died; `thread=`,
+`message=` and `location=` name which one - the pump loop, the PTY reader or the
+PTY input writer - because a panicking thread takes its direction with it and
+would otherwise leave nothing behind.
+
 ## PTY benchmark
 
 To collect repeatable PTY benchmark artifacts, run the repo-local benchmark
