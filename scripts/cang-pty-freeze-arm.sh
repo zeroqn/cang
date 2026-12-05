@@ -51,6 +51,7 @@ probe_alphabet=ABCDEFGIKLMNOPQRSTUVWXYZ
 probe_sleep=0.3
 scx_arg=""
 schedstat=0
+tui=0
 probe_name="schedstat.tsv"
 launch_cwd=""
 free_bytes_min=1610612736
@@ -80,6 +81,13 @@ Options:
   --quiet DURATION      quiet between bursts, e.g. 0.05 (default 0.05)
   --scx on|off          pass `--scx` to the launch (default: the launch's own
                         default, which starts `scx_bpfland` in the guest)
+  --tui interactive     run a TUI-shaped workload instead of the writer storm: a
+                        full-screen app that puts the tty in raw mode, reads one
+                        key and repaints, and repaints on an idle tick. This is
+                        the pattern the reported freeze had and the writer storm
+                        never exercises - input driving output - and it renders
+                        the typed key, so the keystroke probe still works with
+                        echo off.
   --schedstat on|off    sample per-thread runnable-vs-running time inside the
                         guest into <cwd>/<probe-name> (default off). The guest
                         writes it through /workspace, so the host reads it after
@@ -122,6 +130,7 @@ while [ $# -gt 0 ]; do
     --quiet) quiet_seconds="$2"; shift 2 ;;
     --scx) scx_arg="--scx=$2"; shift 2 ;;
     --schedstat) [ "$2" = on ] && schedstat=1 || schedstat=0; shift 2 ;;
+    --tui) [ "$2" = interactive ] && tui=1 || tui=0; shift 2 ;;
     --probe-name) probe_name="$2"; shift 2 ;;
     --launch-cwd) launch_cwd="$2"; shift 2 ;;
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
@@ -183,6 +192,32 @@ while [ "$i" -le __ROWS__ ]; do
   repaint+=$'\033'"[${i};1H"$row$'\n'
   i=$((i + 1))
 done
+# A TUI-shaped workload: one full-screen app that behaves like a real one on the
+# wire. It puts the tty in raw mode (no line-discipline echo, as any editor does),
+# reads ONE key and repaints the whole screen with it, and repaints again on an
+# idle tick. That is the pattern the reported freeze had - input driving output -
+# and the writer storm never exercises it, because a storm never reads stdin.
+#
+# It renders the typed key into its own screen, which is how the keystroke probe
+# survives `-echo`: the host's tap sees the letter the app drew, not an echo the
+# kernel no longer produces.
+draw() {
+  printf '\033[H%s\rKEY:%s FRAMES:%s\r\033[J' "$repaint" "$last" "$n"
+}
+tui() {
+  stty -icanon -echo min 1 time 0 2>/dev/null
+  printf '\033[?1049h\033[2J'
+  last="-_"
+  n=0
+  while :; do
+    if read -rsn1 -t 0.25 k; then
+      last="$k"
+    fi
+    n=$((n + 1))
+    draw
+    sleep 0.05
+  done
+}
 app() {
   while :; do
     n=0
@@ -246,19 +281,29 @@ probe() {
   done
 }
 writers=""
-app_no=1
-while [ "$app_no" -le __APPS__ ]; do
-  app &
-  writers="$writers $!:app$app_no"
-  app_no=$((app_no + 1))
-done
-__PROBE_START__
-wait
+if [ "__TUI__" = yes ]; then
+  tui
+else
+  app_no=1
+  while [ "$app_no" -le __APPS__ ]; do
+    app &
+    writers="$writers $!:app$app_no"
+    app_no=$((app_no + 1))
+  done
+  __PROBE_START__
+  wait
+fi
 PAYLOAD
 )"
 payload="${payload//__ROWS__/$rows}"
 payload="${payload//__COLS__/$cols}"
 payload="${payload//__APPS__/$apps}"
+# `yes`/`no`, never empty: an empty substitution leaves `[ -n "$" ]`, which is
+# TRUE because a bare `$` is a one-character literal - so every "storm" boot in a
+# session where the TUI block existed silently ran the TUI instead (frame counts
+# fell to ~2 KB and the run read 19 KB/s; five boots were spent before it was
+# noticed).
+payload="${payload//__TUI__/$([ "$tui" -eq 1 ] && echo yes || echo no)}"
 payload="${payload//__PROBE_FILE__/$probe_name}"
 # `&` in a `${var//pattern/replacement}` expansion means "the matched text" (as in
 # sed), so a bare `... &` replacement re-inserts the placeholder it was meant to

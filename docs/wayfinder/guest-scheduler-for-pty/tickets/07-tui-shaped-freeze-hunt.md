@@ -1,7 +1,7 @@
 ---
 label: wayfinder:prototype
 title: Does a *real* full-screen TUI freeze, given keystrokes, idles and detach cycles?
-status: open
+status: closed
 blocked_by: []
 claimed_by: ""
 ---
@@ -43,4 +43,22 @@ Suggested budget: 8 of the map's remaining 16 boots.
 
 ## Resolution
 
-_(resolved with the rate, the owner readout, or the honest negative)_
+**A real TUI-shaped workload (raw mode, a repaint per keystroke, idle ticks) does
+not freeze either** - [note 04](../notes/04-tui-arm-and-a-placeholder-trap.md).
+
+- 6 boots, `--tui interactive`, default scheduler: 870-889 MB per 90 s (9.7-9.9
+  MB/s), 358 959-381 712 frames, p50 9-10 ms, **p95 39-46 ms**, max 1.16-1.27 s,
+  203-205 probes answered per boot with **zero lost**.
+- That is 0/6 on top of 0/12 scheduler-off storm boots and ~20 storm boots on the
+  current build: **the freeze has not appeared in ~36 boots** and no arm shape
+  reproduces it. Three workloads now agree, so the freeze cannot be gated on;
+  [04](04-curated-set-vs-fair-class.md) keeps the kernel-line gate and
+  [06](06-ship-decision.md) must not claim the freeze is fixed or caused.
+- The kept number is the interactive one: **p95 39-46 ms with a repaint per
+  keystroke**, against the storm's 13-17 ms - what a user feels, and the figure
+  the ship ticket should be measured against.
+- The ticket also paid for an instrument bug that briefly read like "the old build
+  freezes 4/4": an empty `__TUI__` substitution left `[ -n "$" ]`, which is true,
+  so five "storm" boots ran the TUI. It is recorded in the note with the check
+  that caught it (a number that should have moved, and printing the payload
+  instead of the report), and the marker is now a literal `yes`/`no` comparison.

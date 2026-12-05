@@ -125,6 +125,15 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [07 Does a real TUI freeze?](tickets/07-tui-shaped-freeze-hunt.md) — closed
+  2026-12-05, [note 04](notes/04-tui-arm-and-a-placeholder-trap.md). **No**, in 6
+  boots of a raw-mode TUI that repaints per keystroke: 870-889 MB/90 s, p50 9-10 ms,
+  **p95 39-46 ms**, 1 226/1 226 probes answered. With 0/12 scheduler-off storm
+  boots and ~20 storm boots on the current build, the freeze has not appeared in
+  ~36 boots and three workloads agree it is not reproducible on demand - so the
+  gate stays the kernel line and 06 must not claim a fix or a cause. Also records
+  the instrument bug that read like "the old build freezes 4/4" (an empty `__TUI__`
+  substitution left `[ -n "$" ]`, which is true).
 - [05 Is bpfland responsible for the note-17 freeze?](tickets/05-freeze-and-sched-ext-correlation.md)
   — closed 2026-12-05, [note 03](notes/03-exoneration-arm.md). **Neither exonerated
   nor implicated**: 12 `--scx off` boots, 0 freezes (8 base + 4 "provoked", the
