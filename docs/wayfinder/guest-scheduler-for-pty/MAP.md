@@ -118,6 +118,17 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [03 Is the 15% the transport or the payload?](tickets/03-transport-or-payload-attribution.md)
+  — closed 2026-12-05, [note 02](notes/02-transport-or-payload-attribution.md).
+  **Neither: nobody is runnable-starved.** With a per-thread `schedstat` probe
+  running through the storm, the pump's runnable-wait is 0.3 % (0.08 s / 28 s
+  runtime) under bpfland and 0.5 % under the fair class, and the writers are
+  0.1 %; bpfland shifts CPU from the pump (-8 s) to the payload (+43 s) per
+  ~64 s window and forwards 1.017 GB against 1.046 GB - 3 %, not the campaign's
+  15 %. Cheaper per byte under bpfland (19.7 vs 18.8 MB per pump-CPU-second).
+  So "the scheduler starves the transport" is refuted for this workload, and the
+  gap [04](tickets/04-curated-set-vs-fair-class.md) was charted to chase needs a
+  paired longer campaign before it is believed.
 - [01 bpfland flag semantics](tickets/01-bpfland-flag-semantics.md) — closed
   2026-12-05, [note 01](notes/01-bpfland-flag-semantics.md). Per-flag table for
   `scx_bpfland` 1.1.4; `nice` **is** honoured (via `p->scx.weight`) and scales the
@@ -151,9 +162,14 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 - **What a "session-only" guest means for a shared default.** One default serves
   both an interactive session and a build storm; the build-speed gate covers
   regression, but whether a flag that helps the PTY path hurts a `nix build`
-  (which is CPU-bound and long-slice) is a trade the campaign will reveal only
-  if its arms include a build - fog until [04](tickets/04-curated-set-vs-fair-class.md)
-  reports its first numbers.
+  (which is CPU-bound and long-slice) is a trade only a build arm can price -
+  fog until [04](tickets/04-curated-set-vs-fair-class.md) runs one.
+- **Whether the 15 % claim was ever real.** [03](tickets/03-transport-or-payload-attribution.md)
+  found 3 % in a matched pair against the campaign's 15 % mean over five boots
+  whose ranges nearly touch (1.362-1.711 vs 1.673-2.032 GB). If a paired, longer
+  campaign cannot separate the arms, the whole "bpfland costs throughput" premise
+  - the reason this map exists - is noise, and [06](tickets/06-ship-decision.md)
+  should say so rather than ship a change for it.
 
 ## Out of scope
 

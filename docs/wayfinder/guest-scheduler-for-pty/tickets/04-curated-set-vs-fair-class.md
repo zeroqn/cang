@@ -26,6 +26,12 @@ credited, run the arms against the reference the map fixed.
   file plus a `grep` of the preserved task's `helper.stderr.log` for
   `sched_ext`/`Oops`/`BUG` (`no stall` scored, not assumed); and for the build
   arm, `nix build` wall and CPU against the same derivation under both schedulers.
+- **First question, before any flag**: can a **paired**, longer campaign
+  (alternating arms boot by boot, ≥ 5 per arm, 110 s storms) separate `--scx on`
+  from `--scx off` at all? [03](03-transport-or-payload-attribution.md) read 3 %
+  where the earlier campaign's means read 15 % with near-touching ranges, so
+  until a paired campaign shows a gap, every flag result is a measurement of
+  noise and the map's premise is unproven.
 - **What a win means**: the chosen set **matches or beats `--scx off`'s**
   throughput and p95 (the map's Round-2 bar), stalls zero times across its
   boots, and costs no more than +2 % build wall.

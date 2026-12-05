@@ -12,6 +12,12 @@ The decision the map is finding its way to. With [04](04-curated-set-vs-fair-cla
 per-arm table and [05](05-freeze-and-sched-ext-correlation.md)'s freeze rate in
 hand, settle with bob:
 
+- **If [04](04-curated-set-vs-fair-class.md) could not separate the arms even
+  before tuning**: the finding *is* the answer - record that bpfland and the fair
+  class are indistinguishable on this workload (with the mechanism evidence:
+  no starvation, cheaper-per-byte forwarding under bpfland), leave the default
+  alone rather than change it for noise, and close the map with that number
+  instead of a code change.
 - **If a curated set beat the fair class on all four gates**: it ships as
   `components/scx.rs`'s default flags (a build-time const, no user knob), the
   arm's numbers go into `docs/` where the `--scx` help text already promises

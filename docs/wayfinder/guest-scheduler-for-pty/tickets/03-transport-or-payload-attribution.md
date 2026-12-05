@@ -1,9 +1,9 @@
 ---
 label: wayfinder:prototype
 title: Is the 15% a scheduler effect on the transport, or on the payload's own CPU rate?
-status: open
+status: closed
 blocked_by: []
-claimed_by: ""
+claimed_by: "pi (agent, 2026-12-05)"
 ---
 
 ## Question
@@ -35,4 +35,18 @@ it earns a place.
 
 ## Resolution
 
-_(resolved with the readings, the surviving gap, and what it implies)_
+**No thread on this path is runnable-starved under either scheduler, and the
+15 % does not reproduce in a matched pair** - [note 02](../notes/02-transport-or-payload-attribution.md).
+
+- bpfland: pump main thread 28.0 s runtime with **0.08 s run_delay (0.3 %)**,
+  `cang-pty-reader` 0.06 s (0.3 %), writers 0.26 s (0.1 %); 1.017 GB in 70 s.
+- `--scx off`: pump 36.1 s with **0.17 s (0.5 %)**, reader 0.05 s (0.2 %),
+  writers 0.11 s (0.0 %); 1.046 GB in 70 s - 3 % apart, not 15 %.
+- The shift is *distribution*, not starvation: bpfland gives the payload 43 s
+  more CPU and the pump 8 s less over the same window, and the forwarding path
+  costs 19.7 MB per pump-CPU-second against 18.8 - cheaper per byte under
+  bpfland.
+
+So "the scheduler starves the transport" is refuted for this workload; the gap
+that [04](04-curated-set-vs-fair-class.md) was chartered to chase needs a
+paired, longer campaign before it is believed at all. 4 boots spent (2 void).

@@ -8,7 +8,8 @@ claimed_by: ""
 
 ## Question
 
-**[01](01-bpfland-flag-semantics.md) landed and the candidate list is thin.**
+**[01](01-bpfland-flag-semantics.md) landed, the candidate list is thin, and
+[03](03-transport-or-payload-attribution.md) has since removed the premise.**
 Per [note 01](../notes/01-bpfland-flag-semantics.md): **no flag on the list adds
 wakeup preemption** (bpfland only `SCX_KICK_IDLE`; the one `SCX_KICK_PREEMPT` sits
 in the off-by-default throttle timer), slice expiry is tested at `task_tick_scx`
@@ -22,11 +23,14 @@ long tail until saturation) - and nothing else.
 
 So this ticket decides, with bob, three things rather than ten:
 
-- **Is the flag campaign worth its boots at all?** The honest options: run
-  `--primary-domain all` (plus, if 01's table supports it, one
-  `--preferred-idle-scan` arm) against the fair class, or record "no flag set is
-  a candidate for the transport" and go straight to
-  [06](06-ship-decision.md) with the fair class as the default.
+- **Is the flag campaign worth its boots at all?** 03 found **no starvation to
+  remove** (pump runnable-wait 0.3 % vs 0.5 %, writers 0.1 %) and only 3 % between
+  the arms in a matched pair, where the campaign's mean said 15 %. So the options
+  are: run `--primary-domain all` (plus one `--preferred-idle-scan` arm) to see
+  whether *placement* moves anything that exists, or record "no flag set is a
+  candidate" and go straight to [06](06-ship-decision.md) - whose first question
+  is now whether the 15 % premise survives a paired longer campaign at
+  all.
 - **Does the `nice` lever enter the campaign?** 01 calls `INTERACTIVE_NICE`
   (`runtime/priority.rs:11`) "the cheapest untried lever" and notes the pump's
   `-20` already scales its slice 86.68x. Whether to move the *workload's* nice up

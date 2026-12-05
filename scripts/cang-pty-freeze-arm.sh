@@ -50,6 +50,9 @@ probe_ms=500
 probe_alphabet=ABCDEFGIKLMNOPQRSTUVWXYZ
 probe_sleep=0.3
 scx_arg=""
+schedstat=0
+probe_name="schedstat.tsv"
+launch_cwd=""
 free_bytes_min=1610612736
 keep_task=0
 rows=40
@@ -77,6 +80,15 @@ Options:
   --quiet DURATION      quiet between bursts, e.g. 0.05 (default 0.05)
   --scx on|off          pass `--scx` to the launch (default: the launch's own
                         default, which starts `scx_bpfland` in the guest)
+  --schedstat on|off    sample per-thread runnable-vs-running time inside the
+                        guest into <cwd>/<probe-name> (default off). The guest
+                        writes it through /workspace, so the host reads it after
+                        the run: it separates "the pump lost CPU" from "the
+                        writers produced less".
+  --launch-cwd DIR      where to launch from, i.e. what /workspace is (default
+                        <out-dir>/ws, kept empty so the probe file is isolated)
+  --probe-name NAME     the probe's file name in /workspace (default
+                        schedstat.tsv)
   --probe-ms N          keystroke round-trip probe interval (default 500; 0 off)
   --stall-seconds N     output frozen this long counts as a stall (default 8)
   --typescript-keep BYTES
@@ -109,6 +121,9 @@ while [ $# -gt 0 ]; do
     --burst-frames) burst_frames="$2"; shift 2 ;;
     --quiet) quiet_seconds="$2"; shift 2 ;;
     --scx) scx_arg="--scx=$2"; shift 2 ;;
+    --schedstat) [ "$2" = on ] && schedstat=1 || schedstat=0; shift 2 ;;
+    --probe-name) probe_name="$2"; shift 2 ;;
+    --launch-cwd) launch_cwd="$2"; shift 2 ;;
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
     --stall-seconds) stall_seconds="$2"; shift 2 ;;
     --typescript-keep) typescript_keep="$2"; shift 2 ;;
@@ -178,28 +193,92 @@ app() {
     sleep __QUIET__
   done
 }
+# Which threads decide a byte's fate: PID 1's own thread runs the session pump
+# loop (coalesce, frame, write the port), and the two spawned threads do the PTY
+# reads and host input. The writers are the payload. Runtime and runnable-wait are
+# per thread, so this says *who lost the CPU* rather than only that bytes fell.
+probe() {
+  out="/workspace/__PROBE_FILE__"
+  : > "$out"
+  t0=$(date +%s)
+  while :; do
+    s=$(( $(date +%s) - t0 ))
+    # The pump is NOT PID 1 in this guest: PID 1 is libkrun's `init.krun`, and the
+    # session that forwards frames lives in the cang-guest-init process below it.
+    # So sample by *name* across every task, not by a fixed pid - the first version
+    # of this probe read /proc/1 and reported 540 ms of runtime for the whole run
+    # while the pump was busy in another process.
+    for d in /proc/[0-9]*/task/[0-9]*; do
+      [ -r "$d/schedstat" ] || continue
+      c=$(tr -d '\n' < "$d/comm" 2>/dev/null)
+      case "$c" in
+        cang-*|session-pty*|init.krun|kworker*) ;;
+        *) continue ;;
+      esac
+      printf '%s\tpump\t%s:%s\t%s\n' "$s" "$c" "${d#/proc/}" \
+        "$(cat "$d/schedstat" 2>/dev/null)" >> "$out"
+    done
+    # `writers` holds "pid:label" - pid FIRST, because `${spec%%:*}` takes the
+    # head, and reading /proc/1/schedstat for every writer was what the first
+    # version of this probe did (it reported the pump's own numbers for each app).
+    for spec in $writers; do
+      tid=${spec%%:*}
+      [ -r "/proc/$tid/schedstat" ] || continue
+      printf '%s\twriter\t%s\t%s\n' "$s" "${spec#*:}" "$(cat "/proc/$tid/schedstat" 2>/dev/null)" >> "$out"
+    done
+    awk '/^cpu /{busy=0; for(i=2;i<=8;i++) busy+=$i; idle=$5+$6;
+         printf "%s\tcpu\tguest\t%s\t%s\n", '"$s"', busy, idle}' /proc/stat >> "$out"
+    sleep 1
+  done
+}
+writers=""
 app_no=1
 while [ "$app_no" -le __APPS__ ]; do
   app &
+  writers="$writers $!:app$app_no"
   app_no=$((app_no + 1))
 done
+__PROBE_START__
 wait
 PAYLOAD
 )"
 payload="${payload//__ROWS__/$rows}"
 payload="${payload//__COLS__/$cols}"
 payload="${payload//__APPS__/$apps}"
+payload="${payload//__PROBE_FILE__/$probe_name}"
+# `&` in a `${var//pattern/replacement}` expansion means "the matched text" (as in
+# sed), so a bare `... &` replacement re-inserts the placeholder it was meant to
+# remove - and even routing it through a variable does not help, because the
+# *expanded value* is scanned afterwards (measured: `${y//A/$v}` with `v=&` leaves
+# every `A` in place). `\&` in the replacement is the literal ampersand.
+if [ "$schedstat" -eq 1 ]; then
+  payload="${payload//__PROBE_START__/probe >/dev/null 2>\&1 \&}"
+else
+  payload="${payload//__PROBE_START__/:}"
+fi
 payload="${payload//__BURST__/$burst_frames}"
 payload="${payload//__QUIET__/$quiet_seconds}"
 
 # A payload syntax error is a launch that boots, serves, and prints nothing - the
 # first multi-app run did exactly that and cost a boot. Check it here instead.
 printf '%s' "$payload" | bash -n || die "the storm payload does not parse"
-# The probe alphabet must be absent from the storm, or every echo reading is
-# polluted by the storm's own letters.
-storm_letters="$(printf '%s' "$payload" | grep -o "[${probe_alphabet}]" | sort -u | tr -d '\n')"
+# The check is about the bytes the storm *emits*, not the text of its code: the
+# probe's shell keywords are never printed, and testing the whole payload for the
+# probe alphabet fails on them for no reason. What reaches the tty is `$repaint`
+# (escapes, digits, `#`, newlines) and the alternate-screen preamble, so those are
+# what must not contain a probe letter - a frame carrying one would be counted as
+# a keystroke echo.
+storm_frame="$(printf '%*s' "$cols" '' | tr ' ' '#')"$'\033'"[$rows;1H"
+storm_letters="$(printf '%s' "$storm_frame"$'\033[?1049h\033[2J' | grep -o "[${probe_alphabet}]" | sort -u | tr -d '\n')"
 [ -n "$storm_letters" ] \
-  && die "the storm payload emits probe letters (${storm_letters}): pick another alphabet"
+  && die "the storm frame emits probe letters (${storm_letters}): pick another alphabet"
+# And the storm's only stdout write must be that frame, or some other line could
+# carry a letter: exactly one `printf '%s' "$repaint"`, and the probe's own prints
+# all go to its file.
+[ "$(printf '%s' "$payload" | grep -c "printf '%s' \"\$repaint\"")" -eq 1 ] \
+  || die "the storm payload must print only \$repaint to the tty"
+[ "$(printf '%s' "$payload" | grep -c 'printf .*>> \"\$out\"')" -ge 1 ] \
+  || die "the probe's reports must be written to its file, never the tty"
 
 say "cang:       $cang_bin"
 say "guest-init: $guest_init"
@@ -226,6 +305,12 @@ now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
 typescript="$out_dir/launch.typescript"
 stdout_log="$out_dir/launch.stdout.log"
 stderr_log="$out_dir/launch.stderr.log"
+
+# The launch's cwd *is* the guest's /workspace, and the guest writes its probe
+# there. An empty directory keeps that file from landing in the caller's tree.
+[ -n "$launch_cwd" ] || launch_cwd="$out_dir/ws"
+mkdir -p "$launch_cwd" || die "cannot create $launch_cwd"
+rm -f "$launch_cwd/$probe_name"
 
 # The pty's stdin is a FIFO, so the arm can type into the session while the storm
 # runs: the keystroke probe has to travel the whole path (CLI stdin -> frames ->
@@ -279,9 +364,12 @@ tap_check="$(printf 'AxxBxxC' | PROBE_CLASS="[${probe_alphabet}]" perl "$tap_pl"
 [ "$tap_check" -eq 3 ] || die "the echo tap is broken (3 test bytes produced ${tap_check} lines)"
 
 export PROBE_CLASS="[${probe_alphabet}]"
-timeout "$((seconds + 60))" script -q -e -c "$launch_command" "$typescript" \
-  < "$out_dir/stdin.fifo" 2> "$out_dir/script.stderr.log" \
-  | perl "$tap_pl" >> "$out_dir/echoes.tsv" &
+(
+  cd "$launch_cwd" || exit 1
+  timeout "$((seconds + 60))" script -q -e -c "$launch_command" "$typescript" \
+    < "$out_dir/stdin.fifo" 2> "$out_dir/script.stderr.log" \
+    | perl "$tap_pl" >> "$out_dir/echoes.tsv"
+) &
 launch_pid=$!
 # Held open so the pty never sees EOF on its stdin, which the CLI would read as a
 # closed terminal rather than a quiet one.
@@ -575,8 +663,10 @@ if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
   answered="$(printf '%s' "$probe_summary" | sed -n 's/.*probes=\([0-9]*\).*/\1/p')"
   lost="$(printf '%s' "$probe_summary" | sed -n 's/.*lost=\([0-9]*\).*/\1/p')"
   # Zero answered is a failure, not a pass: an arm that never got a keystroke back
-  # has measured nothing about the input lane.
-  if [ "${answered:-0}" -gt 0 ] && [ "${lost:-1}" -eq 0 ]; then
+  # has measured nothing about the input lane. Up to two losses are the matcher's
+  # own floor (the probe alphabet repeats every 24 keystrokes, note 17 §8), so they
+  # are tolerated rather than scored as a dropped keystroke.
+  if [ "${answered:-0}" -gt 0 ] && [ "${lost:-99}" -le 2 ]; then
     scored "keystrokes answered during the storm" 1 "$probe_summary"
   else
     scored "keystrokes answered during the storm" 0 "$probe_summary"
@@ -594,6 +684,20 @@ fi
 # The preserved task directory is a rootfs snapshot - several GiB - so it is kept
 # only when it is evidence. A stall keeps it; a clean run keeps the status body
 # and the thread census, which are the small parts.
+# The guest wrote its probe through /workspace, so it is a host file already. A
+# missing probe is reported, never scored as "no contention": an empty file and a
+# lost file mean opposite things.
+if [ "$schedstat" -eq 1 ]; then
+  if [ -s "$launch_cwd/$probe_name" ]; then
+    cp "$launch_cwd/$probe_name" "$out_dir/$probe_name" 2>/dev/null
+    echo "schedstat_rows=$(wc -l < "$out_dir/$probe_name") path=$out_dir/$probe_name" \
+      >> "$out_dir/report.txt"
+  else
+    echo "schedstat=missing (the guest wrote no probe to /workspace/$probe_name)" \
+      >> "$out_dir/report.txt"
+  fi
+fi
+
 # The capture is gigabytes; its tail is the evidence. A stall keeps the whole
 # thing (it is the sequence that froze), otherwise only the last bytes survive and
 # the rest goes back to the disk.
