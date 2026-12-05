@@ -24,7 +24,10 @@ credited, run the arms against the reference the map fixed.
 - **Four gates per boot**: keystroke p50/p95 from the arm's host-clock probe;
   sustained throughput (bytes and pump frames); `stalls` from the pump's status
   file plus a `grep` of the preserved task's `helper.stderr.log` for
-  `sched_ext`/`Oops`/`BUG` (`no stall` scored, not assumed); and for the build
+  `sched_ext`/`Oops`/`BUG` from the preserved kernel log - **that** is the no-stall
+  gate, because the freeze event itself is not reproducible on demand
+  ([05](05-freeze-and-sched-ext-correlation.md), [note 03](../notes/03-exoneration-arm.md));
+  and for the build
   arm, `nix build` wall and CPU against the same derivation under both schedulers.
 - **First question, before any flag**: can a **paired**, longer campaign
   (alternating arms boot by boot, ≥ 5 per arm, 110 s storms) separate `--scx on`

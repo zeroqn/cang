@@ -1,9 +1,9 @@
 ---
 label: wayfinder:prototype
 title: Is bpfland *responsible* for the note-17 freeze? A scheduler-off exoneration arm, with every other owner ruled in or out
-status: open
+status: closed
 blocked_by: []
-claimed_by: ""
+claimed_by: "pi (agent, 2026-12-05)"
 ---
 
 ## Question
@@ -55,5 +55,23 @@ bpfland is exonerated, implicated, or still undecided.
 
 ## Resolution
 
-_(resolved with the OFF-arm rate, the owner readout for each stall, and the verdict:
-exonerated / implicated / undecided)_
+**Twelve `--scx off` boots, zero freezes: bpfland is neither exonerated nor
+implicated, and the no-stall gate cannot be scored as written** -
+[note 03](../notes/03-exoneration-arm.md).
+
+- base shape (8 x 60, 110 s): 8 boots, 0 freezes, mean 1770 MB / 608 429 frames,
+  p50 8-9 ms, p95 13-17 ms.
+- provoked shape (12 x 200): 4 boots, 0 freezes, and *less* data (1485 MB) - adding
+  writers contends inside the pump's forwarding loop without touching the port's
+  tx ring, so it is not the provocation.
+- Fisher: ON 2/12 vs OFF 0/12 → **p = 0.48**; pooled with every OFF boot on
+  record (0/19) → p = 0.14. Undecided, and at a hypothesised 12 % rate twelve
+  clean boots had a 21 % chance of happening anyway (`0.88^12`), so this arm
+  could not have settled it.
+
+**The outcome is a change to the map, not a verdict on the scheduler**: the
+no-stall gate becomes *the kernel's own line* (no `sched_ext: ... disabled`, no
+`Oops`/`BUG`/`Call Trace` in any boot's `helper.stderr.log`) - scorable on every
+boot for free - and the freeze-rate question moves to
+[07](07-tui-shaped-freeze-hunt.md), which needs a faithful workload (a real TUI),
+not a bigger storm. 12 boots spent; 16 of the map's ~30 remain.

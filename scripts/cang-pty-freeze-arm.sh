@@ -551,6 +551,15 @@ while :; do
       else
         echo "no task handle in the launch log"
       fi
+      # The guest's own account *at the stall*, captured while it is stalled: PSI,
+      # reclaim counters, zram and every thread's run_delay from the last second.
+      # Copied rather than read later because the file keeps growing and the rows
+      # that matter are the ones around this instant.
+      if [ "$schedstat" -eq 1 ] && [ -s "$launch_cwd/$probe_name" ]; then
+        echo "--- guest probe at the stall (last 12 rows)"
+        tail -12 "$launch_cwd/$probe_name"
+        cp "$launch_cwd/$probe_name" "$out_dir/dump/probe-at-$stalled_at.tsv" 2>/dev/null
+      fi
       echo "--- kernel lines worth reading (sched_ext, oops, errors)"
       # The guest's kernel messages land in the helper's stderr (the console port
       # carries them), and a scheduling stall says so there: `sched_ext: ...

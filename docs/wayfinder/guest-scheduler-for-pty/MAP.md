@@ -16,7 +16,8 @@ ships. Reached when all four hold:
 - **A curated flag set, or none, beats the reference.** Candidates run against
   the reference the map fixed: `--scx off`'s numbers on the same storm. A flag
   set that does not reach it is not a win, and the answer is "no flags".
-- **The freeze is attributed or exonerated.** The scheduler's involvement in the
+- **The freeze is attributed or exonerated - or the map says it could not be
+  reproduced and stops gating on it.** The scheduler's involvement in the
   note-17 freeze is a hypothesis with a Fisher p ≈ 0.51 behind it, so the map must
   either show the freeze with the scheduler **off** (exonerating it) or say
   "implicated, not proven", with the owner readout (CPU starvation vs reclaim vs
@@ -124,6 +125,15 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [05 Is bpfland responsible for the note-17 freeze?](tickets/05-freeze-and-sched-ext-correlation.md)
+  — closed 2026-12-05, [note 03](notes/03-exoneration-arm.md). **Neither exonerated
+  nor implicated**: 12 `--scx off` boots, 0 freezes (8 base + 4 "provoked", the
+  provocation moving *less* data - 1485 vs 1770 MB - so adding writers is not the
+  lever). Fisher ON 2/12 vs OFF 0/12 is **p = 0.48** (pooled 0/19 → 0.14), and at a
+  hypothesised 12 % rate twelve clean boots had a 21 % chance anyway. The outcome
+  is a **change to the map**: the no-stall gate becomes the kernel's own
+  `sched_ext`/`Oops`/`BUG`/`Call Trace` line, scorable on every boot, and the
+  freeze-rate question moves to [07](tickets/07-tui-shaped-freeze-hunt.md).
 - [03 Is the 15% the transport or the payload?](tickets/03-transport-or-payload-attribution.md)
   — closed 2026-12-05, [note 02](notes/02-transport-or-payload-attribution.md).
   **Neither: nobody is runnable-starved.** With a per-thread `schedstat` probe
