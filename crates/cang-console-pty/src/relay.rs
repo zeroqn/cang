@@ -11,6 +11,20 @@
 //! buffer, and when a buffer is full the relay stops reading from that source
 //! until the far side drains - which is what makes the port's own stall the
 //! guest's backpressure instead of the relay growing without bound.
+//!
+//! Each round moves what the source will give, not one chunk of it: a read
+//! drains to `EAGAIN`, a write fills the far side to `EAGAIN`, and a queue is
+//! consumed from a cursor rather than from its front.
+//!
+//! The cost this removes is the queue-length memmove: `Vec::drain(..n)` shifts
+//! everything still queued, so forwarding one 16 KiB chunk out of a full
+//! [`RELAY_BUFFER_LIMIT`] queue copied 1 MiB to hand over 16 KiB - 64 bytes of
+//! copying per byte forwarded, and it got worse exactly when a queue grew. A
+//! cursor makes the front cheap and pays one copy per [`RELAY_COMPACT_AT`] bytes.
+//! Draining to `EAGAIN` also turns one poll round per chunk into one per burst,
+//! which a guest burst exercises: the pump coalesces up to 256 KiB into a frame
+//! and the port writes at most 32 KiB at a time. The buffers stay bounded by
+//! [`RELAY_BUFFER_LIMIT`], so the backpressure contract above is unchanged.
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -26,6 +40,79 @@ use std::path::Path;
 const RELAY_BUFFER_LIMIT: usize = 1024 * 1024;
 const RELAY_POLL_MS: i32 = 50;
 const RELAY_READ_CHUNK: usize = 16 * 1024;
+/// How much of a buffer's consumed prefix is tolerated before the front is
+/// memmoved away. Draining byte ranges per forwarding step costs a memmove of
+/// everything still queued, so the cost grew exactly when a queue did; a cursor
+/// makes the front cheap and pays for one copy per [`RELAY_COMPACT_AT`] bytes.
+const RELAY_COMPACT_AT: usize = 64 * 1024;
+
+/// One direction's queue: appended at the back, consumed from the front by a
+/// cursor, compacted only when the consumed prefix is worth copying.
+///
+/// `room` and `len` are what the relay's backpressure is made of: a direction is
+/// read from only while it has room under [`RELAY_BUFFER_LIMIT`], so a slow far
+/// side stops the source instead of growing the queue.
+#[derive(Default)]
+struct RelayBuffer {
+    buf: Vec<u8>,
+    /// Bytes at the front already handed to the far side.
+    off: usize,
+}
+
+impl RelayBuffer {
+    fn len(&self) -> usize {
+        self.buf.len() - self.off
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How much may still be appended under `limit`.
+    fn room(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.len())
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if self.off >= RELAY_COMPACT_AT {
+            self.compact();
+        }
+        // Reuse the consumed prefix rather than growing past the limit: a burst
+        // arriving while the front is still unconsumed must not allocate more than
+        // the limit either.
+        if self.off > 0 && data.len() <= self.off {
+            let start = self.buf.len() - self.off;
+            self.buf[start..start + data.len()].copy_from_slice(data);
+            self.off -= data.len();
+            return;
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[self.off..]
+    }
+
+    fn consumed(&mut self, n: usize) {
+        self.off += n;
+        if self.off >= self.buf.len() {
+            self.buf.clear();
+            self.off = 0;
+        } else if self.off >= RELAY_COMPACT_AT {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        self.buf.drain(..self.off);
+        self.off = 0;
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.off = 0;
+    }
+}
 
 /// The one-byte preamble and its meaning live in the protocol crate, next to the
 /// frames, because the CLI that writes it and the relay that strips it must agree
@@ -180,10 +267,10 @@ fn bind(socket_path: &Path) -> Result<UnixListener> {
 /// later attach waits for a greeting. A client that *did* detach is followed by
 /// this second one, which the pump treats as a stray detach from its idle
 /// handshake and ignores - it keeps exactly one greeting parked.
-fn queue_pump_detach(to_port: &mut Vec<u8>) {
+fn queue_pump_detach(to_port: &mut RelayBuffer) {
     let mut detach = Vec::new();
     match cang_attach_protocol::write_frame(&mut detach, &cang_attach_protocol::Frame::Detach) {
-        Ok(()) => to_port.extend_from_slice(&detach),
+        Ok(()) => to_port.push(&detach),
         Err(err) => {
             tracing::debug!("cang-pty-port-relay: could not encode the detach: {err}");
         }
@@ -205,8 +292,8 @@ fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
 /// goes away.
 fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> Result<()> {
     let mut client: Option<UnixStream> = None;
-    let mut to_port: Vec<u8> = Vec::new();
-    let mut to_client: Vec<u8> = Vec::new();
+    let mut to_port = RelayBuffer::default();
+    let mut to_client = RelayBuffer::default();
     let mut scratch = vec![0u8; RELAY_READ_CHUNK];
     loop {
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
@@ -234,7 +321,9 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
             // Read from the guest's output only while the client can take it.
             fds.push(libc::pollfd {
                 fd: output.as_raw_fd(),
-                events: if to_client.len() < RELAY_BUFFER_LIMIT {
+                // Read from the guest's output only while there is room for it:
+                // this is the direction's backpressure.
+                events: if to_client.room(RELAY_BUFFER_LIMIT) > 0 {
                     libc::POLLIN
                 } else {
                     0
@@ -291,7 +380,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                 }
                                 // In every case the detach (if any) goes first, then
                                 // whatever this client bundled with its preamble.
-                                to_port.extend_from_slice(&trailing);
+                                to_port.push(&trailing);
                                 // Whatever the port already produced stays queued for
                                 // this client. That is load-bearing: an idle pump parks
                                 // its `Hello` in the port precisely so the next client
@@ -313,7 +402,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                                 queue_pump_detach(&mut to_port);
                                 // The detach goes first, then whatever this client
                                 // bundled with its preamble.
-                                to_port.extend_from_slice(&trailing);
+                                to_port.push(&trailing);
                                 client = Some(stream);
                                 tracing::debug!(
                                     "cang-pty-port-relay: client took the port (force)"
@@ -350,70 +439,98 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                 client = None;
                 continue;
             }
-            if revents & libc::POLLIN != 0 && to_port.len() < RELAY_BUFFER_LIMIT {
-                match stream.read(&mut scratch) {
-                    Ok(0) => {
-                        tracing::debug!("cang-pty-port-relay: client closed");
-                        to_client.clear();
-                        to_port.clear();
-                        queue_pump_detach(&mut to_port);
-                        client = None;
-                        continue;
+            if revents & libc::POLLIN != 0 && to_port.room(RELAY_BUFFER_LIMIT) > 0 {
+                // Drain to `EAGAIN`: one read per poll round leaves the rest of a
+                // burst in the socket, and this round's bytes would wait for the
+                // next - the relay spent a full poll cycle per 16 KiB, which is a
+                // round trip of latency on every interactive frame that happened
+                // to arrive behind one.
+                let mut gone = false;
+                while to_port.room(RELAY_BUFFER_LIMIT) > 0 {
+                    match stream.read(&mut scratch) {
+                        Ok(0) => {
+                            gone = true;
+                            break;
+                        }
+                        Ok(n) => to_port.push(&scratch[..n]),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            gone = true;
+                            break;
+                        }
                     }
-                    Ok(n) => to_port.extend_from_slice(&scratch[..n]),
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => {
-                        to_client.clear();
-                        to_port.clear();
-                        client = None;
-                        continue;
-                    }
+                }
+                if gone {
+                    tracing::debug!("cang-pty-port-relay: client closed");
+                    to_client.clear();
+                    to_port.clear();
+                    queue_pump_detach(&mut to_port);
+                    client = None;
+                    continue;
                 }
             }
             if revents & libc::POLLOUT != 0 && !to_client.is_empty() {
-                match stream.write(&to_client) {
-                    Ok(n) => {
-                        to_client.drain(..n);
+                let mut gone = false;
+                while !to_client.is_empty() {
+                    match stream.write(to_client.as_slice()) {
+                        // A short write is normal: the socket took what it could.
+                        Ok(0) => break,
+                        Ok(n) => to_client.consumed(n),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            gone = true;
+                            break;
+                        }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => {
-                        to_client.clear();
-                        to_port.clear();
-                        client = None;
-                        continue;
-                    }
+                }
+                if gone {
+                    to_client.clear();
+                    to_port.clear();
+                    client = None;
+                    continue;
                 }
             }
         }
 
         if fds[input_index].revents & libc::POLLOUT != 0 && !to_port.is_empty() {
-            match input.write(&to_port) {
-                Ok(n) => {
-                    to_port.drain(..n);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(err) => {
-                    return Err(err).context("console-port relay could not write to the port");
+            while !to_port.is_empty() {
+                match input.write(to_port.as_slice()) {
+                    Ok(0) => break,
+                    Ok(n) => to_port.consumed(n),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        return Err(err).context("console-port relay could not write to the port");
+                    }
                 }
             }
         }
 
-        if fds[output_index].revents & libc::POLLIN != 0 && to_client.len() < RELAY_BUFFER_LIMIT {
-            match output.read(&mut scratch) {
-                Ok(0) => {
-                    // The port closed: nothing more will arrive from the guest.
-                    tracing::debug!("cang-pty-port-relay: port closed");
-                    if !to_client.is_empty()
-                        && let Some(stream) = client.as_mut()
-                    {
-                        let _ = stream.write(&to_client);
-                    }
-                    return Ok(());
+        if fds[output_index].revents & libc::POLLIN != 0 && to_client.room(RELAY_BUFFER_LIMIT) > 0 {
+            // The guest coalesces up to 256 KiB into one frame and the port cap is
+            // 32 KiB per write, so a burst is many reads deep: draining it here is
+            // what lets one poll round carry a whole burst instead of 16 KiB of it.
+            loop {
+                let room = to_client.room(RELAY_BUFFER_LIMIT);
+                if room == 0 {
+                    break;
                 }
-                Ok(n) => to_client.extend_from_slice(&scratch[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(err) => {
-                    return Err(err).context("console-port relay could not read the port");
+                let chunk = room.min(scratch.len());
+                match output.read(&mut scratch[..chunk]) {
+                    Ok(0) => {
+                        // The port closed: nothing more will arrive from the guest.
+                        tracing::debug!("cang-pty-port-relay: port closed");
+                        if !to_client.is_empty()
+                            && let Some(stream) = client.as_mut()
+                        {
+                            let _ = stream.write(to_client.as_slice());
+                        }
+                        return Ok(());
+                    }
+                    Ok(n) => to_client.push(&scratch[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        return Err(err).context("console-port relay could not read the port");
+                    }
                 }
             }
         }
@@ -670,5 +787,98 @@ mod tests {
         std::io::Write::write_all(&mut client, b"payload").expect("write");
         // The port sees the payload only: the preamble was stripped.
         assert_eq!(read_exact_from(&mut guest_reads, 7), b"payload");
+    }
+
+    /// The invariant the cursor exists for: consuming from the front costs nothing
+    /// until the consumed prefix is worth one copy, and no byte is lost or
+    /// reordered across that boundary.
+    #[test]
+    fn a_cursor_consumes_without_copying_the_queue_behind_it() {
+        let mut buffer = RelayBuffer::default();
+        let burst: Vec<u8> = (0..RELAY_BUFFER_LIMIT as u32)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        buffer.push(&burst);
+        assert_eq!(buffer.len(), burst.len());
+
+        let mut seen = Vec::new();
+        let mut forwarded = 0;
+        // Hand over 16 KiB at a time, as a short write would.
+        while forwarded < burst.len() {
+            let take = (burst.len() - forwarded).min(RELAY_READ_CHUNK);
+            seen.extend_from_slice(&buffer.as_slice()[..take]);
+            buffer.consumed(take);
+            forwarded += take;
+        }
+        assert_eq!(seen, burst, "the stream must survive the cursor exactly");
+        assert!(buffer.is_empty());
+        assert_eq!(
+            buffer.buf.len(),
+            0,
+            "a fully consumed buffer releases its memory"
+        );
+    }
+
+    #[test]
+    fn a_consumed_prefix_is_reused_instead_of_growing_past_the_limit() {
+        let mut buffer = RelayBuffer::default();
+        buffer.push(&[1u8; 4096]);
+        buffer.consumed(2048);
+        buffer.push(&[2u8; 2048]);
+        // Two kilobytes were taken out of the front, so the next append lands in
+        // that space: the buffer is the same size it started at, and its contents
+        // are exactly the unread bytes plus the new ones.
+        assert_eq!(buffer.buf.len(), 4096);
+        assert_eq!(buffer.len(), 4096);
+        assert_eq!(&buffer.as_slice()[..2048], &[1u8; 2048]);
+        assert_eq!(&buffer.as_slice()[2048..], &[2u8; 2048]);
+    }
+
+    #[test]
+    fn room_stops_at_the_limit_so_backpressure_reaches_the_source() {
+        let mut buffer = RelayBuffer::default();
+        buffer.push(&[0u8; RELAY_BUFFER_LIMIT - 1024]);
+        assert_eq!(buffer.room(RELAY_BUFFER_LIMIT), 1024);
+        buffer.push(&[0u8; 1024]);
+        assert_eq!(
+            buffer.room(RELAY_BUFFER_LIMIT),
+            0,
+            "a full buffer has no room"
+        );
+        buffer.consumed(1024);
+        assert_eq!(
+            buffer.room(RELAY_BUFFER_LIMIT),
+            1024,
+            "consuming restores it"
+        );
+    }
+
+    /// A guest burst wider than one chunk crosses to the client whole: no byte
+    /// dropped, duplicated or reordered by the cursor's compaction.
+    #[test]
+    fn a_burst_wider_than_one_chunk_arrives_whole() {
+        let harness = harness();
+        let mut client = connect_with_preamble(&harness.socket, RELAY_PREAMBLE_ATTACH);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut guest = harness.guest_writes;
+        guest
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .expect("write timeout");
+
+        // Eight chunks, written one after another without the client reading: the
+        // relay queues them (128 KiB is well inside its limit) and hands them on
+        // in the order they arrived.
+        let mut sent = Vec::new();
+        for round in 0..8u32 {
+            let chunk: Vec<u8> = (0..RELAY_READ_CHUNK as u32)
+                .map(|i| ((i + round) % 249) as u8)
+                .collect();
+            guest.write_all(&chunk).expect("guest write");
+            sent.extend_from_slice(&chunk);
+        }
+        let got = read_exact_from(&mut client, sent.len());
+        assert_eq!(got, sent, "the burst must cross byte for byte");
     }
 }

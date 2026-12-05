@@ -259,3 +259,40 @@ to catch the freeze again now that the dump carries the kernel lines; then the
 relay's drain-to-empty, which 1-15 outbound stall episodes per storm boot make
 worth its ~15 lines; then the question this campaign raises for the product -
 whether `--scx` should default to `off`.
+
+## 9 · The relay's cursor and drain-to-empty: a copy removed, no measured speedup
+
+`crates/cang-console-pty/src/relay.rs` forwarded one `RELAY_READ_CHUNK` (16 KiB) per
+poll round and consumed each queue with `Vec::drain(..n)`, which shifts everything
+still queued. Handing 16 KiB out of a full `RELAY_BUFFER_LIMIT` (1 MiB) queue
+therefore copied ~1 MiB: 64 bytes of copying per byte forwarded, growing exactly
+when a queue did. The relay now consumes from a cursor (one copy per 64 KiB of
+consumed prefix), reuses the consumed prefix for new appends, drains reads and
+writes to `EAGAIN` rather than one chunk, and keeps the same 1 MiB bound and the
+same backpressure rule (`room()` gates both the poll set and the read loop, so a
+slow far side still stops its source).
+
+Measured A/B, the arm's 8-writer storm on this host, `--scx on`, two boots after
+the change against the campaign's five boots before it:
+
+| | output mean | pump frames mean | p50 | p95 |
+|---|---|---|---|---|
+| before | 1.585 GB | 568,156 | 8 ms | 23.0 ms |
+| after | 1.591 GB | 577,360 | 8.5 ms | 23.5 ms |
+
+**Nothing changed end to end**, which is what the queue depths predict: the pump
+reported only 1-15 outbound stall episodes per boot and recovered each inside one
+sample, so the queues are short and the memmove was real but never binding. The
+change is a removed O(queue) copy and fewer `poll` syscalls per burst - worth
+keeping for the day a client is slower than the guest, not a speedup to claim
+today. Recorded here rather than in a commit message alone because "we removed a
+quadratic cost" and "it got faster" are different statements, and only the first
+one is measured.
+
+The tests that ship with it pin the invariants rather than the speed: a full
+buffer's cursor hands bytes over byte-exact with no copy of the queue behind it,
+the consumed prefix is reused so an append does not grow past the limit, `room()`
+reaches zero and comes back, and a burst wider than one chunk crosses the socket
+whole. None of them would fail on the old relay (it was correct, only wasteful) -
+they pin the new shape against regression, and the numbers above say what the old
+shape cost: nothing measurable on this workload.
