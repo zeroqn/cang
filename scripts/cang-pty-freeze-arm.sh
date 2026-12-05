@@ -202,16 +202,23 @@ done
 # survives `-echo`: the host's tap sees the letter the app drew, not an echo the
 # kernel no longer produces.
 draw() {
-  printf '\033[H%s\rKEY:%s FRAMES:%s\r\033[J' "$repaint" "$last" "$n"
+  printf '\033[H%s\rKEYS %s FRAMES %s\r\033[J' "$repaint" "$seen" "$n"
 }
 tui() {
   stty -icanon -echo min 1 time 0 2>/dev/null
   printf '\033[?1049h\033[2J'
-  last="-_"
+  seen=0
   n=0
   while :; do
+    # Exactly one `K<letter>` marker per delivered key, and nothing else in the
+    # stream that carries a probe letter: the repaint is escapes, `#`, digits and
+    # newlines only. The first version rendered the last key into every frame, so
+    # each repaint re-emitted a probe letter and the tap counted 4 685 "echoes"
+    # for 305 probes - the arm's keystroke quantiles were then measuring its own
+    # ambiguity, not a round trip.
     if read -rsn1 -t 0.25 k; then
-      last="$k"
+      printf 'K%s' "$k"
+      seen=$((seen + 1))
     fi
     n=$((n + 1))
     draw
@@ -282,6 +289,10 @@ probe() {
 }
 writers=""
 if [ "__TUI__" = yes ]; then
+  # The probe must run in TUI mode too: without it a TUI boot yields no per-thread
+  # rows, which is exactly the evidence an input-lane question needs (and its
+  # absence went unnoticed for two boots).
+  __PROBE_START__
   tui
 else
   app_no=1
@@ -413,16 +424,19 @@ my $re = qr/$class/;
 
 while (read(STDIN, my $buf, 65536)) {
     while ($buf =~ /($re)/g) {
-        printf "%s\t%d\n", $1, int(time() * 1000);
+        # `K<letter>` marker: report the letter, not the marker
+        printf "%s\t%d\n", substr($1, 1, 1), int(time() * 1000);
     }
 }
 TAP
 # The tap is on the measurement path, so it is proved before a boot is spent: a
 # stream with three probes must produce exactly three lines.
-tap_check="$(printf 'AxxBxxC' | PROBE_CLASS="[${probe_alphabet}]" perl "$tap_pl" 2>/dev/null | wc -l)"
+tap_check="$(printf 'KAxxKBxxKC' | PROBE_CLASS="K[${probe_alphabet}]" perl "$tap_pl" 2>/dev/null | wc -l)"
 [ "$tap_check" -eq 3 ] || die "the echo tap is broken (3 test bytes produced ${tap_check} lines)"
 
-export PROBE_CLASS="[${probe_alphabet}]"
+# `K<letter>`: the marker makes the match unambiguous, because the storm's frame has
+# no `K` in it and a probe letter only ever appears behind one.
+export PROBE_CLASS="K[${probe_alphabet}]"
 (
   cd "$launch_cwd" || exit 1
   timeout "$((seconds + 60))" script -q -e -c "$launch_command" "$typescript" \
@@ -691,7 +705,8 @@ if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
   # Join the two files the pipeline produced: when each token went in, and when its
   # echo came back. A token with no echo is lost (the lane dropped it, or the run
   # ended before it returned).
-  probe_summary="$(awk -F'\t' -v ready_at="$(( first_output_at + 1000 ))" -v window=5000 '
+  probe_summary="$(awk -F'\t' -v ready_at="$(( first_output_at + 1000 ))" -v window=5000 \
+      -v first_output_at="$first_output_at" '
     # probes: seq, letter, sent_ms      echoes: letter, seen_ms (arrival order)
     # The letters cycle, so matching walks both lists in order and tolerates one
     # stray arrival; a probe whose letter is not the next arrival is a loss.

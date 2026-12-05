@@ -3,6 +3,13 @@ label: wayfinder:note
 ticket: 07-tui-shaped-freeze-hunt
 ---
 
+> **CORRECTION (2026-12-06).** The keystroke figures below (p95 39-46 ms, max
+> ~1.2 s, "204 answered, 0 lost") are **withdrawn**: the TUI payload rendered the
+> last key into every repaint, so the tap counted the payload's own frames (4 685
+> "echoes" for 305 probes). [Note 05](05-input-lane-latency.md) fixes the marker
+> and reports what a raw-mode reader actually gets. Note 04's *no-freeze* result
+> and byte rates stand - they do not depend on the tap.
+
 # A TUI-shaped workload does not freeze either - and an instrument bug nearly produced the opposite headline
 
 Live arms, 2026-12-05. Six boots of a TUI-shaped workload under the default
