@@ -16,6 +16,12 @@ ships. Reached when all four hold:
 - **A curated flag set, or none, beats the reference.** Candidates run against
   the reference the map fixed: `--scx off`'s numbers on the same storm. A flag
   set that does not reach it is not a win, and the answer is "no flags".
+- **The freeze is attributed or exonerated.** The scheduler's involvement in the
+  note-17 freeze is a hypothesis with a Fisher p ≈ 0.51 behind it, so the map must
+  either show the freeze with the scheduler **off** (exonerating it) or say
+  "implicated, not proven", with the owner readout (CPU starvation vs reclaim vs
+  terminal work vs the host hop) for every stall it saw. A gate asserted on a
+  coincidence is not a gate.
 - **The four gates hold together**: keystroke p50/p95 under the concurrent
   storm, sustained throughput, **zero `sched_ext` runnable-task stalls** across
   the campaign, and no build-speed regression (wall and CPU) beyond +2 %.

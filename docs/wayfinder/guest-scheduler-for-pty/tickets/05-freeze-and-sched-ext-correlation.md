@@ -1,6 +1,6 @@
 ---
 label: wayfinder:prototype
-title: Can the freeze from note 17 be reproduced, and does it track sched_ext?
+title: Is bpfland *responsible* for the note-17 freeze? A scheduler-off exoneration arm, with every other owner ruled in or out
 status: open
 blocked_by: []
 claimed_by: ""
@@ -8,34 +8,52 @@ claimed_by: ""
 
 ## Question
 
-The report that started this line of work: an interactive TUI session that froze
-both ways, intermittently, under v0.29.2. [Note 17](../pty-on-console/notes/17-freeze-diagnosis-and-throughput.md)
-reproduced it in 2 of 4 concurrent storm boots and then failed to reproduce it in
-10 more; **one** of those boots had the guest kernel declare
-`sched_ext: BPF scheduler "bpfland" disabled (runnable task stall)` with
-`bash[859] failed to run for 7.516s`. Ten boots is not enough to say either way,
-and the no-stall gate in [04](04-curated-set-vs-fair-class.md) needs to know what
-it is gating.
+**The honest state of the evidence, before anything is spent:** the claim "bpfland
+causes the freeze" is *unsupported*. Two freezes in ~12 concurrent boots with
+bpfland on, none in 7 with it off, is a two-sided Fisher p ≈ **0.51** - the data
+cannot distinguish the arms. One boot ever printed the kernel's own
+`disabled (runnable task stall)` line, and even that boot is ambiguous: `bash[859]`
+was a *payload* writer (not the pump), and that boot's VM **died at 17 s** rather
+than freezing. Meanwhile
+[03](03-transport-or-payload-attribution.md) measured **no runnable starvation at
+all** during 70 s of the same storm under bpfland (pump 0.3 %, writers 0.1 %).
 
-Spend the map's **18** freeze boots on it (the campaign's surplus landed here
-once [01](01-bpfland-flag-semantics.md) shrank the candidate list), with the arm
-as it stands today (the
-stall dump already carries the pump status, the host thread census, a `cang exec`
-liveness probe and the kernel lines):
+So this ticket is not "does the freeze track sched_ext" (correlation). It is a
+**falsification**: can the freeze happen with the scheduler switched off, and if
+it can, what else owns it? 18 boots.
 
-- how often does the freeze appear under the storm (record the denominator this
-  time: boots attempted vs boots with a stall ≥ 2 s), and is it the same shape -
-  the pump's counters frozen while the VM is alive, or the VM dying?
-- when it appears, does it coincide with a `sched_ext` line, or with something
-  else in the kernel log (a reclaim stall, a `BUG`, a `Call Trace`)?
-- one control arm worth naming: the same storm with `--scx off`. If the freeze
-  appears there too, the scheduler is not the mechanism and the gate must be
-  scored on its own.
+**A · Exoneration arm (the decisive one, ≥ 8 boots).** The freeze-prone shape
+(`--apps 8 --burst-frames 60 --quiet 0.05`, 110 s) under `--scx off` only.
+**Decision rule, fixed now:** *if a freeze appears with the scheduler off, bpfland
+is exonerated as the cause* and the map's premise ("bpfland costs throughput" and
+the whole "optimize bpfland" framing) is answered "no" - that outcome is a
+reached destination, not a dead end. If ≥ 8 OFF boots produce no freeze while ON
+boots do at the recorded rate, that is the first real evidence for the scheduler -
+and still not proof, which the note must say.
 
-The answer states the rate with its denominator, whether the kernel line tracks
-it, and what [04](04-curated-set-vs-fair-class.md)'s no-stall gate should
-actually count.
+**B · Ownership readout (every stall, automatically).** The arm's guest probe now
+records, once a second through `/workspace`, the four things that separate the
+owners of a freeze, because two of them leave no schedstat trace:
+
+| owner | fingerprint in the probe |
+|---|---|
+| scheduler starvation | `psi cpu` some/full climbs while a thread's `run_delay` climbs |
+| memory/reclaim | `psi memory` full` climbs, `pgscan_direct`/`allocstall`/`pswpout` climb, `zram` `mem_used_total` at its limit, and `run_delay` stays ~0 (a task in reclaim is not runnable) |
+| guest terminal work | the pump's `runtime` fraction climbs to ~100 % with `run_delay` ~0 (it is running, just slowly) |
+| host or relay | the pump's counters keep advancing while the *host* typescript stops - the arm's three clocks already say this, and the host thread census shows which hop is parked |
+
+**C · Provocation, so the rate is measurable.** 12 % needs ~30 boots per arm to
+separate. Spend up to 4 of the 18 trying to *raise* it deterministically, and
+record which attempt worked: a client that stops reading for 3 s while the storm
+runs (drives the relay's 1 MiB buffer and the port's tx ring into the stall
+regime the pump reports as `stalls`), a detach/reattach cycle mid-storm, and a
+`--mem`-tight guest (if the owner is reclaim, a small budget makes it likelier).
+
+The answer states: the OFF freeze rate with its denominator, what froze when it
+did (per the table above), whether a provocation raised the rate, and whether
+bpfland is exonerated, implicated, or still undecided.
 
 ## Resolution
 
-_(resolved with the rate, the coincidence, and the gate's definition)_
+_(resolved with the OFF-arm rate, the owner readout for each stall, and the verdict:
+exonerated / implicated / undecided)_

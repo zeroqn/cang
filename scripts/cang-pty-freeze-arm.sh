@@ -228,6 +228,20 @@ probe() {
     done
     awk '/^cpu /{busy=0; for(i=2;i<=8;i++) busy+=$i; idle=$5+$6;
          printf "%s\tcpu\tguest\t%s\t%s\n", '"$s"', busy, idle}' /proc/stat >> "$out"
+    # A freeze has several possible owners, and two of them leave no trace on the
+    # schedstat rows at all: a task blocked in reclaim (not runnable, so no
+    # run_delay) and a guest under pressure it created itself. PSI and vmstat are
+    # what separate "starved of CPU" from "waiting on memory".
+    for r in cpu memory io; do
+      [ -r "/proc/pressure/$r" ] || continue
+      printf '%s\tpsi\t%s\t%s\n' "$s" "$r" \
+        "$(head -1 "/proc/pressure/$r" 2>/dev/null | tr ' ' '_')" >> "$out"
+    done
+    printf '%s\tvmstat\tguest\t%s\n' "$s" \
+      "$(awk '$1=="allocstall"||$1=="pgscan_direct"||$1=="pgscan_kswapd"||$1=="pswpout"||$1=="pgmajfault"{printf "%s=%s_", $1, $2}' /proc/vmstat 2>/dev/null)" >> "$out"
+    if [ -r /sys/block/zram0/mm_stat ]; then
+      printf '%s\tzram\tguest\t%s\n' "$s" "$(cat /sys/block/zram0/mm_stat 2>/dev/null | tr ' ' '_')" >> "$out"
+    fi
     sleep 1
   done
 }
