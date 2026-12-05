@@ -1,0 +1,46 @@
+---
+label: wayfinder:grilling
+title: Which flag candidates get arms, in what order, and what is the stop rule?
+status: open
+blocked_by: ["01-bpfland-flag-semantics"]
+claimed_by: ""
+---
+
+## Question
+
+**[01](01-bpfland-flag-semantics.md) landed and the candidate list is thin.**
+Per [note 01](../notes/01-bpfland-flag-semantics.md): **no flag on the list adds
+wakeup preemption** (bpfland only `SCX_KICK_IDLE`; the one `SCX_KICK_PREEMPT` sits
+in the off-by-default throttle timer), slice expiry is tested at `task_tick_scx`
+with `CONFIG_HZ=250`, so **`--slice-us` shorter than 4000 buys nothing**, `--disable-numa`
+is a guaranteed no-op in a guest with `# CONFIG_NUMA is not set`, `--slice-us-lag`
+moves only a deadline, and the flags whose help text warns of stalls or latency
+risk (`--local-pcpu`, `--local-kthreads`, `--sticky-tasks`, `--no-wake-sync`) all
+have a *negative* mechanism for this path. What is left with a plausible positive
+mechanism is placement-shaped: **`--primary-domain all`** (stop deprioritising the
+long tail until saturation) - and nothing else.
+
+So this ticket decides, with bob, three things rather than ten:
+
+- **Is the flag campaign worth its boots at all?** The honest options: run
+  `--primary-domain all` (plus, if 01's table supports it, one
+  `--preferred-idle-scan` arm) against the fair class, or record "no flag set is
+  a candidate for the transport" and go straight to
+  [06](06-ship-decision.md) with the fair class as the default.
+- **Does the `nice` lever enter the campaign?** 01 calls `INTERACTIVE_NICE`
+  (`runtime/priority.rs:11`) "the cheapest untried lever" and notes the pump's
+  `-20` already scales its slice 86.68x. Whether to move the *workload's* nice up
+  instead is a guest-init change, not a scheduler flag - in scope here, but its
+  arms spend from the same budget.
+- **The stop rule and the budget**: the map allocated 16 boots to
+  [04](04-curated-set-vs-fair-class.md) when a list was imagined; with two flags
+  and one nice variant that is **8 boots** (interleaved, two per arm), and the
+  rest returns to [05](05-freeze-and-sched-ext-correlation.md)'s freeze rate.
+
+The answer records the decided candidate set (possibly empty), the refused flags
+with 01's reason for each, and the stop rule - so [04](04-curated-set-vs-fair-class.md)
+runs without re-deciding anything.
+
+## Resolution
+
+_(resolved with the ordered list, refusals, and stop rule)_

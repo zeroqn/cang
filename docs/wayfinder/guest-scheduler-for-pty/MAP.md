@@ -1,0 +1,175 @@
+---
+label: wayfinder:map
+title: The guest CPU scheduler on the PTY session path
+---
+
+## Destination
+
+A **measured decision** on the scheduler that decides the guest's PTY session
+path, and - if the measurement supports it - the curated flag set that decision
+ships. Reached when all four hold:
+
+- **The transport's own share is known.** An arm separates how much of the
+  observed byte-rate gap belongs to the *pump* (scheduling the coalescing,
+  framing and forwarding threads) from how much belongs to the *payload's* own
+  CPU rate, so a tuning result is attributed and not merely correlated.
+- **A curated flag set, or none, beats the reference.** Candidates run against
+  the reference the map fixed: `--scx off`'s numbers on the same storm. A flag
+  set that does not reach it is not a win, and the answer is "no flags".
+- **The four gates hold together**: keystroke p50/p95 under the concurrent
+  storm, sustained throughput, **zero `sched_ext` runnable-task stalls** across
+  the campaign, and no build-speed regression (wall and CPU) beyond +2 %.
+- **The default is decided and recorded.** Either tuned `scx_bpfland` stays the
+  default with its flags, or the default becomes the fair class and `--scx on`
+  is the opt-in - with the number that decided it in `notes/`, and the same
+  numbers in `docs/` where a user reads them.
+
+"If an arm shows a lever costs more than it buys, the map ends by recording that
+number and leaving the lever out - that is a reached destination, not a
+failure." "Reached" means a live arm, never a green `cargo test`.
+
+## Notes
+
+- **Decisions (bob, 2026-12-05), Round 1:**
+  - **Destination** (a): measure, then ship **only if tuning wins** - the map
+    carries execution, like [the /nix upper map](../nix-upper-on-block/MAP.md).
+  - **No user knob** (a): cang ships a **curated default flag set** chosen by
+    evidence. Not a `--scx-args`/`CANG_SCX_ARGS` surface.
+  - **Metrics** (agree): keystroke p50/p95 under the concurrent storm, sustained
+    throughput, a no-`sched_ext`-stall gate, and build-speed as a *regression*
+    check.
+  - **Out of scope** (agree): other scx policies, `SCX_OPS_SWITCH_PARTIAL`,
+    kernel/firmware changes, and tuning for non-PTY workloads.
+- **Decisions (bob, 2026-12-05), Round 2:**
+  - **Acceptance bar** (a): **beat the fair class**. Tuned bpfland must match or
+    beat `--scx off`'s numbers on the same storm; otherwise the verdict is "off".
+    Makes the decision binary instead of an argument about noise.
+  - **Arm mechanism** (a): a **build-time const**, recompiled per arm. Zero new
+    surface. A hidden env or flag is the user knob ruled out above.
+  - **Boot budget** (a): **~30 boots** for the whole map, with stop rules (an
+    arm that loses clearly on two boots is dropped). Allocation is in each
+    ticket: attribution 4, campaign 8, freeze 18 - the campaign was sized for
+    sixteen while [01](tickets/01-bpfland-flag-semantics.md) was open, and 01
+    shrank the candidate list to two flags, so the boots moved to the freeze
+    rate instead.
+  - **Carried-over items** (a): the `--scx` default becomes the final ship
+    ticket ([06](tickets/06-ship-decision.md)); the longer freeze campaign becomes
+    [05](tickets/05-freeze-and-sched-ext-correlation.md).
+- **Starting facts (verified 2026-12-05, this checkout):**
+  - cang spawns the scheduler with **no flags at all**:
+    `components/scx.rs`'s `spawn_scheduler(SCHEDULER_BINARY, ...)`; the status
+    body records `state=started / switch_all=1`, so switching is global, and
+    `CANG_GUEST_SCX=0` (host `--scx=off`) is the only knob.
+  - The image carries **`scx_full-1.1.4`**
+    (`nix/image/layers.nix:569-601`); `scx_bpfland --help` at that version
+    exposes, in the words of its own help text: `--slice-us` (default 1000),
+    `--slice-min-us` (0), `--slice-us-lag` (default 40000 = 40 ms), `--throttle-us`
+    (0), `--idle-resume-us` (-1), `--local-pcpu` ("can introduce unfairness and
+    potentially **trigger stalls**"), `--local-kthreads` ("noticeable
+    interactivity issues"), `--no-wake-sync` (disables direct dispatch during
+    synchronous wakeups, which "may come at the cost of reduced efficiency for
+    pipe-intensive workloads that benefit from tighter producer-consumer
+    coupling" - that is our pump), `--sticky-tasks` ("can negatively impact on
+    latency"), `--primary-domain`, `--preferred-idle-scan`, `--disable-smt`,
+    `--disable-numa`, `--cpufreq`, `--stats`, `-d/--debug`. There is **no
+    `--preempt`** at this version.
+  - **The scheduler's own clock**: `CONFIG_HZ=250` in this guest
+    (`config-libkrunfw_x86_64-kvm:446`), so bpfland tests slice expiry in
+    `task_tick_scx` - a **4 ms floor** under any `--slice-us`. A flag that only
+    shortens the slice below 4000 buys nothing on this kernel
+    ([note 01](notes/01-bpfland-flag-semantics.md)).
+  - **Measured today** (paired 5+5 boots, one host, one storm, 8 concurrent
+    full-screen writers on one tty, from [note 17](../pty-on-console/notes/17-freeze-diagnosis-and-throughput.md)):
+    bpfland default forwards **1.585 GB/110 s (568 156 frames, p95 23.0 ms, p50
+    8 ms)**; `--scx off` forwards **1.820 GB/110 s (665 414 frames, p95 16.6 ms,
+    p50 8 ms)**. Throughput ~15 % and p95 ~6 ms apart, medians equal; 0/10 boots
+    froze in either arm.
+  - **One guest reported its own scheduler failing**: `sched_ext: BPF scheduler
+    "bpfland_1.1.4_x86_64_unknown_linux_gnu" disabled (runnable task stall)` and
+    `bash[859] failed to run for 7.516s` - a task starved for 7.5 s. It did not
+    reproduce in 10 further boots, so it is a plausible mechanism, not a cause.
+    The kernel reverts to the fair class on such a failure by design, so the
+    failure mode is "back to CFS", not "wedged guest".
+  - **The interactive threads are already nice `-20`** (`runtime/priority.rs:11`,
+    pump and input threads, exec listener) - and bpfland advertises itself as
+    prioritising interactive workloads. Whether those two double-count or fight
+    is fog below, until [01](tickets/01-bpfland-flag-semantics.md) answers how
+    bpfland treats nice.
+  - **The map that owns scheduling today is not this one**:
+    [guest-responsiveness](../guest-responsiveness/MAP.md) ships on/off and
+    reserves *tuning bpfland's flags* out of scope; its destination is reached.
+    This map exists because that reservation is now the question.
+- **Tracker: local markdown**, this directory. Land through `main`.
+- **One ticket per session**, except research tickets, which may run in
+  parallel. A session claims a ticket by filling `claimed_by` before any work.
+- **Skills every session should consult**: `cang-live-guest-evidence-harness`
+  (boot, delegate an arm, clean window, kill strays),
+  `evidence-capture-reliability` (counters vs causes, arm discipline),
+  `cang-wayfinder-corpus-work` (this corpus), `cang-feature-question-source-verdicts`
+  (source verdicts without launching), `cang-libkrunfw-firmware-verification`
+  (what the guest kernel really has).
+- **The instrument already exists**: `scripts/cang-pty-freeze-arm.sh` (the
+  concurrent-writer storm, a host-clock keystroke probe, the pump's published
+  counters, a stall dump with kernel lines, `--scx on|off`, `--apps/--burst-frames/
+  --quiet`). A flag set goes in as a build-time const, so an arm is: edit the
+  const, `nix build .#cang .#cang-musl`, boot.
+
+## Decisions so far
+
+<!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
+
+- [01 bpfland flag semantics](tickets/01-bpfland-flag-semantics.md) — closed
+  2026-12-05, [note 01](notes/01-bpfland-flag-semantics.md). Per-flag table for
+  `scx_bpfland` 1.1.4; `nice` **is** honoured (via `p->scx.weight`) and scales the
+  pump's slice 86.68×; no flag adds wakeup preemption; the 7.5 s stall is the
+  kernel watchdog (5 s `ops.timeout_ms`, sampled at 2.5 s) returning the guest to
+  the fair class; `--disable-numa` is a no-op in this guest and `--slice-us` below
+  the 4 ms tick buys nothing.
+
+## Not yet specified
+
+<!-- in-scope fog that cannot be pinned to a question yet; graduates as the frontier advances -->
+
+- **Whether the lever is `nice` at all, and in which direction.** [01](tickets/01-bpfland-flag-semantics.md)
+  answered the fog this replaced: bpfland honours `nice` through
+  `p->scx.weight` and is weight-consistent, so the pump's `-20` already multiplies
+  its slice 86.68x without being double-counted. What that leaves is the opposite
+  question - whether the *workload* should be pushed down (`nice` up) rather than
+  the pump up, which is the one lever 01 called "the cheapest untried" and it is
+  guest-init's (`runtime/priority.rs`), not a scheduler flag.
+- **Whether sched_ext's own introspection can attribute decisions inside the
+  guest.** `scx_bpfland --stats`/`-d` exist, and `/sys/kernel/sched_ext` exposes
+  state; if a dump can be captured from a live guest, an arm could say *why*
+  a wakeup lost rather than only that it did. Depends on what [01](tickets/01-bpfland-flag-semantics.md)
+  finds about the counters and on whether the guest can run them at all.
+- **Whether the stall watchdog is deterministic enough to arm.** [01](tickets/01-bpfland-flag-semantics.md)
+  settled the mechanism: `ops.timeout_ms = STARVATION_MS` (5000) sampled every
+  half-threshold, not tunable, so "7.516 s" is the sampling instant of a genuine
+  ≥5 s starvation, after which the kernel itself returns the guest to the fair
+  class. What remains open is only whether the load shape provokes it -
+  [05](tickets/05-freeze-and-sched-ext-correlation.md)'s job.
+- **What a "session-only" guest means for a shared default.** One default serves
+  both an interactive session and a build storm; the build-speed gate covers
+  regression, but whether a flag that helps the PTY path hurts a `nix build`
+  (which is CPU-bound and long-slice) is a trade the campaign will reveal only
+  if its arms include a build - fog until [04](tickets/04-curated-set-vs-fair-class.md)
+  reports its first numbers.
+
+## Out of scope
+
+- **Other scx policies.** `scx_lavd`, `scx_flash`, `scx_eevdf`, `scx_beerland`,...
+  are not candidates (bob, 2026-12-05): the decision is bpfland-with-flags or the
+  fair class. A different policy is a fresh effort, not a resumption.
+- **Partial switching (`SCX_OPS_SWITCH_PARTIAL`).** Switching stays global;
+  cang's status body records `switch_all=1` today and nothing here changes it.
+- **Kernel and firmware changes.** The sched_ext core, its stall watchdog
+  threshold and any `libkrunfw` symbol work: a firmware effort, not this one.
+- **Tuning for non-PTY workloads.** Build throughput is a *regression gate*, not
+  a goal: no flag is chosen because it speeds a compile.
+- **A user-facing scheduler knob.** No `--scx-args`, no `CANG_SCX_ARGS`: the
+  flag set is curated and default (bob, Round 1), varied per arm by a build-time
+  const.
+- **The transport's own efficiency.** Relay batching, the console device, the
+  pump's frame size: [the pty-on-console map](../pty-on-console/MAP.md) owns
+  them, and note 17 §9 records what the relay's drain-to-empty was worth (nothing
+  measurable).
