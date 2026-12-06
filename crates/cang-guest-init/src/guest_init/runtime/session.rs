@@ -974,6 +974,11 @@ fn serve_attached_client_over_port(
             );
             let _ = write_frame(port, &Frame::Exit { code });
             let _ = port.flush_queued();
+            // The guest's own stage profile is only reported on the host-gone branch
+            // above, so a session that ends because the payload exited published no
+            // timings at all - the reason a profiling boot kept finding only the
+            // host's line. Report here too, before the counters are folded away.
+            let _ = profiler.report_to(&mut std::io::stderr().lock());
             finish_attach_profile(&mut profiler, &reader_stats);
             reader.shutdown(chunk_receiver);
             pty_input.shutdown();
