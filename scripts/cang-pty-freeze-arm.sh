@@ -58,6 +58,7 @@ tui_mode=raw
 probe_name="schedstat.tsv"
 launch_cwd=""
 free_bytes_min=1610612736
+stopped_low_disk=0
 keep_task=0
 rows=40
 cols=120
@@ -110,6 +111,11 @@ Options:
                         schedstat.tsv)
   --probe-ms N          keystroke round-trip probe interval (default 500; 0 off)
   --stall-seconds N     output frozen this long counts as a stall (default 8)
+  --min-free-bytes N    refuse to start below this much free space, because the
+                        launch's task rootfs is a snapshot of several GiB and the
+                        capture grows fast (default 1610612736). A refusal exits 2
+                        and writes `preflight=low-disk`, never a scored line: an
+                        abort is not a measured failure.
   --arm-after N         seconds of storm before a stall can be scored (default
                         15). The guest's first frames arrive in a burst and then
                         pause while the payload starts, which fired the detector
@@ -153,6 +159,7 @@ while [ $# -gt 0 ]; do
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
     --stall-seconds) stall_seconds="$2"; shift 2 ;;
     --arm-after) arm_after="$2"; shift 2 ;;
+    --min-free-bytes) free_bytes_min="$2"; shift 2 ;;
     --typescript-keep) typescript_keep="$2"; shift 2 ;;
     --keep-task) keep_task=1; shift ;;
     --rows) rows="$2"; shift 2 ;;
@@ -414,6 +421,25 @@ stderr_log="$out_dir/launch.stderr.log"
 mkdir -p "$launch_cwd" || die "cannot create $launch_cwd"
 rm -f "$launch_cwd/$probe_name"
 
+# Refuse before anything is spent: a launched boot creates a multi-GiB rootfs
+# snapshot and starts a VM whose RAM is not free, so running out of room later
+# leaves both the mess and the ambiguity. Checked here, before the launch, and
+# again in the loop as a safety net.
+free_now=$(df -B1 --output=avail "$out_dir" 2>/dev/null | tail -1 | tr -d ' ')
+if [ -n "${free_now:-}" ] && [ "$free_now" -lt "$free_bytes_min" ]; then
+  : > "$out_dir/report.txt"
+  {
+    echo "preflight=low-disk"
+    echo "free_bytes=$free_now"
+    echo "free_bytes_min=$free_bytes_min"
+    echo "cang=$cang_bin"
+    echo "guest_init=$guest_init"
+  } >> "$out_dir/report.txt"
+  say "preflight refused: $((free_now / 1048576)) MiB free on $out_dir, need $((free_bytes_min / 1048576)) MiB"
+  say "nothing was launched and nothing was measured"
+  exit 2
+fi
+
 # The pty's stdin is a FIFO, so the arm can type into the session while the storm
 # runs: the keystroke probe has to travel the whole path (CLI stdin -> frames ->
 # relay -> port -> pump -> PTY -> line discipline echo -> back again) for the round
@@ -573,7 +599,6 @@ deadline=$((started + seconds * 1000))
 last_size=-1
 last_growth=$started
 stalled_at=""
-stopped_low_disk=0
 armed=0
 first_output_at=0
 task=""
@@ -691,6 +716,21 @@ wait "$launch_pid" 2>/dev/null
 sleep 2
 strays=$(pgrep -fc 'cang internal libkrun-vm-worker-enter' 2>/dev/null || true)
 [ "${strays:-0}" -gt 0 ] && pkill -f 'cang internal libkrun-vm-worker-enter' 2>/dev/null
+
+if [ "$stopped_low_disk" -eq 1 ]; then
+  # An abort before the storm is a preflight refusal, not evidence about the path:
+  # scoring it produced three "FAIL" lines for a run that never sampled anything,
+  # which read like a launch defect. Exit 2, one named cause, no scores.
+  : > "$out_dir/report.txt"
+  {
+    echo "preflight=low-disk"
+    echo "free_bytes_min=$free_bytes_min"
+    echo "cang=$cang_bin"
+    echo "guest_init=$guest_init"
+  } >> "$out_dir/report.txt"
+  say "preflight refused: under ${free_bytes_min} bytes free; nothing was measured"
+  exit 2
+fi
 
 fail=0
 scored() {
