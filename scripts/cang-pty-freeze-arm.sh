@@ -55,6 +55,7 @@ extra_args=()
 schedstat=0
 tui=0
 tui_mode=raw
+probe_mode=letter
 payload_script=""
 probe_name="schedstat.tsv"
 launch_cwd=""
@@ -115,6 +116,12 @@ Options:
                         <out-dir>/ws, kept empty so the probe file is isolated)
   --probe-name NAME     the probe's file name in /workspace (default
                         schedstat.tsv)
+  --probe-mode letter|ids
+                        letter (default) types one letter from an alphabet the storm
+                        never emits; `ids` types a unique 4-digit id and expects the
+                        workload to echo it as `@<id>`. `ids` is lock-step: one probe,
+                        one echo, matched by id - the only mode that survives a
+                        workload printing letters of its own (tmux, a prompt, `top`).
   --probe-ms N          keystroke round-trip probe interval (default 500; 0 off)
   --stall-seconds N     output frozen this long counts as a stall (default 8)
   --min-free-bytes N    refuse to start below this much free space, because the
@@ -163,6 +170,7 @@ while [ $# -gt 0 ]; do
     --payload-script) payload_script="$2"; shift 2 ;;
     --probe-name) probe_name="$2"; shift 2 ;;
     --launch-cwd) launch_cwd="$2"; shift 2 ;;
+    --probe-mode) probe_mode="$2"; shift 2 ;;
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
     --stall-seconds) stall_seconds="$2"; shift 2 ;;
     --arm-after) arm_after="$2"; shift 2 ;;
@@ -507,19 +515,35 @@ my $re = qr/$class/;
 
 while (read(STDIN, my $buf, 65536)) {
     while ($buf =~ /($re)/g) {
-        # `K<letter>` marker: report the letter, not the marker
-        printf "%s\t%d\n", substr($1, 1, 1), int(time() * 1000);
+        # letter mode matches `K<letter>` and reports the letter; ids mode reports
+        # the 4-digit id it matched, so the host can join on it exactly.
+        my $v = $1;
+        # The match carries its marker (`@<id>` or `K<letter>`): drop one leading
+        # non-digit so ids stay 4 digits and letters stay one byte.
+        $v = substr($v, 1) if $v =~ /^[^0-9]/;
+        printf "%s\t%d\n", $v, int(time() * 1000);
     }
 }
 TAP
 # The tap is on the measurement path, so it is proved before a boot is spent: a
 # stream with three probes must produce exactly three lines.
-tap_check="$(printf 'KAxxKBxxKC' | PROBE_CLASS="K[${probe_alphabet}]" perl "$tap_pl" 2>/dev/null | wc -l)"
+if [ "$probe_mode" = ids ]; then
+  tap_input='xx@0001yy@0002zz@0003'
+  tap_class='@[0-9][0-9][0-9][0-9]'
+else
+  tap_input='KAxxKBxxKC'
+  tap_class="K[${probe_alphabet}]"
+fi
+tap_check="$(printf '%s' "$tap_input" | PROBE_CLASS="$tap_class" perl "$tap_pl" 2>/dev/null | wc -l)"
 [ "$tap_check" -eq 3 ] || die "the echo tap is broken (3 test bytes produced ${tap_check} lines)"
 
 # `K<letter>`: the marker makes the match unambiguous, because the storm's frame has
 # no `K` in it and a probe letter only ever appears behind one.
-export PROBE_CLASS="K[${probe_alphabet}]"
+if [ "$probe_mode" = ids ]; then
+  export PROBE_CLASS='@[0-9][0-9][0-9][0-9]'
+else
+  export PROBE_CLASS="K[${probe_alphabet}]"
+fi
 (
   cd "$launch_cwd" || exit 1
   timeout "$((seconds + 60))" script -q -e -c "$launch_command" "$typescript" \
@@ -543,7 +567,15 @@ exec 9> "$out_dir/stdin.fifo"
 # newlines), so a match is the echo and not the storm.
 
 probe_token() {
-  printf '%s' "${probe_alphabet:$(( $1 % ${#probe_alphabet} )):1}"
+  if [ "$probe_mode" = ids ]; then
+    # Lock-step: a unique 4-digit id per keystroke. The payload echoes `@<id>`, so a
+    # match is that probe and only that probe - there is no "is this letter the
+    # payload's own output?" question left, which is what made every earlier reading
+    # ambiguous. Ids cycle at 10000, far beyond any run's probe count.
+    printf '%04d' "$(( $1 % 10000 ))"
+  else
+    printf '%s' "${probe_alphabet:$(( $1 % ${#probe_alphabet} )):1}"
+  fi
 }
 
 # The typist only types: it records when each token went in and nothing else.
@@ -804,6 +836,34 @@ if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
   # Join the two files the pipeline produced: when each token went in, and when its
   # echo came back. A token with no echo is lost (the lane dropped it, or the run
   # ended before it returned).
+  if [ "$probe_mode" = ids ]; then
+    # Lock-step join: a probe's id must appear in the echoes after it was typed and
+    # within the window. No ordering assumptions, no stray-tolerance - one id, one
+    # echo, so a match cannot be the workload's own output.
+    probe_summary="$(awk -F'\t' -v ready_at="$(( first_output_at + 1000 ))" -v window=5000 \
+        -v first_output_at="$first_output_at" '
+      NR == FNR { pt[$1 + 0] = $3 + 0; pid[$1 + 0] = $2; np = $1 + 0; next }
+      { ea[$1] = $2 + 0 }
+      END {
+        for (j = 0; j <= np; j++) {
+          if (!(j in pt)) continue
+          t = ea[pid[j]]
+          if (t == 0) { lost++; continue }
+          rtt = t - pt[j]
+          if (rtt < 0 || rtt > window) { lost++; continue }
+          if (ready_at > 0 && pt[j] < ready_at) { pre_ready++; continue }
+          v[++n] = rtt
+          if (rtt > worst) { worst = rtt; worst_at = pt[j] }
+        }
+        if (n == 0) { printf "probes=0 lost=%d pre_ready=%d", lost + 0, pre_ready + 0; exit }
+        for (i = 2; i <= n; i++) { key = v[i]; j = i - 1
+          while (j > 0 && v[j] > key) { v[j + 1] = v[j]; j-- } v[j + 1] = key }
+        p50 = v[int((n * 50 + 99) / 100)]
+        p95 = v[int((n * 95 + 99) / 100)]
+        printf "probes=%d lost=%d pre_ready=%d p50_ms=%d p95_ms=%d max_ms=%d max_at_s=%d", \
+          n, lost + 0, pre_ready + 0, p50, p95, v[n], first_output_at ? int((worst_at - first_output_at) / 1000) : -1
+      }' "$out_dir/probes.tsv" "$out_dir/echoes.tsv")"
+  else
   probe_summary="$(awk -F'\t' -v ready_at="$(( first_output_at + 1000 ))" -v window=5000 \
       -v first_output_at="$first_output_at" '
     # probes: seq, letter, sent_ms      echoes: letter, seen_ms (arrival order)
@@ -841,6 +901,7 @@ if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
       p95 = v[int((n * 95 + 99) / 100)]
       printf "probes=%d lost=%d pre_ready=%d p50_ms=%d p95_ms=%d max_ms=%d", n, lost + 0, pre_ready + 0, p50, p95, v[n]
     }' "$out_dir/probes.tsv" "$out_dir/echoes.tsv")"
+  fi
   echo "keystroke_round_trip $probe_summary" >> "$out_dir/report.txt"
   answered="$(printf '%s' "$probe_summary" | sed -n 's/.*probes=\([0-9]*\).*/\1/p')"
   lost="$(printf '%s' "$probe_summary" | sed -n 's/.*lost=\([0-9]*\).*/\1/p')"
