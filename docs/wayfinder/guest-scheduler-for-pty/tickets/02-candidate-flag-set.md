@@ -30,6 +30,13 @@ So this ticket decides, with bob, three things rather than ten:
   uniform `cpu_capacity=1024`, no core types and no EPP files
   ([note 07](../notes/07-performance-profile-is-a-no-op.md)). So it cannot change
   a scheduling decision, let alone a freeze, and it needs no arm.
+- **Is bpfland even working?** Verified: `state=enabled`, **`switch_all=1`**,
+  `nr_rejected=0`, and with exactly three busy loops `tasks -> r: 4/26` - the loops
+  plus the shell, tracked and dispatched by bpfland itself. The `state=disabled` a
+  guest shows after the process exits is the designed unregister path. What is
+  degenerate is the *topology* (SMT off, one NUMA node, one domain, uniform capacity,
+  no EPP), which is why no flag has signal
+  ([note 08](../notes/08-verifying-the-scheduler-is-live.md)).
 - **Is the flag campaign worth its boots at all?** 03 found **no starvation to
   remove** (pump runnable-wait 0.3 % vs 0.5 %, writers 0.1 %) and only 3 % between
   the arms in a matched pair, where the campaign's mean said 15 %. So the options
