@@ -475,7 +475,10 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                     match stream.write(to_client.as_slice()) {
                         // A short write is normal: the socket took what it could.
                         Ok(0) => break,
-                        Ok(n) => to_client.consumed(n),
+                        Ok(n) => {
+                            timing_log("to-client", n);
+                            to_client.consumed(n)
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                         Err(_) => {
                             gone = true;
@@ -496,7 +499,10 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
             while !to_port.is_empty() {
                 match input.write(to_port.as_slice()) {
                     Ok(0) => break,
-                    Ok(n) => to_port.consumed(n),
+                    Ok(n) => {
+                        timing_log("to-port", n);
+                        to_port.consumed(n)
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(err) => {
                         return Err(err).context("console-port relay could not write to the port");
@@ -534,6 +540,35 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                 }
             }
         }
+    }
+}
+
+/// Append one timestamped line to the timing log named by `CANG_PTY_TIMING_LOG`.
+///
+/// The relay is a host process, so its clock is the same clock the host's keystroke
+/// probe reads - which is the whole point: a timing line here can be subtracted from
+/// the tap's receipt without crossing the guest's clock, and that subtraction is what
+/// splits "host-side" from "everything downstream (the guest)".
+///
+/// Off unless `CANG_PTY_TIMING_LOG` is set: this is a diagnostic, and a log line per
+/// frame is exactly the kind of cost that turns a latency measurement into a
+/// measurement of itself.
+fn timing_log(direction: &str, bytes: usize) {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    let path = PATH.get_or_init(|| std::env::var("CANG_PTY_TIMING_LOG").ok());
+    let Some(path) = path else { return };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{now_ms}\t{direction}\t{bytes}");
     }
 }
 
