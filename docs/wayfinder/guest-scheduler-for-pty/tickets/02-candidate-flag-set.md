@@ -1,7 +1,7 @@
 ---
 label: wayfinder:grilling
 title: Which flag candidates get arms, in what order, and what is the stop rule?
-status: open
+status: closed
 blocked_by: ["01-bpfland-flag-semantics"]
 claimed_by: ""
 ---
@@ -61,4 +61,27 @@ runs without re-deciding anything.
 
 ## Resolution
 
-_(resolved with the ordered list, refusals, and stop rule)_
+**No bpfland flag set is a candidate for the PTY path.** The candidate list collapsed
+to nothing, each reason established by evidence rather than preference:
+
+- **`--primary-domain performance` (the "performance profile") is a no-op here.** One
+  boot showed `auto`, `performance`, `powersave` and `all` all resolve to
+  `primary CPU domain = 0x3ffffff`, bit-identical, because the guest reports uniform
+  `cpu_capacity=1024`, no `core_type` and no EPP files
+  ([note 07](../notes/07-performance-profile-is-a-no-op.md)).
+- **The rest of the placement family falls with it**: `--preferred-idle-scan` needs
+  ranked cores that do not exist, `--disable-smt` is redundant with `SMT off`,
+  `--disable-numa` is dead in a single-node guest, `-f/--cpufreq` has no governor to
+  drive ([note 01](../notes/01-bpfland-flag-semantics.md)).
+- **The flags with a positive-looking mechanism have none**: `--slice-us` below 4000 is
+  unenforceable at `CONFIG_HZ=250`, and no flag adds wakeup preemption (note 01).
+- **There is nothing to fix**: no thread on the path is runnable-starved (pump 0.3 %,
+  writers 0.1 %, `run_delay` 0.00), and bpfland is demonstrably in control
+  (`switch_all=1`, `tasks -> r: 4/26` with three busy loops)
+  ([notes 02](../notes/02-transport-or-payload-attribution.md),
+  [08](../notes/08-verifying-the-scheduler-is-live.md)).
+- **The one non-flag lever** - `INTERACTIVE_NICE`, already `-20` and honoured through
+  `p->scx.weight` - is not a scheduler change and is already set.
+
+Every flag above was refused before any boot, so the campaign had nothing to run.
+0 boots.

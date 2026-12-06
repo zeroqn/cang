@@ -1,7 +1,7 @@
 ---
 label: wayfinder:prototype
 title: Does the decided candidate set (flags, nice, or neither) beat the fair class on all four gates?
-status: open
+status: closed
 blocked_by: ["02-candidate-flag-set", "03-transport-or-payload-attribution"]
 claimed_by: ""
 ---
@@ -45,4 +45,18 @@ towards the fair class.
 
 ## Resolution
 
-_(resolved with the per-arm table and the winner, or the refusal)_
+**Not run, and nothing to run.** [02](02-candidate-flag-set.md) closed with an empty
+candidate list: the placement family resolves to an identical CPU domain in this guest,
+the slice family is bounded by the 4 ms tick, and no flag adds wakeup preemption
+([notes 01](../notes/01-bpfland-flag-semantics.md),
+[07](../notes/07-performance-profile-is-a-no-op.md)).
+
+The campaign's premise went first: [03](03-transport-or-payload-attribution.md) found no
+runnable starvation and 3 % between the scheduler and the fair class where the earlier
+means said 15 % ([note 02](../notes/02-transport-or-payload-attribution.md)), and the
+scheduler has since been verified live and healthy
+([note 08](../notes/08-verifying-the-scheduler-is-live.md)).
+
+0 of its 8 boots were spent. The ship decision rests on the attribution, the
+live-scheduler verification and the flag refusals, which is why
+[06](06-ship-decision.md) closes on "leave the default alone" rather than on a tuned set.

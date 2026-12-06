@@ -249,6 +249,36 @@ status file says whether the guest was still there.
 PTY input writer - because a panicking thread takes its direction with it and
 would otherwise leave nothing behind.
 
+## The guest scheduler (`scx_bpfland`) and what its flags can do
+
+`cang` starts `scx_bpfland` in the guest by default (`--scx=off` keeps the fair
+scheduler). Its flags do not do what a host user might expect **in a cang guest**, and
+that is worth knowing before trying to tune it:
+
+- The guest reports a **degenerate topology**: one NUMA node, `SMT off`, one primary CPU
+  domain, uniform `cpu_capacity=1024`, no `core_type`, no EPP files. So
+  `-m/--primary-domain performance` resolves to the **same CPU mask as the default** -
+  we measured `auto`, `performance`, `powersave` and `all` all printing
+  `primary CPU domain = 0x3ffffff` on one boot. Placement flags cannot change a
+  scheduling decision here.
+- `CONFIG_HZ=250` bounds slice expiry at ~4 ms, so `--slice-us` below 4000 is
+  unenforceable, and no flag adds wakeup preemption.
+- `nice` **is** honoured (through `p->scx.weight`), and cang already runs the session
+  pump at `-20`.
+
+To read what a scheduler actually resolved to, without a workload:
+
+```bash
+# in the guest, with the scheduler started from the payload (--scx off at launch)
+scx_bpfland > /workspace/scx.log 2>&1 & sleep 3
+cat /sys/kernel/sched_ext/state /sys/kernel/sched_ext/switch_all
+grep -E 'primary CPU domain|SMT|NUMA' /workspace/scx.log
+scx_bpfland --stats 1 & sleep 3            # `tasks -> r: N` counts ITS runnable tasks
+```
+
+`state=enabled` alone does not prove it is scheduling: `switch_all=1` and an
+`r:` count that matches how many busy loops you started do.
+
 ## PTY benchmark
 
 To collect repeatable PTY benchmark artifacts, run the repo-local benchmark

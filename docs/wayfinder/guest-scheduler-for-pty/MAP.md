@@ -5,6 +5,14 @@ title: The guest CPU scheduler on the PTY session path
 
 ## Destination
 
+**REACHED (2026-12-06).** All six tickets closed; the decision is in
+[06](tickets/06-ship-decision.md) - leave bpfland's default alone. The interactive-latency
+question this map opened (notes 13-19) ends with a **retraction**: the figures were the
+harness, and `notes/19` says why. A future effort on interactive latency needs a probe
+whose
+ response comes from the thing under test, not from the payload flooding the same pty.
+
+
 A **measured decision** on the scheduler that decides the guest's PTY session
 path, and - if the measurement supports it - the curated flag set that decision
 ships. Reached when all four hold:
@@ -128,6 +136,22 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [06 The ship decision - tuned bpfland, or the fair class?](tickets/06-ship-decision.md)
+  — closed 2026-12-06. **Leave the default alone**: bpfland stays on with no flags,
+  `--scx=off` the opt-out, and `docs/diagnostics.md` carries the fact that its
+  placement/profile flags cannot change a decision in a cang guest. Also shipped
+  three cang fixes found by measuring: the guest stage profile is now reported on
+  child exit, a diagnostic-arm preflight abort is no longer scored as a measurement,
+  and the console relay has a host-clock timing log behind `CANG_PTY_TIMING_LOG`.
+- [04 Does the decided candidate set beat the fair class?](tickets/04-curated-set-vs-fair-class.md)
+  — closed 2026-12-06. **Not run, nothing to run**: 02 closed with an empty candidate
+  list and 03 removed the premise (no starvation, 3 % not 15 %). 0 of its 8 boots spent.
+- [02 Which flag candidates get arms?](tickets/02-candidate-flag-set.md) — closed
+  2026-12-06. **No flag set is a candidate**: `--primary-domain performance` resolves
+  bit-identically to the default in this guest ([note 07](notes/07-performance-profile-is-a-no-op.md)),
+  the placement family dies with it, `--slice-us` below 4000 is unenforceable at
+  `CONFIG_HZ=250`, no flag adds wakeup preemption, and there is no starvation to
+  remove ([notes 01](notes/01-bpfland-flag-semantics.md), [08](notes/08-verifying-the-scheduler-is-live.md)). 0 boots.
 - [08 Which hop holds a raw-mode reader's keys?](tickets/08-input-lane-latency-for-a-raw-mode-reader.md)
   — closed 2026-12-06, [note 06](notes/06-input-lane-premise-refuted.md). **Refuted by
   its own evidence**: `--pty=trace` shows 100 input frames arriving at the guest's
