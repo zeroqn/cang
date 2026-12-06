@@ -34,6 +34,7 @@ guest_init="${CANG_GUEST_INIT:-}"
 out_dir=""
 seconds=150
 stall_seconds=8
+arm_after=15
 typescript_keep=$((4 * 1024 * 1024))
 apps=4
 burst_frames=40
@@ -109,6 +110,10 @@ Options:
                         schedstat.tsv)
   --probe-ms N          keystroke round-trip probe interval (default 500; 0 off)
   --stall-seconds N     output frozen this long counts as a stall (default 8)
+  --arm-after N         seconds of storm before a stall can be scored (default
+                        15). The guest's first frames arrive in a burst and then
+                        pause while the payload starts, which fired the detector
+                        at +2 s on ten healthy 1.7 GB boots.
   --typescript-keep BYTES
                         how much of the captured output to keep as evidence
                         (its tail, default 4194304); the storm writes gigabytes,
@@ -147,6 +152,7 @@ while [ $# -gt 0 ]; do
     --launch-cwd) launch_cwd="$2"; shift 2 ;;
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
     --stall-seconds) stall_seconds="$2"; shift 2 ;;
+    --arm-after) arm_after="$2"; shift 2 ;;
     --typescript-keep) typescript_keep="$2"; shift 2 ;;
     --keep-task) keep_task=1; shift ;;
     --rows) rows="$2"; shift 2 ;;
@@ -616,7 +622,9 @@ while :; do
       armed=1
       first_output_at=$now
     fi
-  elif [ "$armed" -eq 1 ] && [ -z "$stalled_at" ] && [ $(((now - last_growth) / 1000)) -ge "$stall_seconds" ]; then
+  elif [ "$armed" -eq 1 ] && [ -z "$stalled_at" ] \
+       && [ $(((now - started) / 1000)) -ge "$arm_after" ] \
+       && [ $(((now - last_growth) / 1000)) -ge "$stall_seconds" ]; then
     stalled_at="$((now - started))"
     say "STALL at +${stalled_at}ms: the typescript has not grown for ${stall_seconds}s"
     {
