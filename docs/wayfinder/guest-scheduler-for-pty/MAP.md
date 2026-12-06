@@ -17,7 +17,10 @@ ships. Reached when all four hold:
   the reference the map fixed: `--scx off`'s numbers on the same storm. A flag
   set that does not reach it is not a win, and the answer is "no flags".
 - **The freeze is attributed or exonerated - or the map says it could not be
-  reproduced and stops gating on it.** The scheduler's involvement in the
+  reproduced and stops gating on it.** Taken: 46 boots without an event, including
+  an arm that reproduces the *historical condition* (a second guest saturating the
+  host), give a 95 % upper bound of ~6.4 % on the rate
+  ([note 12](notes/12-contended-arm-no-freeze.md)). The scheduler's involvement in the
   note-17 freeze is a hypothesis with a Fisher p ≈ 0.51 behind it, so the map must
   either show the freeze with the scheduler **off** (exonerating it) or say
   "implicated, not proven", with the owner readout (CPU starvation vs reclaim vs
