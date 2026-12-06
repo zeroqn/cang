@@ -8,8 +8,9 @@ claimed_by: ""
 
 ## Question
 
-**[01](01-bpfland-flag-semantics.md) landed, the candidate list is thin, and
-[03](03-transport-or-payload-attribution.md) has since removed the premise.**
+**[01](01-bpfland-flag-semantics.md) landed, [03](03-transport-or-payload-attribution.md)
+removed the premise, and [note 07](../notes/07-performance-profile-is-a-no-op.md) has
+since removed the placement family entirely.**
 Per [note 01](../notes/01-bpfland-flag-semantics.md): **no flag on the list adds
 wakeup preemption** (bpfland only `SCX_KICK_IDLE`; the one `SCX_KICK_PREEMPT` sits
 in the off-by-default throttle timer), slice expiry is tested at `task_tick_scx`
@@ -23,6 +24,12 @@ long tail until saturation) - and nothing else.
 
 So this ticket decides, with bob, three things rather than ten:
 
+- **`--primary-domain performance` was asked about and answered: it is a no-op.**
+  One boot showed `auto`, `performance`, `powersave` and `all` all resolve to
+  `primary CPU domain = 0x3ffffff`, bit-identical, because the guest reports a
+  uniform `cpu_capacity=1024`, no core types and no EPP files
+  ([note 07](../notes/07-performance-profile-is-a-no-op.md)). So it cannot change
+  a scheduling decision, let alone a freeze, and it needs no arm.
 - **Is the flag campaign worth its boots at all?** 03 found **no starvation to
   remove** (pump runnable-wait 0.3 % vs 0.5 %, writers 0.1 %) and only 3 % between
   the arms in a matched pair, where the campaign's mean said 15 %. So the options
