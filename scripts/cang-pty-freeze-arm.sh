@@ -356,7 +356,11 @@ PAYLOAD
 )"
 if [ -n "$payload_script" ]; then
   [ -f "$payload_script" ] || die "no payload script at $payload_script"
-  payload="bash /workspace/$(basename "$payload_script")"
+  if [ "$schedstat" -eq 1 ]; then
+    payload="bash -c \"bash /workspace/__probe.sh /workspace/$probe_name >/dev/null 2>&1 & exec bash /workspace/$(basename "$payload_script")\""
+  else
+    payload="bash /workspace/$(basename "$payload_script")"
+  fi
 fi
 payload="${payload//__ROWS__/$rows}"
 payload="${payload//__COLS__/$cols}"
@@ -452,6 +456,45 @@ rm -f "$launch_cwd/$probe_name"
 if [ -n "$payload_script" ]; then
   cp "$payload_script" "$launch_cwd/$(basename "$payload_script")" \
     || die "cannot copy the payload script into $launch_cwd"
+  if [ "$schedstat" -eq 1 ]; then
+    # The generated payload carries the probe inline; a script payload has to be
+    # given it separately, or the arm reports `schedstat=missing` and every
+    # per-thread question goes unanswered (which is what happened to the concurrent
+    # and split-writers arms).
+    cat > "$launch_cwd/__probe.sh" <<'PROBE_SCRIPT'
+#!/bin/bash
+# The guest-side probe, standalone: used when the workload is a payload script (the
+# generated payload carries its own copy inline). Same fields: per-thread schedstat,
+# state, wchan, plus the guest's PSI/vmstat/zram - which is what separates CPU
+# starvation from reclaim from "the thread is running, just slowly".
+out="$1"
+: > "$out"
+t0=$(date +%s)
+while :; do
+  s=$(( $(date +%s) - t0 ))
+  for d in /proc/[0-9]*/task/[0-9]*; do
+    [ -r "$d/schedstat" ] || continue
+    c=$(tr -d '\n' < "$d/comm" 2>/dev/null)
+    case "$c" in
+      cang-*|session-pty*|init.krun|kworker*) ;;
+      *) continue ;;
+    esac
+    printf '%s\tpump\t%s:%s\t%s\t%s\t%s\n' "$s" "$c" "${d#/proc/}" \
+      "$(cat "$d/schedstat" 2>/dev/null)" \
+      "$(awk '{print $3}' "$d/stat" 2>/dev/null)" \
+      "$(cat "$d/wchan" 2>/dev/null)" >> "$out"
+  done
+  for r in cpu memory io; do
+    [ -r "/proc/pressure/$r" ] || continue
+    printf '%s\tpsi\t%s\t%s\n' "$s" "$r" "$(head -1 "/proc/pressure/$r" | tr ' ' '_')" >> "$out"
+  done
+  printf '%s\tvmstat\tguest\t%s\n' "$s" \
+    "$(awk '$1=="allocstall"||$1=="pgscan_direct"||$1=="pgscan_kswapd"||$1=="pswpout"||$1=="pgmajfault"{printf "%s=%s_", $1, $2}' /proc/vmstat 2>/dev/null)" >> "$out"
+  sleep 1
+done
+PROBE_SCRIPT
+    chmod +x "$launch_cwd/__probe.sh"
+  fi
 fi
 
 # Refuse before anything is spent: a launched boot creates a multi-GiB rootfs
