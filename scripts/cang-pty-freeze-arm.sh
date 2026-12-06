@@ -55,6 +55,7 @@ extra_args=()
 schedstat=0
 tui=0
 tui_mode=raw
+payload_script=""
 probe_name="schedstat.tsv"
 launch_cwd=""
 free_bytes_min=1610612736
@@ -93,6 +94,11 @@ Options:
                         tUI echoes and delivers a line at a time - test with the
                         other mode to see whether raw mode is the trigger or a
                         reader's existence is.
+  --payload-script FILE run FILE as the workload instead of a generated one (it
+                        is copied into the launch cwd and run as `bash
+                        /workspace/<name>`). A script file keeps the payload out
+                        of shell-quoting layers, which is the only sane way to
+                        run something like `tmux` with several panes.
   --tui interactive     run a TUI-shaped workload instead of the writer storm: a
                         full-screen app that puts the tty in raw mode, reads one
                         key and repaints, and repaints on an idle tick. This is
@@ -154,6 +160,7 @@ while [ $# -gt 0 ]; do
     --schedstat) [ "$2" = on ] && schedstat=1 || schedstat=0; shift 2 ;;
     --tui) [ "$2" = interactive ] && tui=1 || tui=0; shift 2 ;;
     --tui-mode) tui_mode="$2"; shift 2 ;;
+    --payload-script) payload_script="$2"; shift 2 ;;
     --probe-name) probe_name="$2"; shift 2 ;;
     --launch-cwd) launch_cwd="$2"; shift 2 ;;
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
@@ -339,6 +346,10 @@ else
 fi
 PAYLOAD
 )"
+if [ -n "$payload_script" ]; then
+  [ -f "$payload_script" ] || die "no payload script at $payload_script"
+  payload="bash /workspace/$(basename "$payload_script")"
+fi
 payload="${payload//__ROWS__/$rows}"
 payload="${payload//__COLS__/$cols}"
 payload="${payload//__APPS__/$apps}"
@@ -370,6 +381,15 @@ payload="${payload//__QUIET__/$quiet_seconds}"
 # A payload syntax error is a launch that boots, serves, and prints nothing - the
 # first multi-app run did exactly that and cost a boot. Check it here instead.
 printf '%s' "$payload" | bash -n || die "the storm payload does not parse"
+if [ -n "$payload_script" ]; then
+  # A script payload is a whole workload, so the structural rules that protect the
+  # generated storm (`only $repaint reaches the tty`, one marker per key) do not
+  # apply. What does still apply is disjointness: the script must not print probe
+  # letters, or every keystroke reading is polluted by its own output. That cannot
+  # be checked statically (its code is not its output), so the run warns instead
+  # when the lost ratio looks like a collision.
+  : # documented in --payload-script's help
+else
 # The check is about the bytes the storm *emits*, not the text of its code: the
 # probe's shell keywords are never printed, and testing the whole payload for the
 # probe alphabet fails on them for no reason. What reaches the tty is `$repaint`
@@ -387,6 +407,7 @@ storm_letters="$(printf '%s' "$storm_frame"$'\033[?1049h\033[2J' | grep -o "[${p
   || die "the storm payload must print only \$repaint to the tty"
 [ "$(printf '%s' "$payload" | grep -c 'printf .*>> \"\$out\"')" -ge 1 ] \
   || die "the probe's reports must be written to its file, never the tty"
+fi
 
 say "cang:       $cang_bin"
 say "guest-init: $guest_init"
@@ -420,6 +441,10 @@ stderr_log="$out_dir/launch.stderr.log"
 [ -n "$launch_cwd" ] || launch_cwd="$out_dir/ws"
 mkdir -p "$launch_cwd" || die "cannot create $launch_cwd"
 rm -f "$launch_cwd/$probe_name"
+if [ -n "$payload_script" ]; then
+  cp "$payload_script" "$launch_cwd/$(basename "$payload_script")" \
+    || die "cannot copy the payload script into $launch_cwd"
+fi
 
 # Refuse before anything is spent: a launched boot creates a multi-GiB rootfs
 # snapshot and starts a VM whose RAM is not free, so running out of room later
