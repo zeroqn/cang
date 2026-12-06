@@ -50,8 +50,10 @@ probe_ms=500
 probe_alphabet=ABCDEFGIKLMNOPQRSTUVWXYZ
 probe_sleep=0.3
 scx_arg=""
+extra_args=()
 schedstat=0
 tui=0
+tui_mode=raw
 probe_name="schedstat.tsv"
 launch_cwd=""
 free_bytes_min=1610612736
@@ -79,8 +81,16 @@ Options:
   --apps N              concurrent full-screen writers on the one tty (default 4)
   --burst-frames N      frames written back to back per burst (default 40)
   --quiet DURATION      quiet between bursts, e.g. 0.05 (default 0.05)
+  --launch-arg ARG      pass one more argument straight to `cang` (repeatable),
+                        e.g. `--launch-arg --pty=trace` to enable the host
+                        terminal trace in the launch cwd
   --scx on|off          pass `--scx` to the launch (default: the launch's own
                         default, which starts `scx_bpfland` in the guest)
+  --tui-mode raw|cooked  the reader's tty mode (default raw: `-icanon -echo min 1
+                        time 0`). `cooked` leaves the line discipline alone, so the
+                        tUI echoes and delivers a line at a time - test with the
+                        other mode to see whether raw mode is the trigger or a
+                        reader's existence is.
   --tui interactive     run a TUI-shaped workload instead of the writer storm: a
                         full-screen app that puts the tty in raw mode, reads one
                         key and repaints, and repaints on an idle tick. This is
@@ -129,8 +139,10 @@ while [ $# -gt 0 ]; do
     --burst-frames) burst_frames="$2"; shift 2 ;;
     --quiet) quiet_seconds="$2"; shift 2 ;;
     --scx) scx_arg="--scx=$2"; shift 2 ;;
+    --launch-arg) extra_args+=("$2"); shift 2 ;;
     --schedstat) [ "$2" = on ] && schedstat=1 || schedstat=0; shift 2 ;;
     --tui) [ "$2" = interactive ] && tui=1 || tui=0; shift 2 ;;
+    --tui-mode) tui_mode="$2"; shift 2 ;;
     --probe-name) probe_name="$2"; shift 2 ;;
     --launch-cwd) launch_cwd="$2"; shift 2 ;;
     --probe-ms) probe_ms="$2"; probe_sleep=$(printf '%d.%03d' $((probe_ms / 1000)) $((probe_ms % 1000))); shift 2 ;;
@@ -205,7 +217,10 @@ draw() {
   printf '\033[H%s\rKEYS %s FRAMES %s\r\033[J' "$repaint" "$seen" "$n"
 }
 tui() {
-  stty -icanon -echo min 1 time 0 2>/dev/null
+  # The mode is a knob because the *trigger* of the input defect is unknown: a
+  # cooked reader echoes and lines, a raw one does neither - and if the difference
+  # is the mode rather than "a reader exists at all", that is where the answer is.
+  stty __STTY__ 2>/dev/null
   printf '\033[?1049h\033[2J'
   seen=0
   n=0
@@ -257,8 +272,13 @@ probe() {
         cang-*|session-pty*|init.krun|kworker*) ;;
         *) continue ;;
       esac
-      printf '%s\tpump\t%s:%s\t%s\n' "$s" "$c" "${d#/proc/}" \
-        "$(cat "$d/schedstat" 2>/dev/null)" >> "$out"
+      # schedstat says runnable-vs-running; `state` and `wchan` say *where a parked
+      # thread is parked*, which is the only way to tell "the pump is waiting on the
+      # pty input queue" from "the bytes never arrived".
+      printf '%s\tpump\t%s:%s\t%s\t%s\t%s\n' "$s" "$c" "${d#/proc/}" \
+        "$(cat "$d/schedstat" 2>/dev/null)" \
+        "$(awk '{print $3}' "$d/stat" 2>/dev/null)" \
+        "$(cat "$d/wchan" 2>/dev/null)" >> "$out"
     done
     # `writers` holds "pid:label" - pid FIRST, because `${spec%%:*}` takes the
     # head, and reading /proc/1/schedstat for every writer was what the first
@@ -314,6 +334,11 @@ payload="${payload//__APPS__/$apps}"
 # session where the TUI block existed silently ran the TUI instead (frame counts
 # fell to ~2 KB and the run read 19 KB/s; five boots were spent before it was
 # noticed).
+if [ "$tui_mode" = cooked ]; then
+  payload="${payload//__STTY__/}"
+else
+  payload="${payload//__STTY__/-icanon -echo min 1 time 0}"
+fi
 payload="${payload//__TUI__/$([ "$tui" -eq 1 ] && echo yes || echo no)}"
 payload="${payload//__PROBE_FILE__/$probe_name}"
 # `&` in a `${var//pattern/replacement}` expansion means "the matched text" (as in
@@ -358,6 +383,7 @@ say "probes:     one keystroke round trip every ${probe_ms}ms (host clock, both 
 
 launch=("$cang_bin" --root --preserve-debug --log-level debug)
 [ -n "$scx_arg" ] && launch+=("$scx_arg")
+for a in "${extra_args[@]}"; do launch+=("$a"); done
 launch+=(--guest-init "$guest_init" -- bash -lc "$payload")
 if [ "$dry_run" -eq 1 ]; then
   printf 'launch:  %q ' "${launch[@]}"; echo

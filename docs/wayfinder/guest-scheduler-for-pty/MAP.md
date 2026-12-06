@@ -125,6 +125,15 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
 
+- [08 Which hop holds a raw-mode reader's keys?](tickets/08-input-lane-latency-for-a-raw-mode-reader.md)
+  — closed 2026-12-06, [note 06](notes/06-input-lane-premise-refuted.md). **Refuted by
+  its own evidence**: `--pty=trace` shows 100 input frames arriving at the guest's
+  exact probe cadence, the payload gets 25/25 keys on a host pty and *is* the
+  terminal's foreground process group in the guest, and the stream carries 269
+  echo markers for 107 keys - so the "90 % lost, p50 2.3 s" was a one-to-one matcher
+  reading a one-to-many marker protocol. Nothing implicates the scheduler, and the
+  map is left with **no measured PTY-path defect**; the missing piece is a lock-step
+  round-trip probe, not a transport change.
 - [07 Does a real TUI freeze?](tickets/07-tui-shaped-freeze-hunt.md) — closed
   2026-12-05 (keystroke numbers **withdrawn** 2026-12-06, see
   [note 05](notes/05-input-lane-latency.md); the no-freeze result and byte rates
@@ -207,6 +216,25 @@ failure." "Reached" means a live arm, never a green `cargo test`.
   campaign cannot separate the arms, the whole "bpfland costs throughput" premise
   - the reason this map exists - is noise, and [06](tickets/06-ship-decision.md)
   should say so rather than ship a change for it.
+
+## What this map found, and what it cost
+
+Four of six tickets closed on **negative or refuting** results, and that is the
+map's honest content:
+
+- the scheduler is not the freeze's cause (p≈0.5, then 0/12 with it off) and
+  is not implicated in the input path;
+- bpfland costs ~3 % throughput in a matched pair, not 15 %, and buys cheaper
+  forwarding per byte (19.7 vs 18.8 MB per pump-CPU-second);
+- no hop on the PTY path is runnable-starved (pump 0.3 %, writers 0.1 %);
+- the raw-mode input "loss" was an instrument defect.
+
+The **cost** is the part worth carrying forward: of ~35 boots, **11 were void**
+because of defects in the arm itself, and four of those defects each produced a
+*plausible* wrong headline (a `$`-is-truthy marker, a payload that re-emitted
+probe letters, a probe that never started in TUI mode, and a one-to-many echo
+protocol matched one-to-one). For an effort whose subject is measurement of a
+latency path, the instrument deserved more scrutiny than the hypothesis.
 
 ## Out of scope
 
