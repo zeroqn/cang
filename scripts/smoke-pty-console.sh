@@ -159,6 +159,38 @@ reattach_command='echo PTY-REATTACH-$((6 * 7 + 13))-OK'
 reattach_marker="PTY-REATTACH-55-OK"
 
 say "booting a long-lived payload and detaching it with ctrl-\\ ctrl-\\"
+# Watch the state through the whole arm instead of reading it once at the end. The
+# single read this replaces could not tell the two ways this fails apart: a task that
+# had not registered yet, and a task that was alive after the detach and died later.
+# It also keeps the *worker's* log, which a teardown removes along with the task
+# directory - the only record of why the worker left.
+detach_state="$detach_dir/state.tsv"
+: > "$detach_state"
+(
+  started=$(date +%s%N)
+  live_dir=""
+  while [ ! -f "$detach_dir/state.stop" ]; do
+    t=$(( ($(date +%s%N) - started) / 1000000 ))
+    row="$("$cang_bin" ps 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk 'NR > 1' | tail -1)"
+    if [ -z "$live_dir" ]; then
+      # The launch names its task directory in its own log, so this needs no
+      # knowledge of the host's state root.
+      live_dir="$(sed 's/\x1b\[[0-9;]*m//g' "$detach_dir/launch.stdout.log" 2>/dev/null \
+        | grep -o 'task_dir=[^ ]*' | head -1 | cut -d= -f2-)"
+    fi
+    if [ -n "$live_dir" ] && [ -d "$live_dir" ]; then
+      mkdir -p "$detach_dir/live"
+      cp "$live_dir/helper.stderr.log" "$detach_dir/live/helper.stderr.log" 2>/dev/null
+      for s in "$live_dir/rootfs-btrfs-snapshot/status/pty-port.status" \
+               "$live_dir/prepared-root/status/pty-port.status"; do
+        [ -f "$s" ] && cp "$s" "$detach_dir/live/pty-port.status" 2>/dev/null
+      done
+    fi
+    printf '%s\t%s\n' "$t" "${row:-<none>}" >> "$detach_state"
+    sleep 0.25
+  done
+) &
+state_watcher=$!
 (
   waited=0
   while ! grep -aq "$detach_marker" "$detach_dir/launch.stdout.log" 2>/dev/null; do
@@ -175,7 +207,12 @@ say "booting a long-lived payload and detaching it with ctrl-\\ ctrl-\\"
   "$cang_bin --root --preserve-debug --log-level debug --guest-init $guest_init -- bash -lc 'echo $detach_marker; exec bash -l'" \
   "$detach_dir/launch.typescript.log" > "$detach_dir/launch.stdout.log" 2> "$detach_dir/launch.stderr.log"
 detach_status=$?
+: > "$detach_dir/state.stop"
+kill "$state_watcher" 2>/dev/null
+wait "$state_watcher" 2>/dev/null
 echo "detach_launch_exit=$detach_status" >> "$out_dir/report.txt"
+echo "--- task state through the arm (ms, cang ps row; every poll)" >> "$out_dir/report.txt"
+cat "$detach_state" >> "$out_dir/report.txt"
 
 detached_task=""
 for log in "$detach_dir/launch.stdout.log" "$detach_dir/launch.stderr.log"; do
@@ -197,15 +234,44 @@ grep -aq "$detach_marker" "$detach_dir/launch.stdout.log" \
 
 task_running=0
 task_row=""
+task_detail="no task id in the launch log"
 if [ -n "$detached_task" ]; then
-  task_row="$("$cang_bin" ps 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -F "$detached_task" | head -1)"
-  case "$task_row" in
-    *running*) task_running=1 ;;
+  # Score from the watched state, not from one read: "never registered" and "alive
+  # after the detach, then gone" are different defects, and a single read names
+  # neither. Two subtleties this check has already been wrong about:
+  #   * `cang ps` truncates the task-id column, so matching the whole id finds
+  #     nothing even while the task is listed - match a long prefix of it;
+  #   * a task that is alive when the arm ends can still die afterwards, which is
+  #     not this arm's subject; the last row is what the arm observed.
+  task_key="${detached_task:0:24}"
+  seen_running_ms="$(awk -F'\t' -v id="$task_key" 'index($2, id) && $2 ~ /running/ {print $1; exit}' "$detach_state")"
+  last_running_ms="$(awk -F'\t' -v id="$task_key" 'index($2, id) && $2 ~ /running/ {t = $1} END {if (t != "") print t}' "$detach_state")"
+  final_line="$(tail -1 "$detach_state" 2>/dev/null)"
+  final_ms="$(printf '%s' "$final_line" | cut -f1)"
+  case "$final_line" in
+    *"$task_key"*running*) task_running=1; task_row="$final_line" ;;
   esac
+  if [ "$task_running" -eq 1 ]; then
+    task_detail="observed running from +${seen_running_ms}ms to +${final_ms}ms"
+  elif [ -n "$last_running_ms" ]; then
+    task_detail="died after the detach: running at +${last_running_ms}ms, gone by +${final_ms}ms"
+  else
+    task_detail="never registered as running in ${final_ms}ms of watching"
+  fi
+  if [ "$task_running" -eq 0 ]; then
+    echo "--- the table the check read" >> "$out_dir/report.txt"
+    "$cang_bin" ps 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -3 >> "$out_dir/report.txt"
+  fi
+  if [ "$task_running" -eq 0 ] && [ -f "$detach_dir/live/helper.stderr.log" ]; then
+    {
+      echo "--- the detached task's worker log, last lines (kept while the task dir lived)"
+      sed 's/\x1b\[[0-9;]*m//g' "$detach_dir/live/helper.stderr.log" 2>/dev/null | tail -6
+    } >> "$out_dir/report.txt"
+  fi
 fi
 [ "$task_running" -eq 1 ] \
-  && score "the detached task kept running" 1 "$task_row" \
-  || score "the detached task kept running" 0 "${task_row:-no running row for ${detached_task:-<unrecorded>}}"
+  && score "the detached task kept running" 1 "$task_detail" \
+  || score "the detached task kept running" 0 "$task_detail"
 
 if [ "$task_running" -eq 1 ]; then
   say "re-attaching to $detached_task"

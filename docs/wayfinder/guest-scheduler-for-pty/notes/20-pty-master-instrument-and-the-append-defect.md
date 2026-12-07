@@ -81,28 +81,41 @@ mode, so nothing answers a typed byte (measured: 0-1 answered out of ~190 on bot
 builds, with and without a host-side line-discipline echo). Keystroke scoring is the
 `--tui interactive` arm with `--probe-mode ids`, where the payload paints the marker.
 
-## The smoke's detach check is broken on this host, for HEAD too
+## Correction: the smoke's detach check was broken, not the transport
 
-`scripts/smoke-pty-console.sh` scores five transport facts and then a detach/reattach
-lifecycle. On this host the transport half passes on every build (launch, port output,
-`state=ready` with the pump's counters, the relay socket handed to the caller, the relay
-thread), while **"the detached task kept running" fails** - the task directory is gone
-within seconds of the client leaving.
+An earlier version of this note said `scripts/smoke-pty-console.sh`'s detach check
+failed "on this host, for HEAD too" and blamed host memory pressure. **That was wrong,
+and the check was.** The task never died.
 
-That is not this change: the same check fails on the HEAD build built from a clean
-checkout (`smoke-head` passed once, then HEAD failed twice - 13 GiB and 4 GiB guest RAM
-alike), and a hand-driven detachment keeps the task in `cang ps` for the few seconds the
-probe watches. The worker's log ends mid-balloon (`memory_reclaim … freed_kib=0`), so
-the best available reading is host memory pressure killing the detached VM on a 16 GiB
-host, not a transport defect - but it was not diagnosed, and **no claim about a
-regression here should be believed until the check is made reliable**. A poller that
-watches the state instead of reading it once is what showed this (the check's single
-read after `script` returns is too early in some runs and too late in none).
+The check read the state **once**, immediately after `script` returned, and matched the
+task id with `grep -F`. Two defects in that:
 
-Bisecting this change against the smoke's failure was itself a lesson: variants that
-reverted one half at a time all "failed", because the check was failing for the
-environmental reason above. The HEAD control is what stopped a correct change from being
-reverted to satisfy a flaky gate.
+- **`cang ps` truncates its task-id column** with `…`, so matching the whole id finds
+  nothing while the task is listed two lines above it. Every failing run's saved table
+  shows the task as `running`.
+- **One read at one instant** cannot tell "not registered yet" from "died later": the
+  watcher that replaced it recorded the task `running` in 25 of 27 polls, from `+632ms`
+  to `+10.8s`, on the HEAD build as well as this one.
+
+Rewritten as a scored arm: a 250 ms watcher records `(t_ms, cang ps row)` for the whole
+arm and keeps a live copy of the *worker's* log (a teardown deletes the directory that
+log lives in), and the score comes from that state -
+
+- PASS when the task is observed `running` and the last row still says so, quoting the
+  observed window;
+- FAIL `never registered as running in N ms of watching`, or FAIL
+  `died after the detach: running at +Ams, gone by +Bms`, each dumping the table the
+  check read and, if the task was seen, the worker's last lines.
+
+Live, both builds: **14 of 14 checks pass**, mine and HEAD,
+`observed running from +632ms to +10480ms` (HEAD) and `+654ms to +10243ms` (this build),
+with the full reattach passing on both - a command run in the re-attached session, the
+detached screen repainted into it, a clean second detach, and `cang kill` reaping it.
+
+Bisecting this change against the old check was itself a lesson: variants that reverted
+one half at a time all "failed", because they were measuring the instrument. What stopped
+a correct change from being reverted was running the HEAD control; what explained the
+"failure" was reading the state file the check's own watcher had written.
 
 ## The defect this work found
 
