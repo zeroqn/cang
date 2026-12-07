@@ -48,6 +48,12 @@ arm_after=15
 capture_keep=$((4 * 1024 * 1024))
 apps=4
 burst_frames=40
+# Zero means no burst: the 20 KB wedge row only runs when the arm is asked for it.
+wedge_burst=0
+# What "the pump still forwards output" means numerically: a storm of this shape
+# forwards thousands of frames in two seconds, a wedged pump forwards none, and a
+# payload that stopped forwards a handful.
+wedge_tail_frames=100
 quiet_seconds=0.05
 probe_ms=500
 
@@ -201,6 +207,7 @@ while [ $# -gt 0 ]; do
     --arm-after) arm_after="$2"; shift 2 ;;
     --min-free-bytes) free_bytes_min="$2"; shift 2 ;;
     --capture-keep) capture_keep="$2"; shift 2 ;;
+    --wedge-burst) wedge_burst="$2"; shift 2 ;;
     --control) control=1; shift ;;
     --keep-task) keep_task=1; shift ;;
     --rows) rows="$2"; shift 2 ;;
@@ -623,6 +630,12 @@ if [ "$control" -eq 1 ]; then
 else
   run_command=("${launch[@]}")
 fi
+tap_burst=()
+[ "$wedge_burst" -gt 0 ] && tap_burst=(--burst "$wedge_burst" --burst-after-ms 3000)
+if [ "$wedge_burst" -gt 0 ]; then
+  say "wedge:      a ${wedge_burst}-byte stdin burst at +3 s, scored on output after it"
+fi
+
 if [ "$dry_run" -eq 1 ]; then
   # `printf 'fmt' a b c` repeats the format per argument, which made the old
   # one-liners read `launch:  cang launch:  --root ...` - keep the label once.
@@ -734,6 +747,7 @@ mkfifo "$out_dir/probes.fifo" || die "cannot create the probe fifo"
     --class "$tap_class" --width "$probe_width" "${tap_echo[@]}" \
     --fifo "$out_dir/probes.fifo" \
     --capture-keep "$capture_keep" --timeout "$((seconds + 60))" \
+    "${tap_burst[@]}" \
     -- "${run_command[@]}"
 ) > "$stdout_log" 2> "$stderr_log" &
 launch_pid=$!
@@ -1033,6 +1047,37 @@ if [ "$control" -eq 0 ]; then
     scored "pump status advances" 1 "pump=$pump_state frames=$pump_frames bytes=${pump_bytes:-?} age_ms=${pump_age:-?}"
   else
     scored "pump status advances" 0 "pump=${pump_state:-<missing>} frames=${pump_frames:-<none>}"
+  fi
+  # The 20 KB wedge, as two facts. The host handed the whole burst to the pty, and
+  # the pump's own frame counter kept advancing afterwards: a pump parked in a write
+  # to a tty the payload does not read freezes `frames` while the host's own byte
+  # count would still look quiet-but-alive, so the pump's counter is what names it.
+  if [ "$wedge_burst" -gt 0 ]; then
+    bw=$(awk -F= '$1=="burst_written"{print $2+0}' "$tap_count" 2>/dev/null); bw=${bw:-0}
+    bms=$(awk -F= '$1=="burst_ms"{print $2+0}' "$tap_count" 2>/dev/null); bms=${bms:-0}
+    # How much the pump forwarded in the last two seconds of sampling. A wedged pump
+    # forwards nothing, and a payload that stopped forwards a handful of stragglers;
+    # a storm of this shape forwards thousands, so a floor - not mere growth - is what
+    # separates them. (Growth alone passed a control whose payload had already
+    # stalled: six late frames counted as "advancing".)
+    tail_grown=$(awk -F'\t' '
+      NR > 1 && $1 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ { n++; t[n] = $1 + 0; f[n] = $4 + 0 }
+      END {
+        if (n < 2) { print 0; exit }
+        last_t = t[n]
+        base = 0
+        for (i = n; i >= 1; i--) { if (t[i] <= last_t - 2000) { base = f[i]; break } }
+        if (base == 0) { print 0; exit }
+        print f[n] - base
+      }' "$samples" 2>/dev/null)
+    tail_grown=${tail_grown:-0}
+    if [ "$bw" -ge "$wedge_burst" ] && [ "$tail_grown" -ge "$wedge_tail_frames" ]; then
+      scored "survived a ${wedge_burst} byte stdin burst" 1 \
+        "written=$bw in ${bms}ms frames_grown_last_2s=$tail_grown (floor $wedge_tail_frames)"
+    else
+      scored "survived a ${wedge_burst} byte stdin burst" 0 \
+        "written=$bw of $wedge_burst in ${bms}ms frames_grown_last_2s=$tail_grown (floor $wedge_tail_frames)"
+    fi
   fi
 fi
 # Keystroke round trips, host clock at both ends. A TUI session dies in the

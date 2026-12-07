@@ -391,3 +391,34 @@ p95 of 4.4-4.5 s, on **both** builds, at both 100 ms and 200 ms probe rates. Tha
 same host-state flake already recorded, and it hits both arms identically, so it bounds
 nothing here and proves nothing either.
 
+## The wedge, live: a 60 KiB stdin burst against a payload that reads none of it
+
+The row from the previous entry ("unit-level only") now has an arm. `--wedge-burst N` makes
+the tap write N bytes into the master once, three seconds in, in chunks that resume on
+`EAGAIN`; the bytes travel the real lane (master -> launch's stdin -> the session's input
+path), the launch keeps draining so the tap never blocks, and the payload - a storm, which
+never reads stdin - takes none of it. Three runs of 30 s, 6 writers:
+
+| run | burst written | time to hand it over | frames grown in the last 2 s | verdict |
+|---|---|---|---|---|
+| direct build | 61 440 | **240 ms** | 5 685 | PASS |
+| threaded-only build | 61 440 | **1 003 ms** | 10 562 | PASS |
+| control: payload stalls after one screen | 61 440 | 5 233 ms | **6** | **FAIL** (as designed) |
+
+- **No wedge on either build**, which is the expected result - both have the input thread as
+  the fallback - and now it is an observation rather than an inference.
+- **The direct lane absorbs the same burst four times faster** (240 ms against 1 003 ms;
+  228 ms in an earlier run). The host's writes into the pty stall exactly as long as the
+  session's input path takes to accept them, so this is a second, independent effect of
+  moving the write: burst intake latency, not just per-keystroke latency.
+- **The row can fail, and proving that took a correction.** The first version asked whether
+  `frames` *grew* in the last two seconds, and the control - a payload that had already
+  stopped - passed it with six late frames. It now requires a floor (100 frames in two
+  seconds) and reports the number it saw: 5 685 and 10 562 for the storms, 6 for the
+  control. The control is `scripts/pty-wedge-stall-payload.sh`, kept for that reason.
+
+What this does *not* show: it cannot reproduce the original intermittent 1-in-3 hang at
+20 KB, because that build had no input thread to fall back on and no longer exists; and
+"output kept flowing" is the observable signature of a pump that did not park, not proof
+that no syscall on that thread ever blocked.
+

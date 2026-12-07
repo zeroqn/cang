@@ -29,7 +29,7 @@
 #
 # Usage:
 #   pty-master.pl --dir DIR [--rows N --cols N] [--class REGEX --width N
-#                 [--echo]]
+#                 [--echo]] [--burst BYTES --burst-after-ms N]
 #                 --fifo PATH] [--capture-keep BYTES] [--timeout SECONDS]
 #                 [--label NAME] -- COMMAND [ARG...]
 #
@@ -83,6 +83,8 @@ while (@ARGV) {
     elsif ($a eq '--timeout')         { $opt{timeout} = int(shift @ARGV) }
     elsif ($a eq '--no-strip-marker') { $opt{strip_marker} = 0 }
     elsif ($a eq '--echo')            { $opt{echo} = 1 }
+    elsif ($a eq '--burst')           { $opt{burst} = int(shift @ARGV) }
+    elsif ($a eq '--burst-after-ms')  { $opt{burst_after_ms} = int(shift @ARGV) }
     else { die "pty-master.pl: unknown option '$a'\n" }
 }
 @cmd = @ARGV;
@@ -220,6 +222,14 @@ my $stopping = 0;
 my $done     = 0;
 my $started  = time();
 my $last_publish = 0;
+# The stdin burst's own state: what was asked for, what the pty took, and when the
+# whole of it was accepted.
+my @burst;
+my $burst_requested = 0;
+my $burst_written   = 0;
+my $burst_at;
+my $burst_ms;
+my $burst_fired = 0;
 
 $SIG{TERM} = sub { $stopping = 1 };
 $SIG{INT}  = sub { $stopping = 1 };
@@ -234,6 +244,11 @@ sub decode_status {
 sub publish_count {
     my %f = (bytes => $bytes, probes => $probes, echoes => $echoes,
              rows => $opt{rows}, cols => $opt{cols}, pty => $slave_num);
+    if ($burst_requested) {
+        $f{burst_bytes} = $burst_requested;
+        $f{burst_written} = $burst_written;
+        $f{burst_ms} = $burst_ms if defined $burst_ms;
+    }
     $f{launch_exit} = $launch_exit if defined $launch_exit;
     my $tmp = "$opt{dir}/tap.count.tmp";
     open(my $fh, '>', $tmp) or return;
@@ -306,6 +321,32 @@ sub flush_outgoing {
         }
         shift @outgoing;
     }
+}
+
+# A stdin burst: --burst BYTES written into the master once, after the launch has
+# produced output. This is the 20 KB repro's shape without a second harness - the
+# bytes travel the real lane (master -> launch's stdin -> the session's input path),
+# the launch keeps draining its stdin so the tap never blocks, and the payload is
+# free not to read any of it. The arm then scores whether the session still forwards
+# output after the burst, which is the wedge's signature.
+sub flush_burst {
+    while (@burst) {
+        my $n = syswrite($master, $burst[0]);
+        if (!defined $n) {
+            return if $!{EAGAIN};
+            @burst = ();
+            return;
+        }
+        $burst_written += $n;
+        if ($n < length $burst[0]) {
+            $burst[0] = substr($burst[0], $n);
+            return;
+        }
+        shift @burst;
+    }
+    # The whole burst is in the pty's queue: stamp how long that took, which is what
+    # the input lane's backpressure costs the host.
+    $burst_ms = $now_ms->() - $burst_at if defined $burst_at && !defined $burst_ms;
 }
 
 sub read_probe_lane {
@@ -389,6 +430,23 @@ while (!$done) {
             read_probe_lane();
         }
     }
+    # Fire the burst once the session is demonstrably serving: output has arrived and
+    # the wait since the tap started has passed. Chunked, so a partly-accepted burst
+    # is resumable exactly like a probe.
+    if (defined $opt{burst} && !$burst_fired && $bytes > 0
+        && time() - $started >= ($opt{burst_after_ms} // 3000) / 1000) {
+        $burst_fired = 1;
+        $burst_requested = $opt{burst};
+        $burst_at = $now_ms->();
+        my $left = $opt{burst};
+        while ($left > 0) {
+            my $chunk = $left > 4096 ? 4096 : $left;
+            push @burst, ('x' x $chunk);
+            $left -= $chunk;
+        }
+        flush_burst();
+    }
+    flush_burst() if @burst;
     flush_outgoing() if @outgoing;
     publish_count() if time() - $last_publish >= 0.25;
 }
