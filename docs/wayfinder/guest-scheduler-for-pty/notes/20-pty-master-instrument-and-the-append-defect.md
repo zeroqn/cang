@@ -297,3 +297,33 @@ Two corrections recorded rather than glossed:
   reader's recycling is therefore a mechanism plus its test, not a number; the normalizer's
   saving is the number.
 
+## The screen model's history, and the size of the parse under a real load
+
+Two candidates from the same list, priced:
+
+**Screen-model scrollback (2 000 rows) is pure memory, and I had the mechanism wrong.**
+The hypothesis was that a full-screen repaint scrolls once per line of every frame, and each
+scroll copies a row into the history ring. Refuted by the crate's own code: `Grid::scroll_up`
+does `scrollback.push_back(removed)` / `pop_front()` on a `VecDeque<Row>`, i.e. it moves row
+*pointers*. Measured, three paired 60 s storms (history 2 000 vs 0): parse per forwarded MB
+21.5 / 22.6 / 21.3 against 23.1 / 22.0 / 23.4 - no change, and nominally the *worse* way for
+the no-history build, which is noise. So the only win is memory: `Cell` is a 22-byte content
+array plus length and attributes (>= 24 B), and the model retained 2 000 rows x cols of them -
+~5.5 MiB at 120 columns, ~3.8 MiB at 80 - for state nothing reads, since `snapshot()` renders
+the visible screen, cursor, attributes and input mode only. Kept as a simplification with no
+speed claim, pinned by a test that history never reaches the repaint panel.
+
+**Two more allocation candidates, rejected with their sizes**: the pump's host-input frames
+(`Frame::Data(Vec<u8>)` per keystroke) are ~1/s in the interactive arm and absent in a storm,
+so they are not on the hot path; and `PortTransport`'s queue grows by amortized doubling to a
+1 MiB bound, i.e. a handful of reallocations once per session against 500 MB forwarded.
+
+**The parse is not an interactive cost at all.** The same profile on `--tui interactive
+--probe-mode ids` over 40 s: 969 KB forwarded, 445 frames, parser **31 ms total**, normalizer
+3.0 ms, frame writes 48.8 ms, and `screen_drops=0` - the parser is **0.08 %** of the session.
+Per MB it is denser than the storm's (32 vs 21.5 ms/MB, escape traffic), but there is a
+thousandth of the traffic. The "40 % of pump CPU" figure is the storm's shape - a payload
+repainting 40 x 120 cells ~1 850 times a second - not the path's, and it is why moving the
+parser to its own thread bought nothing measurable. No parse lever is worth pulling for
+interactive latency; the keystroke path is where the milliseconds are.
+

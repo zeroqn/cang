@@ -419,6 +419,22 @@ mod tests {
         model.shutdown();
     }
 
+    /// The model's history never reaches a repaint, which is why the session keeps none:
+    /// the panel is the visible screen, so 2 000 rows of it were memory and a row copy
+    /// per scroll, and nothing more.
+    #[test]
+    fn history_does_not_reach_the_repaint_panel() {
+        let mut without = ScreenModel::inline(3, 8, 0);
+        let mut with = ScreenModel::inline(3, 8, 100);
+        for model in [&mut without, &mut with] {
+            model.record(b"one\r\ntwo\r\nthree\r\nfour");
+        }
+        assert_eq!(snapshot_bytes(&mut without), snapshot_bytes(&mut with));
+        let contents = snapshot_bytes(&mut without);
+        assert!(!contents.contains("one"), "scrolled off: {contents:?}");
+        assert!(contents.ends_with("four"), "{contents:?}");
+    }
+
     #[test]
     fn a_snapshot_after_shutdown_is_not_invented() {
         let mut model = ScreenModel::spawned(4, 20, 10);

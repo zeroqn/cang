@@ -50,7 +50,15 @@ const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
 const DEFAULT_TERMINAL_COLS: u16 = 80;
 const MIN_TERMINAL_STATE_ROWS: u16 = 2;
-const TERMINAL_SCROLLBACK_ROWS: usize = 2_000;
+/// How many rows of history the screen model keeps above the visible screen.
+///
+/// Zero, because nothing reads them: the model exists to repaint a client that attaches
+/// later, and that panel is the visible screen, the cursor, the attributes and the input
+/// mode (`ScreenModel::snapshot`). History is the *client's* to keep - it already holds
+/// every byte it was sent - so 2 000 rows here bought nothing and cost two things on the
+/// parse path: 2 000 x cols cells of guest memory, and a row copied into the ring on every
+/// scroll, which a full-screen repaint does once per line of every frame.
+const TERMINAL_SCROLLBACK_ROWS: usize = 0;
 const PTY_RAW_PASSTHROUGH_ENV: &str = "CANG_PTY_RAW_PASSTHROUGH";
 const LAUNCHER_TERMINFO_ENV: &str = "CANG_LAUNCHER_TERMINFO";
 const GUEST_DEBUG_ENV: &str = "CANG_GUEST_DEBUG";
