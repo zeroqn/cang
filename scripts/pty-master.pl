@@ -29,6 +29,7 @@
 #
 # Usage:
 #   pty-master.pl --dir DIR [--rows N --cols N] [--class REGEX --width N
+#                 [--echo]]
 #                 --fifo PATH] [--capture-keep BYTES] [--timeout SECONDS]
 #                 [--label NAME] -- COMMAND [ARG...]
 #
@@ -64,6 +65,7 @@ my %opt = (
     carry        => 8,
     fifo         => undef,
     capture_keep => 4 * 1024 * 1024,
+    echo         => 0,
     timeout      => 0,
 );
 my @cmd;
@@ -80,6 +82,7 @@ while (@ARGV) {
     elsif ($a eq '--capture-keep')    { $opt{capture_keep} = int(shift @ARGV) }
     elsif ($a eq '--timeout')         { $opt{timeout} = int(shift @ARGV) }
     elsif ($a eq '--no-strip-marker') { $opt{strip_marker} = 0 }
+    elsif ($a eq '--echo')            { $opt{echo} = 1 }
     else { die "pty-master.pl: unknown option '$a'\n" }
 }
 @cmd = @ARGV;
@@ -136,7 +139,12 @@ sub open_pty {
     $cflag |= 0x30;                                           # CS8
     $cflag |= 0x80;                                           # CREAD
     substr($tio, 8, 4)  = pack('V', $cflag);                  # c_cflag
-    substr($tio, 12, 4) = pack('V', 0);                       # c_lflag (no ECHO/ICANON)
+    # `--echo` turns the line discipline's own echo back on, and that is the answer
+    # source for the letter-mode probe: a byte typed into a raw pty is never written
+    # back, so with every writer busy and no reader there is nothing to stamp the
+    # arrival. Leave it off for `ids` mode, where the payload paints the marker
+    # itself and an echo would add a second, host-local answer.
+    substr($tio, 12, 4) = pack('V', $opt{echo} ? 0x8 : 0);    # c_lflag
     die "pty-master.pl: TCSETS failed\n" if ioctl($slave, TCSETS, $tio) == -1;
     my $winsz = pack('S4', $rows, $cols, 0, 0);
     die "pty-master.pl: TIOCSWINSZ failed\n"

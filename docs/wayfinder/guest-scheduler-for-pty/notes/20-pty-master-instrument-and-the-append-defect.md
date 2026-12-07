@@ -44,12 +44,65 @@ filter, not to "a payload writing into a busy pty" - which is what makes `--cont
 worth running beside any cang run. The 58 ms p95 in letter mode is the payload's own
 repaint tick (it sleeps 50 ms between draws), not the instrument.
 
-## What this does not establish
+## Live runs: the arm on a real guest, this build against the one before it
 
-No guest, no cang, no port, no pump. There is still **no trustworthy cang interactive
-number**: the first one needs a boot of `--control` *and* a boot of the storm and the
-`--tui interactive` arm on the same build, with the difference between them read as the
-path's cost.
+Four boots, one host, 60 s each, every run reclaiming its own task directory. HEAD here
+is `d81119e0` built from a clean checkout (`cang-0.30.0` / `cang-static-…-0.30.0`), so
+the comparison is the change and nothing else.
+
+| arm | host bytes / 60 s | pump bytes | ratio | frames | keystroke p50 / p95 | lost |
+|---|---|---|---|---|---|---|
+| storm, 6 writers, this build | 779.1 MB | 747.1 MB | 1.04 | 280 757 | not scored (see below) | - |
+| storm, 6 writers, HEAD | 824.8 MB | 785.6 MB | 1.04 | 307 290 | not scored | - |
+| `--tui interactive`, this build | 1.436 MB | 1.389 MB | 1.03 | 938 | **2 ms / 7 ms** | 0 of 255 |
+| `--tui interactive`, HEAD | 1.441 MB | 1.379 MB | 1.04 | 999 | **2 ms / 3 ms** | 0 of 249 |
+
+Readings that hold:
+
+- **The stream is intact** in every run: host bytes and the pump's own `bytes` agree to
+  3-4 % (framing overhead), which is the property the cursor and the write changes had
+  to preserve, measured end to end through a live guest.
+- **No stall**, and zero lost keystrokes in the TUI arm on both builds.
+- **Interactive latency is 2 ms p50** with a repainting payload - the first cang number
+  in this corpus that is not the harness. It is also the number note 19 could not
+  produce: the control (`--control`, no cang) is 0-1 ms p50, so the path costs about a
+  millisecond at the median and the instrument is no longer the floor.
+- **Burst throughput is noise**: this build 779-784 MB/60 s over two runs, HEAD
+  675-825 MB/60 s over two. A 6-writer storm on a 28-core host never starves the
+  writers or the pump, so the rate is the payload's, not the path's - the per-frame
+  costs this change removes (a syscall per small frame, a payload copy, a memmove per
+  32 KiB) do not move a byte rate that is not the bottleneck. What would move is pump
+  CPU per byte ([note 03](03-transport-or-payload-attribution.md)'s 19.7 vs 18.8 MB per
+  pump-CPU-second), and this arm does not measure it.
+
+A storm cannot score keystrokes, and the arm now says so instead of failing the lane:
+the generated writers never read stdin and the payload puts the guest's pty in raw
+mode, so nothing answers a typed byte (measured: 0-1 answered out of ~190 on both
+builds, with and without a host-side line-discipline echo). Keystroke scoring is the
+`--tui interactive` arm with `--probe-mode ids`, where the payload paints the marker.
+
+## The smoke's detach check is broken on this host, for HEAD too
+
+`scripts/smoke-pty-console.sh` scores five transport facts and then a detach/reattach
+lifecycle. On this host the transport half passes on every build (launch, port output,
+`state=ready` with the pump's counters, the relay socket handed to the caller, the relay
+thread), while **"the detached task kept running" fails** - the task directory is gone
+within seconds of the client leaving.
+
+That is not this change: the same check fails on the HEAD build built from a clean
+checkout (`smoke-head` passed once, then HEAD failed twice - 13 GiB and 4 GiB guest RAM
+alike), and a hand-driven detachment keeps the task in `cang ps` for the few seconds the
+probe watches. The worker's log ends mid-balloon (`memory_reclaim … freed_kib=0`), so
+the best available reading is host memory pressure killing the detached VM on a 16 GiB
+host, not a transport defect - but it was not diagnosed, and **no claim about a
+regression here should be believed until the check is made reliable**. A poller that
+watches the state instead of reading it once is what showed this (the check's single
+read after `script` returns is too early in some runs and too late in none).
+
+Bisecting this change against the smoke's failure was itself a lesson: variants that
+reverted one half at a time all "failed", because the check was failing for the
+environmental reason above. The HEAD control is what stopped a correct change from being
+reverted to satisfy a flaky gate.
 
 ## The defect this work found
 
@@ -86,7 +139,8 @@ pre-fix code (verified by restoring it) and pass after.
   keystroke waited an extra round for a writability report about bytes it had already
   produced.
 
-None of these has a guest number yet. `write_frame`'s saving is a syscall count (a
-host-only test counts the writes); the relay's is one loop iteration, which no VM-free
-test can time; the queue's is a memmove volume only a burst produces. They are
-candidates for the boot above, not results.
+What the live runs above say about them: the stream survives (byte agreement), and the
+interactive median is 2 ms against a 0-1 ms no-cang floor. Their *size* is not measured -
+`write_frame`'s saving is a syscall count (a host-only test counts the writes), the
+relay's is one loop iteration no VM-free test can time, and the queue's is a memmove
+volume that only shows as pump CPU per byte, which this arm does not sample.

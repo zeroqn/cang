@@ -464,9 +464,17 @@ fi
 if [ "$probe_mode" = ids ]; then
   tap_class='@[0-9][0-9][0-9][0-9]'
   probe_width=4
+  # The payload paints the marker itself, so a line-discipline echo would add a
+  # second answer that never left the guest.
+  tap_echo=()
 else
   tap_class="K[${probe_alphabet}]"
   probe_width=1
+  # A raw pty does not echo, so a letter probe typed into one has nothing to bring
+  # it back: with every writer busy and no reader, the storm's keystroke lane would
+  # score 0 answered out of N (measured: 0/188 on both builds). The echo is the
+  # kernel answering, which is what a hand-typed key gets too.
+  tap_echo=(--echo)
 fi
 harness="$repo_root/scripts/pty-master.pl"
 [ -f "$harness" ] || die "no pty-master harness at $harness"
@@ -498,7 +506,7 @@ mkfifo "$tap_selftest/probes.fifo" || die "cannot create the self-test fifo"
   # reader exists, and the reader here is the tap's own O_RDWR handle. The other
   # order deadlocks and the arm sits silent until its timeout.
   perl "$harness" --dir "$tap_selftest" --rows 24 --cols 80 \
-    --class "$tap_class" --width "$probe_width" \
+    --class "$tap_class" --width "$probe_width" "${tap_echo[@]}" \
     --fifo "$tap_selftest/probes.fifo" --capture-keep 65536 --timeout 8 \
     -- /bin/bash -c "$selftest_payload" \
     > "$tap_selftest/harness.out" 2> "$tap_selftest/harness.err" &
@@ -521,6 +529,19 @@ if [ "${st_probes:-0}" -ne 2 ] || [ "${st_echoes:-0}" -ne 2 ] || [ "${st_worst:-
   die "the pty harness is not measuring the pty; see $tap_selftest (a boot would measure the harness)"
 fi
 say "tap self-test: 2 probes, 2 echoes, worst round trip ${st_worst}ms"
+
+# A storm has no answer source for a keystroke: the generated writers never read
+# stdin, and the payload puts the guest's pty in raw mode (`-echo`), so neither the
+# line discipline nor a payload paints anything back. Measured: 0-1 answered out of
+# ~190 typed on both this build and the one before it. Scoring that lane would read
+# as a lost keystroke, which is the shape note 19 warns about - an arm measuring its
+# own shape. So a storm run measures the output lane only, and says so; keystroke
+# scoring is `--tui interactive` with `--probe-mode ids`, where the payload paints
+# the marker itself.
+if [ "$tui" -eq 0 ] && [ -z "$payload_script" ] && [ "$probe_ms" -gt 0 ]; then
+  say "keystroke probe off: the storm payload neither reads stdin nor echoes (see --tui interactive)"
+  probe_ms=0
+fi
 
 say "cang:       $cang_bin"
 say "guest-init: $guest_init"
@@ -550,7 +571,8 @@ if [ "$dry_run" -eq 1 ]; then
   # one-liners read `launch:  cang launch:  --root ...` - keep the label once.
   printf 'harness:'
   printf ' %q' perl "$harness" --dir "$tap_dir" --rows "$rows" --cols "$cols" \
-    --class "$tap_class" --width "$probe_width" --fifo "$out_dir/probes.fifo"
+    --class "$tap_class" --width "$probe_width" "${tap_echo[@]}" \
+    --fifo "$out_dir/probes.fifo"
   echo
   printf 'launch:'
   printf ' %q' "${run_command[@]}"
@@ -652,7 +674,8 @@ mkfifo "$out_dir/probes.fifo" || die "cannot create the probe fifo"
 (
   cd "$launch_cwd" || exit 1
   perl "$harness" --dir "$tap_dir" --rows "$rows" --cols "$cols" \
-    --class "$tap_class" --width "$probe_width" --fifo "$out_dir/probes.fifo" \
+    --class "$tap_class" --width "$probe_width" "${tap_echo[@]}" \
+    --fifo "$out_dir/probes.fifo" \
     --capture-keep "$capture_keep" --timeout "$((seconds + 60))" \
     -- "${run_command[@]}"
 ) > "$stdout_log" 2> "$stderr_log" &

@@ -144,6 +144,52 @@ mod tests {
         assert_eq!(queue.as_slice(), &[b'b'; 64]);
     }
 
+    /// The queue against a model, over the operations the two transports actually
+    /// perform: append a chunk, hand over a prefix, clear, read what is pending.
+    /// A cursor's whole risk is a bookkeeping slip that only shows after a particular
+    /// interleaving, and the live defect this hunt is about is exactly that shape.
+    #[test]
+    fn a_random_operation_sequence_matches_a_model() {
+        let mut queue = ByteQueue::default();
+        let mut model: Vec<u8> = Vec::new();
+        // A deterministic generator: the same sequence every run, so a failure is a
+        // reproducer rather than a flake.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        for step in 0..20_000 {
+            match next(10) {
+                0..=5 => {
+                    let len = next(4096);
+                    let byte = (step % 251) as u8;
+                    let chunk = vec![byte; len];
+                    queue.push(&chunk);
+                    model.extend_from_slice(&chunk);
+                }
+                6..=8 => {
+                    let pending = queue.len();
+                    assert_eq!(pending, model.len(), "len disagrees at step {step}");
+                    let take = next(pending.max(1)).min(pending);
+                    let expected: Vec<u8> = model.drain(..take).collect();
+                    let got = queue.as_slice()[..take].to_vec();
+                    assert_eq!(got, expected, "prefix disagrees at step {step}");
+                    queue.consumed(take);
+                }
+                _ => {
+                    queue.clear();
+                    model.clear();
+                }
+            }
+            assert_eq!(queue.len(), model.len(), "pending length at step {step}");
+            assert_eq!(queue.as_slice(), &model[..], "pending bytes at step {step}");
+            assert_eq!(queue.is_empty(), model.is_empty(), "empty at step {step}");
+        }
+    }
+
     #[test]
     fn consuming_everything_starts_the_queue_over() {
         let mut queue = ByteQueue::default();
