@@ -12,6 +12,11 @@ harness, and `notes/19` says why. A future effort on interactive latency needs a
 whose
  response comes from the thing under test, not from the payload flooding the same pty.
 
+**That effort ran on 2026-12-07** - `scripts/pty-master.pl` is the probe (it owns the pty
+master and types/reads it from one process on one clock), `notes/19` is the retraction it
+confirms, and `notes/20` prices the transport end to end. Outcome: four levers taken, three
+priced and left out, no lever left on the path - see the follow-on entry under Decisions.
+
 
 A **measured decision** on the scheduler that decides the guest's PTY session
 path, and - if the measurement supports it - the curated flag set that decision
@@ -135,6 +140,22 @@ failure." "Reached" means a live arm, never a green `cargo test`.
 ## Decisions so far
 
 <!-- the index: one line per closed ticket, enough to judge relevance, then zoom the link for the detail the ticket holds -->
+
+- **Follow-on: the interactive-latency question, reopened with a probe that is not the
+  harness** - closed 2026-12-07, [note 19](notes/19-the-tap-was-the-harness.md) and
+  [note 20](notes/20-pty-master-instrument-and-the-append-defect.md). The retraction's cause
+  was the tap (`script` + a line filter: a host-only control reproduced 0.85-1.7 s with no
+  cang in the path); the replacement owns the pty master, so a keystroke's send and arrival
+  are stamped by one process. With it: **2 ms keystroke p50** (no-cang control 0-1 ms, so the
+  path adds ~1 ms), **the input lane's hop removed** (540-880 us -> 165-222 us per keystroke,
+  and a 60 KiB stdin burst accepted 4x faster with no wedge), **no allocation per forwarded
+  frame** (normalizer 35-40 % cheaper per MB), and the screen model's unused history dropped.
+  Priced and left out: moving the `vt100` parse off the pump thread (9 % worse per byte, 127
+  dropped batches), host-input frames and the port queue's growth (not on the hot path), and
+  the output leg itself (port flush 1 % of a round; the parse is the storm's shape, not an
+  interactive cost - 0.08 % of a 40 s TUI session). **No lever is left on the transport**:
+  what remains is the host hop's ~1 ms and one unexplained 72 ms output-chunk tail, both
+  named in note 20. Boots spent: 46.
 
 - [06 The ship decision - tuned bpfland, or the fair class?](tickets/06-ship-decision.md)
   — closed 2026-12-06. **Leave the default alone**: bpfland stays on with no flags,
