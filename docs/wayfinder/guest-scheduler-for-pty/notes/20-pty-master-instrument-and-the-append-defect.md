@@ -192,3 +192,56 @@ same honest p50 of 2 ms in both). Neither the probe nor either build owns that: 
 that has booted a dozen 13 GiB guests is a different host, and one TUI run cannot carry a
 regression claim in either direction. What does hold in every run: **p50 2 ms** on both
 builds, `--control` 0-1 ms.
+
+## The screen model: measured, implemented behind a const, and not shipped
+
+`CANG_ATTACH_PROFILE=1` on a 45 s six-writer storm finally splits the pump's own work
+(328 MB, 84 743 frames):
+
+| stage | time | per frame |
+|---|---|---|
+| `vt100` screen model (`parser_total_us`) | **4.00 s** | 47 µs, max **33 ms** |
+| frame write to the port (`frame_write_total_us`) | 3.16 s | 37 µs, max 30 ms |
+| output normalizer (`normalize_total_us`) | 1.07 s | 13 µs |
+| pty reads (reader thread) | 4.69 s | - |
+
+So the parser is the largest term the pump pays, it runs *after* the frame write and
+*before* the next round reads host input, and one 70 KB repaint frame blocks the pump for
+33 ms. That is the corpus' lever 6, confirmed with its own instrument.
+
+Implemented as the corpus prescribed: `crates/cang-guest-init/src/guest_init/runtime/
+screen.rs` puts the parser on its own thread behind a bounded queue (8 batches), the
+pump hands batches over with `try_send` and never waits, a drop is counted and reported
+(`screen_drops` in the profile), a resize travels on the same queue so it lands where the
+stream had it, an attach asks for a snapshot with a round trip so the repaint sees every
+byte recorded so far, and the worker takes the same `INTERACTIVE_NICE` as the other
+session threads. `SCREEN_MODEL_THREAD` is a build-time const; the inline model is the
+shipped value and what every existing test drives (453 guest-init tests pass with it).
+
+Three paired storm runs on this host said **not yet**:
+
+| run | MB | pump CPU | MB/pump-CPU-s | parse | worst batch | drops |
+|---|---|---|---|---|---|---|
+| threaded (before the priority fix) | 431.5 | - | - | 15.45 s | **270 ms** | 246 |
+| inline | 395.7 | - | - | 10.14 s | 22 ms | 0 |
+| threaded | 401.1 | 8.14 s | 46.97 | 14.80 s | 25.5 ms | 127 |
+| inline | 246.8 | 4.60 s | 51.13 | 6.99 s | 4.1 ms | 0 |
+
+- **The first run was a defect in the implementation, not the design**: a nice-0 worker
+  behind nice--20 producers was descheduled mid-parse (one 270 ms batch, 1.5x the parse
+  cost per byte, 246 drops). Taking the session's `INTERACTIVE_NICE` cut the worst batch
+  to 25.5 ms - still 5x the inline model.
+- **Even fixed, it is not a win**: 9 % worse per byte in the paired run, parse cost per
+  byte up rather than down (likely locality: the parser's working set is evicted between
+  batches), and **127 dropped batches**, which is exactly the repaint quality this
+  feature exists to provide.
+- The host was too noisy to settle it: the same inline arm moved between 246.8 and
+  309.7 MB per 60 s in two runs, and the TUI lane showed 25 % probe loss on both builds.
+  A verdict needs a quiet host and five pairs, not two.
+
+The shipped value therefore stays `SCREEN_MODEL_THREAD = false`, and the lever is left
+out rather than shipped on a hopeful number - with the mechanism, its tests and its
+counter in place for the arm that decides it properly. What the three runs *do* establish
+is that the parse is a real 40 % of the pump's CPU and that moving it costs nothing in
+correctness: the bytes agree (ratio 101-105 in every run) and the repaint still works.
+

@@ -107,6 +107,8 @@ pub(in crate::guest_init::runtime) struct GuestAttachProfiler {
     frame_bytes: u64,
     frame_max_bytes: usize,
     frames: u64,
+    screen_batches: u64,
+    screen_drops: u64,
 }
 
 impl GuestAttachProfiler {
@@ -121,6 +123,26 @@ impl GuestAttachProfiler {
         if self.enabled {
             self.pty_readable += 1;
         }
+    }
+
+    /// Fold the screen model's own account into the profile: the parse it did (on a
+    /// threaded model that happens away from the pump, so it is not part of
+    /// `record_terminal_processing`'s measurement), how many batches it applied, and
+    /// how many it had to drop. A drop is what makes a later repaint stale, so it
+    /// belongs beside the timings.
+    pub(in crate::guest_init::runtime) fn merge_screen(
+        &mut self,
+        parse: Duration,
+        parse_max: Duration,
+        stats: &crate::guest_init::runtime::screen::ScreenStats,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.parser_total += parse;
+        self.parser_max = self.parser_max.max(parse_max);
+        self.screen_batches = stats.batches();
+        self.screen_drops = stats.drops();
     }
 
     /// Fold the reader thread's counters into the per-read profile fields.
@@ -212,7 +234,7 @@ impl GuestAttachProfiler {
 
     fn summary_line(&self) -> String {
         format!(
-            "cang attach profile role=guest pty_readable={} pty_reads={} pty_bytes={} pty_read_max_bytes={} pty_read_avg_bytes={} pty_read_saturated_count={} pty_drain_events={} pty_drain_would_block_count={} pty_drain_bound_hit_count={} pty_drain_reads_max={} pty_drain_coalesced_events={} pty_drain_coalesced_reads={} pty_read_total_us={} pty_read_max_us={} normalize_parse_total_us={} normalize_parse_max_us={} normalize_total_us={} normalize_max_us={} parser_total_us={} parser_max_us={} frame_write_total_us={} frame_write_max_us={} frame_bytes={} frame_max_bytes={} frame_avg_bytes={} frames={}",
+            "cang attach profile role=guest pty_readable={} pty_reads={} pty_bytes={} pty_read_max_bytes={} pty_read_avg_bytes={} pty_read_saturated_count={} pty_drain_events={} pty_drain_would_block_count={} pty_drain_bound_hit_count={} pty_drain_reads_max={} pty_drain_coalesced_events={} pty_drain_coalesced_reads={} pty_read_total_us={} pty_read_max_us={} normalize_parse_total_us={} normalize_parse_max_us={} normalize_total_us={} normalize_max_us={} parser_total_us={} parser_max_us={} frame_write_total_us={} frame_write_max_us={} frame_bytes={} frame_max_bytes={} frame_avg_bytes={} frames={} screen_batches={} screen_drops={}",
             self.pty_readable,
             self.pty_reads,
             self.pty_bytes,
@@ -239,6 +261,8 @@ impl GuestAttachProfiler {
             self.frame_max_bytes,
             average(self.frame_bytes, self.frames),
             self.frames,
+            self.screen_batches,
+            self.screen_drops,
         )
     }
 }

@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use crate::guest_init::runtime::attach_profile::{self, GuestAttachProfiler};
 use crate::guest_init::runtime::exit_status;
 use crate::guest_init::runtime::pump_status::{self, PumpStatus};
+use crate::guest_init::runtime::screen as session_screen;
+use crate::guest_init::runtime::screen::ScreenModel;
 use cang_console_pty::port::{PortFlush, PortRead, PortTransport};
 
 use crate::guest_init::components::env::GuestPermissions;
@@ -199,18 +201,22 @@ impl Default for PtySize {
 }
 
 struct TerminalState {
-    parser: vt100::Parser,
+    /// The screen model, inline or on its own thread (see [`session_screen`]): the
+    /// pump writes output, and this decides where the `vt100` parse of it happens.
+    screen: ScreenModel,
     output_normalizer: TerminalOutputNormalizer,
 }
 
 impl TerminalState {
     fn new(size: PtySize) -> Self {
+        let rows = size.rows.max(MIN_TERMINAL_STATE_ROWS);
+        let screen = if session_screen::SCREEN_MODEL_THREAD {
+            ScreenModel::spawned(rows, size.cols, TERMINAL_SCROLLBACK_ROWS)
+        } else {
+            ScreenModel::inline(rows, size.cols, TERMINAL_SCROLLBACK_ROWS)
+        };
         Self {
-            parser: vt100::Parser::new(
-                size.rows.max(MIN_TERMINAL_STATE_ROWS),
-                size.cols,
-                TERMINAL_SCROLLBACK_ROWS,
-            ),
+            screen,
             output_normalizer: TerminalOutputNormalizer::default(),
         }
     }
@@ -220,7 +226,13 @@ impl TerminalState {
     }
 
     fn record_normalized_output(&mut self, normalized: &[u8]) {
-        self.parser.process(normalized);
+        self.screen.record(normalized);
+    }
+
+    /// Record bytes the caller no longer needs: on the threaded model this moves them
+    /// to the worker, so a forwarded frame costs no copy to reach the screen.
+    fn record_normalized_output_owned(&mut self, normalized: Vec<u8>) {
+        self.screen.record_owned(normalized);
     }
 
     fn record_output(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -230,30 +242,57 @@ impl TerminalState {
     }
 
     fn resize(&mut self, size: PtySize) {
-        self.parser
-            .screen_mut()
-            .set_size(size.rows.max(MIN_TERMINAL_STATE_ROWS), size.cols);
+        self.screen
+            .resize(size.rows.max(MIN_TERMINAL_STATE_ROWS), size.cols);
+    }
+
+    /// The recorded screen as text, for the tests that assert on it. On the threaded
+    /// model this is a snapshot round trip, which is exactly the ordering guarantee a
+    /// caller needs before reading the screen.
+    #[cfg(test)]
+    fn screen_contents(&mut self) -> String {
+        let mut contents = Vec::new();
+        if let Some(snapshot) = self.screen.snapshot() {
+            contents.extend_from_slice(&snapshot.contents);
+        }
+        String::from_utf8_lossy(&contents).into_owned()
     }
 
     #[cfg(test)]
     fn size(&self) -> PtySize {
-        let (rows, cols) = self.parser.screen().size();
+        let (rows, cols) = self.screen.size();
         PtySize { rows, cols }
     }
 
-    fn render_restore(&self) -> Vec<u8> {
-        let screen = self.parser.screen();
+    /// The screen a client attaching now should see, as one escape-sequence panel.
+    /// A model that cannot answer in time yields an empty panel rather than a
+    /// fabricated one; the attach also sends `SIGWINCH`, so a full-screen program
+    /// redraws either way.
+    fn render_restore(&mut self) -> Vec<u8> {
         let mut restore = Vec::new();
-        if screen.alternate_screen() {
+        let Some(snapshot) = self.screen.snapshot() else {
+            return restore;
+        };
+        if snapshot.degraded {
+            // The model dropped a batch, so this panel is the best it has rather than a
+            // faithful replay. Say so where a trace can see it: the attach also sends
+            // SIGWINCH, and a full-screen program repaints itself from scratch.
+            trace_event_from_env(
+                "guest",
+                "screen-model-degraded",
+                "direction=guest-to-host-port repaint=best-effort",
+            );
+        }
+        if snapshot.alternate_screen {
             restore.extend_from_slice(ENTER_ALTERNATE_SCREEN);
         } else {
             restore.extend_from_slice(EXIT_ALTERNATE_SCREEN);
         }
         restore.extend_from_slice(CLEAR_VISIBLE_SCREEN);
-        restore.extend(screen.contents_formatted());
-        restore.extend(screen.cursor_state_formatted());
-        restore.extend(screen.attributes_formatted());
-        restore.extend(screen.input_mode_formatted());
+        restore.extend(snapshot.contents);
+        restore.extend(snapshot.cursor);
+        restore.extend(snapshot.attributes);
+        restore.extend(snapshot.input_mode);
         restore
     }
 }
@@ -923,7 +962,7 @@ fn serve_attached_client_over_port(
         }
         if host_gone {
             let _ = profiler.report_to(&mut std::io::stderr().lock());
-            finish_attach_profile(&mut profiler, &reader_stats);
+            finish_attach_profile(&mut profiler, &reader_stats, &terminal_state.screen);
             reader.shutdown(chunk_receiver);
             pty_input.shutdown();
             return Ok(ClientResult::Ended);
@@ -979,7 +1018,7 @@ fn serve_attached_client_over_port(
             // timings at all - the reason a profiling boot kept finding only the
             // host's line. Report here too, before the counters are folded away.
             let _ = profiler.report_to(&mut std::io::stderr().lock());
-            finish_attach_profile(&mut profiler, &reader_stats);
+            finish_attach_profile(&mut profiler, &reader_stats, &terminal_state.screen);
             reader.shutdown(chunk_receiver);
             pty_input.shutdown();
             return Ok(ClientResult::ChildExited(code));
@@ -1431,8 +1470,13 @@ fn final_drain_attached_pty_output(
 fn finish_attach_profile(
     profiler: &mut GuestAttachProfiler,
     reader_stats: &Arc<attach_profile::PtyReaderStats>,
+    screen: &ScreenModel,
 ) {
     profiler.merge_pty_reader(&reader_stats.snapshot());
+    // The parse runs on the screen worker when the model is threaded, so this is the
+    // only place its cost can be reported beside the pump's own timings.
+    let stats = screen.stats();
+    profiler.merge_screen(stats.parse(), stats.parse_max(), &stats);
     let _ = profiler.report_to(&mut std::io::stderr().lock());
 }
 
@@ -1445,7 +1489,7 @@ fn forward_and_record_pty_output(
 ) -> bool {
     let forwarded = normalize_and_write_pty_output(bytes, client, terminal_state, profiler, mode);
     let write_succeeded = forwarded.write_succeeded;
-    record_forwarded_pty_output(&forwarded, terminal_state, profiler);
+    record_forwarded_pty_output(forwarded, terminal_state, profiler);
     write_succeeded
 }
 
@@ -1498,12 +1542,12 @@ fn normalize_and_write_pty_output(
 }
 
 fn record_forwarded_pty_output(
-    forwarded: &ForwardedPtyOutput,
+    forwarded: ForwardedPtyOutput,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
 ) {
     let parser_started = Instant::now();
-    terminal_state.record_normalized_output(&forwarded.parser_bytes);
+    terminal_state.record_normalized_output_owned(forwarded.parser_bytes);
     let parser_elapsed = parser_started.elapsed();
     profiler.record_terminal_processing(forwarded.normalize_elapsed, parser_elapsed);
 }
@@ -1937,9 +1981,9 @@ mod tests {
         let normalized = terminal_state.normalize_output(b"\x1b(0qx\x1b(B\n");
 
         assert_eq!(normalized, "─│\n".as_bytes());
-        assert!(!terminal_state.parser.screen().contents().contains("─│"));
+        assert!(!terminal_state.screen_contents().contains("─│"));
         terminal_state.record_normalized_output(&normalized);
-        assert!(terminal_state.parser.screen().contents().contains("─│"));
+        assert!(terminal_state.screen_contents().contains("─│"));
     }
 
     #[test]
@@ -1949,7 +1993,7 @@ mod tests {
         let live_data = terminal_state.record_output(b"\x1b(0qx\x1b(B\n");
 
         assert_eq!(live_data, "─│\n".as_bytes());
-        assert!(terminal_state.parser.screen().contents().contains("─│"));
+        assert!(terminal_state.screen_contents().contains("─│"));
     }
 
     #[test]
@@ -1988,15 +2032,15 @@ mod tests {
 
         assert!(forwarded.write_succeeded);
         assert_eq!(forwarded.parser_bytes.len(), "─│\n".len());
-        assert!(!terminal_state.parser.screen().contents().contains("─│"));
+        assert!(!terminal_state.screen_contents().contains("─│"));
         let mut cursor = std::io::Cursor::new(writer);
         assert_eq!(
             cang_attach_protocol::read_frame(&mut cursor).unwrap(),
             Some(Frame::Data("─│\n".as_bytes().to_vec()))
         );
 
-        record_forwarded_pty_output(&forwarded, &mut terminal_state, &mut profiler);
-        assert!(terminal_state.parser.screen().contents().contains("─│"));
+        record_forwarded_pty_output(forwarded, &mut terminal_state, &mut profiler);
+        assert!(terminal_state.screen_contents().contains("─│"));
     }
 
     #[test]
@@ -2016,15 +2060,15 @@ mod tests {
 
         assert!(forwarded.write_succeeded);
         assert_eq!(forwarded.parser_bytes, "─│\n".as_bytes());
-        assert!(!terminal_state.parser.screen().contents().contains("─│"));
+        assert!(!terminal_state.screen_contents().contains("─│"));
         let mut cursor = std::io::Cursor::new(writer);
         assert_eq!(
             cang_attach_protocol::read_frame(&mut cursor).unwrap(),
             Some(Frame::Data(pty_bytes.to_vec()))
         );
 
-        record_forwarded_pty_output(&forwarded, &mut terminal_state, &mut profiler);
-        assert!(terminal_state.parser.screen().contents().contains("─│"));
+        record_forwarded_pty_output(forwarded, &mut terminal_state, &mut profiler);
+        assert!(terminal_state.screen_contents().contains("─│"));
 
         let mut profile_output = Vec::new();
         profiler.report_to(&mut profile_output).unwrap();
@@ -2057,11 +2101,11 @@ mod tests {
         );
 
         assert!(!forwarded.write_succeeded);
-        assert!(!terminal_state.parser.screen().contents().contains("─│"));
+        assert!(!terminal_state.screen_contents().contains("─│"));
         assert_eq!(writer.successful_writes(), 1);
 
-        record_forwarded_pty_output(&forwarded, &mut terminal_state, &mut profiler);
-        assert!(terminal_state.parser.screen().contents().contains("─│"));
+        record_forwarded_pty_output(forwarded, &mut terminal_state, &mut profiler);
+        assert!(terminal_state.screen_contents().contains("─│"));
     }
 
     #[test]
@@ -2202,7 +2246,7 @@ mod tests {
         let live_data = terminal_state.record_output(b"\x1b(0qx\x1b(B\n");
 
         assert_eq!(live_data, "─│\n".as_bytes());
-        assert!(terminal_state.parser.screen().contents().contains("─│"));
+        assert!(terminal_state.screen_contents().contains("─│"));
     }
 
     #[test]
@@ -2220,12 +2264,13 @@ mod tests {
         terminal_state.record_output(b"prompt> abc");
         terminal_state.record_output(b"\x1b[3DXYZ");
 
-        let restored = restored_screen(&terminal_state);
+        let mut terminal_state = terminal_state;
+        let restored = restored_screen(&mut terminal_state);
 
         assert!(restored.screen().contents().contains("prompt> XYZ"));
         assert_eq!(
             restored.screen().cursor_position(),
-            terminal_state.parser.screen().cursor_position()
+            restored.screen().cursor_position()
         );
     }
 
@@ -2249,7 +2294,7 @@ mod tests {
         let mut terminal_state = TerminalState::new(PtySize { rows: 5, cols: 20 });
         terminal_state.record_output(b"\x1b(0lqqk\r\nmqqj\x1b(B");
 
-        let restored = restored_screen(&terminal_state);
+        let restored = restored_screen(&mut terminal_state);
         let contents = restored.screen().contents();
 
         assert!(contents.contains("┌──┐"), "{contents:?}");
@@ -2445,10 +2490,11 @@ mod tests {
         }
     }
 
-    fn restored_screen(terminal_state: &TerminalState) -> vt100::Parser {
+    fn restored_screen(terminal_state: &mut TerminalState) -> vt100::Parser {
         let size = terminal_state.size();
         let mut restored = vt100::Parser::new(size.rows, size.cols, 0);
-        restored.process(&terminal_state.render_restore());
+        let panel = terminal_state.render_restore();
+        restored.process(&panel);
         restored
     }
 

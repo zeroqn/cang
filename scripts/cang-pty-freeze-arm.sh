@@ -544,15 +544,21 @@ say "tap self-test: 2 probes, 2 echoes, worst round trip ${st_worst}ms"
 # rate cannot say whether a change made the path cheaper - pump runtime per forwarded
 # byte can. The rows are `<s>\tpump\t<comm>:<pid/tid>\t<runtime_ns> <delay_ns>
 # <slices>\t<state>\t<wchan>`; the threads that carry this path are `session-pty*`
-# (the pump and its input thread) and `cang-pty-*` (the reader), and the probe's other
-# matches (`init.krun`, `kworker*`) are counted separately because they are the boot,
-# not the forwarding.
+# (the pump and its input thread), `cang-pty-*` (the reader) and `cang-screen-model`
+# (the terminal screen model, when it has a thread of its own); the probe's other
+# matches (`init.krun`, `kworker*`) are excluded because they are the boot, not the
+# forwarding.
 probe_cpu_ns() {
   awk -F'\t' '
     $2 == "pump" {
       split($3, parts, ":")
       comm = parts[1]
-      if (comm !~ /^session-pty/ && comm !~ /^cang-pty/) next
+      # Every thread that carries a forwarded byte: the pump and its input thread
+      # (`session-pty*`), the reader (`cang-pty-*`), and - when the screen model runs on
+      # its own thread - the parser (`cang-screen-model`). Leaving that one out made a
+      # threaded build look cheaper per byte because its largest term had moved out of
+      # the sum, which is the accounting mistake this metric exists to prevent.
+      if (comm !~ /^session-pty/ && comm !~ /^cang-pty/ && comm !~ /^cang-screen-model/) next
       split($4, values, " ")
       runtime = values[1] + 0
       if (!(comm in lo) || runtime < lo[comm]) lo[comm] = runtime
@@ -569,6 +575,8 @@ cat > "$probe_fixture" <<'ROWS'
 2	pump	session-pty-port-pump:1/1000	1000000000 0 10	1	futex
 3	pump	cang-pty-reader:1/1001	0 0 5	1	pipe_read
 4	pump	cang-pty-reader:1/1001	500000000 0 5	1	pipe_read
+7	pump	cang-screen-model:1/1002	0 0 3	1	futex
+8	pump	cang-screen-model:1/1002	0 0 3	1	futex
 5	pump	init.krun:1/1	9000000000 0 1	1	ep_poll
 6	pump	kworker/0:1	9000000000 0 1	1	worker
 ROWS
