@@ -640,7 +640,9 @@ cang -- bash               # --registry auto (the default) hands over an address
 registration lives only while something renews it (30s TTL, renewed by
 re-registering) and a restart is a clean slate.
 
-Details, the wire contract, and the guide the daemon serves at `GET /v1/guide`:
+Details, the wire contract, and the guide the daemon serves at `GET /v1/guide`
+(and at the bare address, `GET /`, so a client that only knows the address lands
+on the contract):
 [docs/service-discovery.md](docs/service-discovery.md).
 
 ## State root and config

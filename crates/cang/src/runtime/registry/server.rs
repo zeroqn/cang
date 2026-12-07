@@ -144,15 +144,19 @@ pub(crate) fn route(
             200,
             &serde_json::json!({ "generation": store.generation() }),
         ),
-        ("GET", "/v1/guide") => Response::text(200, GUIDE),
+        // The address itself answers with the contract, so a client that only
+        // knows the daemon's address lands on the guide instead of a 404.
+        ("GET", "/v1/guide") | ("GET", "/") | ("GET", "/index.html") => Response::text(200, GUIDE),
         ("GET", "/v1/discover") => discover(config, store, request, now),
         ("PUT", "/v1/register") | ("POST", "/v1/register") => register(config, store, request, now),
         ("DELETE", path) if path.starts_with("/v1/services/") => delete(store, request, path, now),
-        (_, "/v1/health" | "/v1/guide" | "/v1/discover" | "/v1/register") => Response::error(
-            405,
-            "method_not_allowed",
-            "this route does not answer that method",
-        ),
+        (_, "/v1/health" | "/v1/guide" | "/v1/discover" | "/v1/register" | "/" | "/index.html") => {
+            Response::error(
+                405,
+                "method_not_allowed",
+                "this route does not answer that method",
+            )
+        }
         _ => Response::error(404, "not_found", "no such route"),
     }
 }
@@ -713,6 +717,32 @@ mod tests {
                 1
             )
             .status,
+            405
+        );
+    }
+
+    #[test]
+    fn the_address_itself_serves_the_guide() {
+        let mut store = Store::default();
+        for path in ["/", "/index.html", "/v1/guide"] {
+            let response = route(&config(), &mut store, &request("GET", path, ""), 1);
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(
+                response.body,
+                GUIDE.as_bytes(),
+                "{path} answers different bytes"
+            );
+            assert!(
+                response
+                    .headers
+                    .iter()
+                    .any(|(name, value)| { name == "Content-Type" && value == "text/markdown" }),
+                "{path} is not served as markdown"
+            );
+        }
+        // A registered route answers the wrong method with 405, not 404.
+        assert_eq!(
+            route(&config(), &mut store, &request("PUT", "/", ""), 1).status,
             405
         );
     }

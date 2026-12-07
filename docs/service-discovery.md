@@ -77,10 +77,25 @@ registry is unusable there: register and discover from a default-mode guest.
 
 `GET /v1/guide` returns the contract below, from the same binary that answers
 `/v1/discover`, so the two cannot disagree. This file is that copy: a repository
-test compares the two byte for byte.
+test compares the two byte for byte. `GET /` and `GET /index.html` serve the same
+bytes, so a client that knows only the daemon's address lands on the contract
+instead of a `404`.
 
 ---
 
+## Routes
+
+| route | what it answers |
+|---|---|
+| `GET /`, `GET /index.html`, `GET /v1/guide` | this contract, byte for byte |
+| `GET /v1/health` | `{"generation": N}` and nothing else - a liveness probe, no auth |
+| `GET /v1/discover` | the catalogue this guest may see; needs `Authorization: Bearer $CANG_REGISTRY_TOKEN`; a miss is `200` with an empty list, and `If-None-Match` answers `304` |
+| `PUT /v1/register` (or `POST`) | register a service, or renew its lease by sending the same body again; host-side and loopback-local, so it needs no token |
+| `DELETE /v1/services/<name>?guest=<label>&port=<port>` | withdraw one endpoint, or every endpoint of that service when `port` is omitted; `204` on success |
+
+A registered route asked with another method answers `405`, and any other path
+answers `404`. Both, like every refusal, carry
+`{"error": {"code": "...", "message": "..."}}`.
 
 ## For the agent inside a guest: discover and call a service
 

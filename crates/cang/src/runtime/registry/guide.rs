@@ -1,4 +1,4 @@
-//! The guide the daemon serves at `GET /v1/guide`.
+//! The guide the daemon serves at `GET /v1/guide`, and at the bare `GET /`.
 //!
 //! Served from the binary that answers `/v1/discover`, so it cannot describe an
 //! API this daemon does not speak (ticket 08); `docs/service-discovery.md` is a
@@ -22,7 +22,12 @@ mod tests {
 
     #[test]
     fn the_guide_names_the_routes_the_daemon_serves() {
-        for route in ["/v1/discover", "/v1/register", "/v1/services/"] {
+        for route in [
+            "/v1/health",
+            "/v1/discover",
+            "/v1/register",
+            "/v1/services/",
+        ] {
             assert!(GUIDE.contains(route), "the guide omits {route}");
         }
     }
