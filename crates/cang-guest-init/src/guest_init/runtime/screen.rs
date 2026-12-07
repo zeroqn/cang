@@ -193,10 +193,17 @@ impl ScreenModel {
         }
     }
 
-    /// Record the bytes a client was sent.
+    /// Record the bytes a client was sent. Inline, this parses the borrowed slice
+    /// directly: the pump's normalized buffer is reused across frames, so copying it
+    /// here would put back one allocation per frame on the hot path.
     pub(in crate::guest_init::runtime) fn record(&mut self, bytes: &[u8]) {
         if self.inline.is_some() {
-            self.record_owned(bytes.to_vec());
+            let started = Instant::now();
+            if let Some(parser) = self.inline.as_mut() {
+                parser.process(bytes);
+            }
+            self.stats.record_parse(started.elapsed());
+            self.stats.record_batch();
             return;
         }
         self.hand_over(ScreenWork::Bytes(bytes.to_vec()));

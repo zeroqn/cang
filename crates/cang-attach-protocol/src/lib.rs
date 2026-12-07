@@ -99,21 +99,36 @@ const INLINE_FRAME_MAX: usize = 256;
 
 pub fn write_frame(writer: &mut impl Write, frame: &Frame) -> Result<()> {
     let payload = frame.payload();
+    write_parts(writer, frame.tag(), &payload)
+}
+
+/// Frame a borrowed payload as `Data`, without owning it.
+///
+/// The guest pump writes one coalesced frame per round and owns the buffer it reuses
+/// across rounds, so the framing must not need the bytes to be moved into a `Frame`:
+/// `Frame::Data(vec)` there is one allocation and one full-payload copy per frame, on
+/// the thread that also serves keystrokes. A caller that already has a `Frame` uses
+/// [`write_frame`], which is this function with the frame's own payload.
+pub fn write_data_frame(writer: &mut impl Write, payload: &[u8]) -> Result<()> {
+    write_parts(writer, TAG_DATA, payload)
+}
+
+fn write_parts(writer: &mut impl Write, tag: u8, payload: &[u8]) -> Result<()> {
     if payload.len() > MAX_PAYLOAD_LEN {
         bail!("cang attach protocol payload is too large");
     }
     if payload.len() <= INLINE_FRAME_MAX {
         let mut line = [0u8; FRAME_HEADER_LEN + INLINE_FRAME_MAX];
-        line[0] = frame.tag();
+        line[0] = tag;
         line[1..FRAME_HEADER_LEN].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        line[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(&payload);
+        line[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(payload);
         writer.write_all(&line[..FRAME_HEADER_LEN + payload.len()])?;
     } else {
         let mut header = [0u8; FRAME_HEADER_LEN];
-        header[0] = frame.tag();
+        header[0] = tag;
         header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
         writer.write_all(&header)?;
-        writer.write_all(&payload)?;
+        writer.write_all(payload)?;
     }
     writer.flush()?;
     Ok(())
@@ -391,6 +406,21 @@ mod tests {
         write_frame(&mut writer, &Frame::Data(b"k".to_vec())).expect("encode");
         assert_eq!(writer.writes, 1, "one write for a keystroke's six bytes");
         assert_eq!(writer.bytes, b"\x03\x00\x00\x00\x01k");
+    }
+
+    /// The borrowed form is what the pump uses for every forwarded frame: identical
+    /// bytes and identical write count to `Frame::Data(payload.to_vec())`, without the
+    /// allocation the pump would otherwise pay per frame.
+    #[test]
+    fn a_borrowed_data_frame_is_the_same_bytes_as_an_owned_one() {
+        for payload in [b"k".to_vec(), vec![b'x'; INLINE_FRAME_MAX + 1]] {
+            let mut owned = CountingWriter::default();
+            write_frame(&mut owned, &Frame::Data(payload.clone())).expect("encode owned");
+            let mut borrowed = CountingWriter::default();
+            write_data_frame(&mut borrowed, &payload).expect("encode borrowed");
+            assert_eq!(borrowed.bytes, owned.bytes, "the same bytes on the wire");
+            assert_eq!(borrowed.writes, owned.writes, "the same number of writes");
+        }
     }
 
     #[test]

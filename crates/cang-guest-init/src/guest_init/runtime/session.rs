@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use cang_attach_protocol::{
     Frame, PROTOCOL_VERSION,
     terminal_trace::{trace_data_from_env, trace_event_from_env},
-    write_frame,
+    write_data_frame, write_frame,
 };
 use std::fs::File;
 use std::io::{Read, Write};
@@ -225,6 +225,11 @@ impl TerminalState {
         self.output_normalizer.normalize(bytes)
     }
 
+    /// Normalize into the pump's own buffer, so a forwarded frame needs no allocation.
+    fn normalize_output_into(&mut self, bytes: &[u8], output: &mut Vec<u8>) {
+        self.output_normalizer.normalize_into(bytes, output);
+    }
+
     fn record_normalized_output(&mut self, normalized: &[u8]) {
         self.screen.record(normalized);
     }
@@ -341,11 +346,21 @@ impl Default for TerminalOutputNormalizer {
 }
 
 impl TerminalOutputNormalizer {
-    fn normalize(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut output = Vec::with_capacity(bytes.len());
+    /// Normalize into a buffer the caller keeps. `clear` + `reserve` reuses the
+    /// capacity, so a session pays one allocation for the whole stream instead of one
+    /// per frame - the normalizer grows the output when a DEC graphics byte expands to
+    /// UTF-8, so the capacity only ever ratchets up.
+    fn normalize_into(&mut self, bytes: &[u8], output: &mut Vec<u8>) {
+        output.clear();
+        output.reserve(bytes.len());
         for &byte in bytes {
-            self.process_byte(byte, &mut output);
+            self.process_byte(byte, output);
         }
+    }
+
+    fn normalize(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        self.normalize_into(bytes, &mut output);
         output
     }
 
@@ -874,8 +889,19 @@ fn serve_attached_client_over_port(
     let mut profiler = GuestAttachProfiler::new(attach_profile);
     let reader_stats = Arc::new(attach_profile::PtyReaderStats::new());
     let (chunk_sender, chunk_receiver) = mpsc::sync_channel(ATTACHED_PTY_READER_QUEUE_DEPTH);
-    let mut reader =
-        AttachedPtyReader::spawn(duplicate_file(master)?, chunk_sender, reader_stats.clone())?;
+    // Read buffers circulating between the reader and this loop: the reader takes one
+    // instead of allocating per read, and every chunk hands its buffer back as soon as
+    // its bytes are copied into `raw_bytes`. Sized a little above the chunk queue so a
+    // reader that runs ahead still finds a spare rather than allocating.
+    let (recycle_sender, recycle_receiver) =
+        mpsc::sync_channel(ATTACHED_PTY_READER_QUEUE_DEPTH + 4);
+    let mut buffers = PtyForwardBuffers::new(recycle_sender);
+    let mut reader = AttachedPtyReader::spawn(
+        duplicate_file(master)?,
+        chunk_sender,
+        recycle_receiver,
+        reader_stats.clone(),
+    )?;
     let mut pty_input = PtyInputThread::spawn(master)?;
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
@@ -884,6 +910,7 @@ fn serve_attached_client_over_port(
     // A round that stopped at the coalescing byte bound still has chunks queued,
     // so the next round must not park in `poll` waiting for one.
     let mut more_queued = false;
+
     loop {
         // One wait for both sources: the port (host input, or the host going
         // away) and the PTY reader's wake pipe (output). Polling the port alone
@@ -981,6 +1008,7 @@ fn serve_attached_client_over_port(
             Err(mpsc::TryRecvError::Disconnected) => Some(AttachedPtyChunk::Eof),
         };
         let batch = coalesce_attached_pty_output(
+            &mut buffers,
             &chunk_receiver,
             first_chunk,
             ATTACHED_PTY_COALESCE_MAX_BYTES,
@@ -998,7 +1026,7 @@ fn serve_attached_client_over_port(
         if let Some(code) = reap_child(child)? {
             pump_status.transition("exited", Instant::now());
             forward_attached_pty_batch(
-                &batch,
+                &mut buffers,
                 port,
                 terminal_state,
                 &mut profiler,
@@ -1006,6 +1034,7 @@ fn serve_attached_client_over_port(
             );
             final_drain_attached_pty_output(
                 &chunk_receiver,
+                &mut buffers,
                 port,
                 terminal_state,
                 &mut profiler,
@@ -1030,13 +1059,13 @@ fn serve_attached_client_over_port(
                 "pty_burst",
                 &format!(
                     "direction=pty-to-guest-init bytes={} chunks={} stop={}",
-                    batch.bytes.len(),
+                    batch.bytes,
                     batch.chunks,
                     batch.stop.as_trace_value()
                 ),
             );
             forward_attached_pty_batch(
-                &batch,
+                &mut buffers,
                 port,
                 terminal_state,
                 &mut profiler,
@@ -1046,7 +1075,7 @@ fn serve_attached_client_over_port(
         // Counters only: while output is flowing nothing is written, and a pump
         // that has gone quiet publishes on the heartbeat interval instead, so the
         // file's `age_ms` is what tells a parked pump from a dead one.
-        pump_status.record_forwarded(batch.chunks as u64, batch.bytes.len() as u64, port.stalls());
+        pump_status.record_forwarded(batch.chunks as u64, batch.bytes as u64, port.stalls());
         pump_status.heartbeat("attached", Instant::now());
         // One attempt per round; a stall is counted by the transport and the
         // poll below waits for POLLOUT to retry it.
@@ -1150,8 +1179,9 @@ impl PtyInputThread {
 }
 
 /// PTY output that has been normalized and written to the attach client.
+/// What a frame cost, with the normalized bytes left where the pump put them: the
+/// screen model reads them as a slice, so nothing here owns a buffer.
 struct ForwardedPtyOutput {
-    parser_bytes: Vec<u8>,
     write_succeeded: bool,
     normalize_elapsed: Duration,
 }
@@ -1159,7 +1189,16 @@ struct ForwardedPtyOutput {
 /// One chunk of PTY output handed from the reader thread to the session loop.
 #[derive(Debug)]
 enum AttachedPtyChunk {
-    Data(Vec<u8>),
+    /// One PTY read: the buffer it was read into, and how much of it is the read.
+    ///
+    /// The buffer travels with the chunk so the pump can give it back to the reader
+    /// instead of the reader allocating one per read - a storm of 15 KiB reads is
+    /// 120 000 allocations a minute, on a musl allocator, for buffers that are
+    /// always the same size.
+    Data {
+        buf: Vec<u8>,
+        len: usize,
+    },
     Eof,
     /// The reader could not continue; the reason is recorded as a trace event.
     Failed,
@@ -1186,10 +1225,36 @@ impl AttachedPtyCoalesceStop {
     }
 }
 
-/// Output coalesced into one attach frame.
+/// The memory a forwarding round reuses: the chunk buffers travelling back to the
+/// reader, the coalesced PTY bytes, and their normalized form.
+///
+/// A forwarded frame used to allocate three times - once per PTY read, once for the
+/// coalesced batch, once for the normalized frame - on the thread that also serves
+/// keystrokes, in a musl-static binary. Keeping them here makes a steady-state session
+/// allocate nothing per frame: the reader reuses a buffer, the coalescer appends into
+/// `raw`, the normalizer appends into `normalized`, and the protocol frames a borrowed
+/// slice.
+struct PtyForwardBuffers {
+    recycle: mpsc::SyncSender<Vec<u8>>,
+    raw: Vec<u8>,
+    normalized: Vec<u8>,
+}
+
+impl PtyForwardBuffers {
+    fn new(recycle: mpsc::SyncSender<Vec<u8>>) -> Self {
+        Self {
+            recycle,
+            raw: Vec::new(),
+            normalized: Vec::new(),
+        }
+    }
+}
+
+/// Output coalesced into one attach frame, as metadata: the bytes themselves are
+/// appended into a buffer the pump reuses, so a frame costs no allocation.
 #[derive(Debug)]
 struct AttachedPtyBatch {
-    bytes: Vec<u8>,
+    bytes: usize,
     chunks: usize,
     stop: AttachedPtyCoalesceStop,
 }
@@ -1218,13 +1283,16 @@ impl AttachedPtyReader {
     fn spawn(
         master: File,
         chunks: mpsc::SyncSender<AttachedPtyChunk>,
+        recycle: mpsc::Receiver<Vec<u8>>,
         stats: Arc<attach_profile::PtyReaderStats>,
     ) -> Result<Self> {
         let (stop_read, stop_write) = pipe_pair("attached PTY reader stop")?;
         let (wake_read, wake_write) = pipe_pair("attached PTY reader wake")?;
         let handle = thread::Builder::new()
             .name("cang-pty-reader".to_owned())
-            .spawn(move || attached_pty_reader_loop(master, stop_read, wake_write, chunks, stats))
+            .spawn(move || {
+                attached_pty_reader_loop(master, stop_read, wake_write, chunks, recycle, stats)
+            })
             .context("failed to spawn attached PTY reader")?;
         Ok(Self {
             stop: Some(stop_write),
@@ -1275,10 +1343,16 @@ fn attached_pty_reader_loop(
     stop: File,
     wake: File,
     chunks: mpsc::SyncSender<AttachedPtyChunk>,
+    recycle: mpsc::Receiver<Vec<u8>>,
     stats: Arc<attach_profile::PtyReaderStats>,
 ) {
-    let mut buf = [0u8; IO_BUF_SIZE];
     loop {
+        // A buffer the pump already drained, or a fresh one when the pool is empty
+        // (only while the reader is ahead by more than the pool holds).
+        let mut buf = match recycle.try_recv() {
+            Ok(buf) => buf,
+            Err(_) => vec![0u8; IO_BUF_SIZE],
+        };
         let mut fds = [
             libc::pollfd {
                 fd: master.as_raw_fd(),
@@ -1321,10 +1395,7 @@ fn attached_pty_reader_loop(
             }
             Ok(n) => {
                 stats.record_read(n, read_started.elapsed(), IO_BUF_SIZE);
-                if chunks
-                    .send(AttachedPtyChunk::Data(buf[..n].to_vec()))
-                    .is_err()
-                {
+                if chunks.send(AttachedPtyChunk::Data { buf, len: n }).is_err() {
                     return;
                 }
                 wake_pump(&wake);
@@ -1369,12 +1440,22 @@ fn pipe_pair(what: &str) -> Result<(File, File)> {
 }
 
 /// Coalesce whatever the reader thread has already queued into one frame.
+/// Coalesce what the reader queued into `out`, which the pump keeps across rounds
+/// (`clear` + `extend_from_slice` reuses its capacity). Each chunk's buffer goes back
+/// to the reader as soon as its bytes are copied, so the reader allocates only when it
+/// runs ahead of the pump by more than the spare pool holds.
 fn coalesce_attached_pty_output(
+    buffers: &mut PtyForwardBuffers,
     chunks: &mpsc::Receiver<AttachedPtyChunk>,
     first: Option<AttachedPtyChunk>,
     max_bytes: usize,
 ) -> AttachedPtyBatch {
-    let mut bytes = Vec::new();
+    let PtyForwardBuffers {
+        recycle,
+        raw: out,
+        normalized: _,
+    } = buffers;
+    out.clear();
     let mut coalesced = 0;
     let mut stop = AttachedPtyCoalesceStop::Empty;
     let mut pending = first;
@@ -1393,10 +1474,11 @@ fn coalesce_attached_pty_output(
             },
         };
         match chunk {
-            AttachedPtyChunk::Data(data) => {
+            AttachedPtyChunk::Data { buf, len } => {
                 coalesced += 1;
-                bytes.extend_from_slice(&data);
-                if bytes.len() >= max_bytes {
+                out.extend_from_slice(&buf[..len]);
+                let _ = recycle.try_send(buf);
+                if out.len() >= max_bytes {
                     stop = AttachedPtyCoalesceStop::ByteBound;
                     break;
                 }
@@ -1408,23 +1490,28 @@ fn coalesce_attached_pty_output(
         }
     }
     AttachedPtyBatch {
-        bytes,
+        bytes: out.len(),
         chunks: coalesced,
         stop,
     }
 }
 
 fn forward_attached_pty_batch(
-    batch: &AttachedPtyBatch,
+    buffers: &mut PtyForwardBuffers,
     client: &mut impl Write,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
     mode: PtyForwardingMode,
 ) {
-    if batch.bytes.is_empty() {
+    let PtyForwardBuffers {
+        recycle: _,
+        raw,
+        normalized,
+    } = buffers;
+    if raw.is_empty() {
         return;
     }
-    let _ = forward_and_record_pty_output(&batch.bytes, client, terminal_state, profiler, mode);
+    let _ = forward_and_record_pty_output(raw, normalized, client, terminal_state, profiler, mode);
 }
 
 /// Forward whatever the reader thread still hands over once the child exited.
@@ -1435,6 +1522,7 @@ fn forward_attached_pty_batch(
 /// before the `Exit` frame goes out.
 fn final_drain_attached_pty_output(
     chunks: &mpsc::Receiver<AttachedPtyChunk>,
+    buffers: &mut PtyForwardBuffers,
     client: &mut impl Write,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
@@ -1451,7 +1539,8 @@ fn final_drain_attached_pty_output(
             Err(mpsc::RecvTimeoutError::Timeout) => return,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(AttachedPtyChunk::Eof),
         };
-        let batch = coalesce_attached_pty_output(chunks, first, ATTACHED_PTY_COALESCE_MAX_BYTES);
+        let batch =
+            coalesce_attached_pty_output(buffers, chunks, first, ATTACHED_PTY_COALESCE_MAX_BYTES);
         if batch.chunks > 0 {
             profiler.record_pty_drain(
                 batch.chunks,
@@ -1459,7 +1548,7 @@ fn final_drain_attached_pty_output(
                 batch.stop == AttachedPtyCoalesceStop::ByteBound,
             );
         }
-        forward_attached_pty_batch(&batch, client, terminal_state, profiler, mode);
+        forward_attached_pty_batch(buffers, client, terminal_state, profiler, mode);
         if batch.stop == AttachedPtyCoalesceStop::Ended || batch.chunks == 0 {
             return;
         }
@@ -1482,72 +1571,61 @@ fn finish_attach_profile(
 
 fn forward_and_record_pty_output(
     bytes: &[u8],
+    normalized: &mut Vec<u8>,
     client: &mut impl Write,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
     mode: PtyForwardingMode,
 ) -> bool {
-    let forwarded = normalize_and_write_pty_output(bytes, client, terminal_state, profiler, mode);
+    let forwarded =
+        normalize_and_write_pty_output(bytes, normalized, client, terminal_state, profiler, mode);
     let write_succeeded = forwarded.write_succeeded;
-    record_forwarded_pty_output(forwarded, terminal_state, profiler);
+    record_forwarded_pty_output(forwarded, normalized, terminal_state, profiler);
     write_succeeded
 }
 
 fn normalize_and_write_pty_output(
     bytes: &[u8],
+    normalized: &mut Vec<u8>,
     client: &mut impl Write,
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
     mode: PtyForwardingMode,
 ) -> ForwardedPtyOutput {
     let normalize_started = Instant::now();
-    let normalized = terminal_state.normalize_output(bytes);
+    terminal_state.normalize_output_into(bytes, normalized);
     let normalize_elapsed = normalize_started.elapsed();
-    match mode {
+    // What goes on the wire: the normalized form, or the raw bytes when the session
+    // forwards them as they are. Both are borrowed slices of memory the pump owns, so
+    // framing costs nothing and the buffer survives for the screen model below.
+    let wire: &[u8] = match mode {
         PtyForwardingMode::Normalized => {
-            trace_data_from_env("guest", "pty-to-host-normalized-output", &normalized);
-            let frame_bytes = normalized.len();
-            let frame = Frame::Data(normalized);
-
-            let frame_write_started = Instant::now();
-            let write_succeeded = write_frame(client, &frame).is_ok();
-            profiler.record_frame_write(frame_bytes, frame_write_started.elapsed());
-
-            let Frame::Data(parser_bytes) = frame else {
-                unreachable!("live PTY output frame must be data");
-            };
-            ForwardedPtyOutput {
-                parser_bytes,
-                write_succeeded,
-                normalize_elapsed,
-            }
+            trace_data_from_env("guest", "pty-to-host-normalized-output", normalized);
+            normalized
         }
         PtyForwardingMode::RawPassthrough => {
             trace_data_from_env("guest", "pty-to-host-raw-output", bytes);
-            trace_data_from_env("guest", "pty-to-parser-normalized-output", &normalized);
-            let frame_bytes = bytes.len();
-            let frame = Frame::Data(bytes.to_vec());
-
-            let frame_write_started = Instant::now();
-            let write_succeeded = write_frame(client, &frame).is_ok();
-            profiler.record_frame_write(frame_bytes, frame_write_started.elapsed());
-
-            ForwardedPtyOutput {
-                parser_bytes: normalized,
-                write_succeeded,
-                normalize_elapsed,
-            }
+            trace_data_from_env("guest", "pty-to-parser-normalized-output", normalized);
+            bytes
         }
+    };
+    let frame_write_started = Instant::now();
+    let write_succeeded = write_data_frame(client, wire).is_ok();
+    profiler.record_frame_write(wire.len(), frame_write_started.elapsed());
+    ForwardedPtyOutput {
+        write_succeeded,
+        normalize_elapsed,
     }
 }
 
 fn record_forwarded_pty_output(
     forwarded: ForwardedPtyOutput,
+    normalized: &[u8],
     terminal_state: &mut TerminalState,
     profiler: &mut GuestAttachProfiler,
 ) {
     let parser_started = Instant::now();
-    terminal_state.record_normalized_output_owned(forwarded.parser_bytes);
+    terminal_state.record_normalized_output(normalized);
     let parser_elapsed = parser_started.elapsed();
     profiler.record_terminal_processing(forwarded.normalize_elapsed, parser_elapsed);
 }
@@ -2022,8 +2100,10 @@ mod tests {
         let mut profiler = GuestAttachProfiler::new(true);
         let mut writer = Vec::new();
 
+        let mut normalized = Vec::new();
         let forwarded = normalize_and_write_pty_output(
             b"\x1b(0qx\x1b(B\n",
+            &mut normalized,
             &mut writer,
             &mut terminal_state,
             &mut profiler,
@@ -2031,7 +2111,7 @@ mod tests {
         );
 
         assert!(forwarded.write_succeeded);
-        assert_eq!(forwarded.parser_bytes.len(), "─│\n".len());
+        assert_eq!(normalized.len(), "─│\n".len());
         assert!(!terminal_state.screen_contents().contains("─│"));
         let mut cursor = std::io::Cursor::new(writer);
         assert_eq!(
@@ -2039,7 +2119,7 @@ mod tests {
             Some(Frame::Data("─│\n".as_bytes().to_vec()))
         );
 
-        record_forwarded_pty_output(forwarded, &mut terminal_state, &mut profiler);
+        record_forwarded_pty_output(forwarded, &normalized, &mut terminal_state, &mut profiler);
         assert!(terminal_state.screen_contents().contains("─│"));
     }
 
@@ -2050,8 +2130,10 @@ mod tests {
         let mut writer = Vec::new();
         let pty_bytes = b"\x1b(0qx\x1b(B\n";
 
+        let mut normalized = Vec::new();
         let forwarded = normalize_and_write_pty_output(
             pty_bytes,
+            &mut normalized,
             &mut writer,
             &mut terminal_state,
             &mut profiler,
@@ -2059,7 +2141,7 @@ mod tests {
         );
 
         assert!(forwarded.write_succeeded);
-        assert_eq!(forwarded.parser_bytes, "─│\n".as_bytes());
+        assert_eq!(normalized, "─│\n".as_bytes());
         assert!(!terminal_state.screen_contents().contains("─│"));
         let mut cursor = std::io::Cursor::new(writer);
         assert_eq!(
@@ -2067,7 +2149,7 @@ mod tests {
             Some(Frame::Data(pty_bytes.to_vec()))
         );
 
-        record_forwarded_pty_output(forwarded, &mut terminal_state, &mut profiler);
+        record_forwarded_pty_output(forwarded, &normalized, &mut terminal_state, &mut profiler);
         assert!(terminal_state.screen_contents().contains("─│"));
 
         let mut profile_output = Vec::new();
@@ -2092,8 +2174,10 @@ mod tests {
         let mut pty_bytes = b"\x1b(0qx\x1b(B\n".to_vec();
         pty_bytes.resize(300, b'.');
 
+        let mut normalized = Vec::new();
         let forwarded = normalize_and_write_pty_output(
             &pty_bytes,
+            &mut normalized,
             &mut writer,
             &mut terminal_state,
             &mut profiler,
@@ -2104,7 +2188,7 @@ mod tests {
         assert!(!terminal_state.screen_contents().contains("─│"));
         assert_eq!(writer.successful_writes(), 1);
 
-        record_forwarded_pty_output(forwarded, &mut terminal_state, &mut profiler);
+        record_forwarded_pty_output(forwarded, &normalized, &mut terminal_state, &mut profiler);
         assert!(terminal_state.screen_contents().contains("─│"));
     }
 
@@ -2147,7 +2231,9 @@ mod tests {
         let pty = Pty::open().unwrap();
         let stats = Arc::new(attach_profile::PtyReaderStats::new());
         let (sender, receiver) = mpsc::sync_channel(4);
-        let reader = AttachedPtyReader::spawn(pty.master, sender, stats.clone()).unwrap();
+        let (_recycle_sender, recycle_receiver) = mpsc::sync_channel(4);
+        let reader =
+            AttachedPtyReader::spawn(pty.master, sender, recycle_receiver, stats.clone()).unwrap();
         let mut slave = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2160,7 +2246,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !collected.windows(5).any(|window| window == b"hello") && Instant::now() < deadline {
             match receiver.recv_timeout(Duration::from_millis(200)) {
-                Ok(AttachedPtyChunk::Data(data)) => collected.extend_from_slice(&data),
+                Ok(AttachedPtyChunk::Data { buf, len }) => collected.extend_from_slice(&buf[..len]),
                 Ok(AttachedPtyChunk::Eof | AttachedPtyChunk::Failed) => break,
                 Err(_) => {}
             }
@@ -2179,7 +2265,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             match receiver.recv_timeout(Duration::from_millis(200)) {
-                Ok(AttachedPtyChunk::Data(data)) => collected.extend_from_slice(&data),
+                Ok(AttachedPtyChunk::Data { buf, len }) => collected.extend_from_slice(&buf[..len]),
                 Ok(AttachedPtyChunk::Eof | AttachedPtyChunk::Failed) => {
                     saw_end = true;
                     break;
@@ -2197,23 +2283,61 @@ mod tests {
     #[test]
     fn attached_pty_coalescing_stops_at_the_byte_bound() {
         let (sender, receiver) = mpsc::sync_channel(8);
+        let (recycle_sender, recycle_receiver) = mpsc::sync_channel(8);
         for _ in 0..3 {
             sender
-                .send(AttachedPtyChunk::Data(b"abcd".to_vec()))
+                .send(AttachedPtyChunk::Data {
+                    buf: b"abcd".to_vec(),
+                    len: 4,
+                })
                 .unwrap();
         }
 
-        let batch = coalesce_attached_pty_output(&receiver, None, 10);
+        let mut buffers = PtyForwardBuffers::new(recycle_sender);
+        let batch = coalesce_attached_pty_output(&mut buffers, &receiver, None, 10);
 
-        assert_eq!(batch.bytes, b"abcdabcdabcd".to_vec());
+        assert_eq!(buffers.raw, b"abcdabcdabcd".to_vec());
+        assert_eq!(batch.bytes, 12);
         assert_eq!(batch.chunks, 3);
         assert_eq!(batch.stop, AttachedPtyCoalesceStop::ByteBound);
         assert_eq!(batch.stop.as_trace_value(), "byte_bound");
+        // Every chunk's buffer is handed back for the reader to reuse, so a session
+        // does not allocate one per read.
+        assert_eq!(recycle_receiver.try_iter().count(), 3);
 
-        let empty = coalesce_attached_pty_output(&receiver, None, 10);
-        assert!(empty.bytes.is_empty());
+        let empty = coalesce_attached_pty_output(&mut buffers, &receiver, None, 10);
+        assert!(
+            buffers.raw.is_empty(),
+            "the buffer is cleared for the next round"
+        );
+        assert_eq!(empty.bytes, 0);
         assert_eq!(empty.chunks, 0);
         assert_eq!(empty.stop, AttachedPtyCoalesceStop::Empty);
+    }
+
+    #[test]
+    fn a_recycled_read_buffer_carries_nothing_from_the_previous_read() {
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let (recycle_sender, recycle_receiver) = mpsc::sync_channel(8);
+        let mut buffers = PtyForwardBuffers::new(recycle_sender);
+
+        // One pooled buffer, filled twice: the chunk carries its own length, so the
+        // bytes past `len` - a previous read's - must never reach a frame.
+        let mut buf = vec![0u8; 16];
+        buf[..8].copy_from_slice(b"first...");
+        sender.send(AttachedPtyChunk::Data { buf, len: 5 }).unwrap();
+
+        coalesce_attached_pty_output(&mut buffers, &receiver, None, 1 << 20);
+        assert_eq!(buffers.raw, b"first".to_vec());
+
+        // The same buffer comes back and is filled with a longer read over the same
+        // bytes, so a frame built from the stale tail would say so.
+        let mut buf: Vec<u8> = recycle_receiver.try_recv().expect("the buffer came back");
+        buf[..8].copy_from_slice(b"second..");
+        sender.send(AttachedPtyChunk::Data { buf, len: 6 }).unwrap();
+        coalesce_attached_pty_output(&mut buffers, &receiver, None, 1 << 20);
+        assert_eq!(buffers.raw, b"second".to_vec(), "only this read's bytes");
+        assert_eq!(recycle_receiver.try_iter().count(), 1);
     }
 
     #[test]

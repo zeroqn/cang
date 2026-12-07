@@ -245,3 +245,55 @@ counter in place for the arm that decides it properly. What the three runs *do* 
 is that the parse is a real 40 % of the pump's CPU and that moving it costs nothing in
 correctness: the bytes agree (ratio 101-105 in every run) and the repaint still works.
 
+## Allocation on the forwarding path: what it cost, and what it bought
+
+Asked whether reducing allocation speeds the path up, the honest answer is a split one:
+one stage got measurably cheaper, one removed the largest *count* of allocations without a
+separate number, and two removed allocations that the frame path had already avoided.
+
+What a forwarded frame allocated before, on the pump thread:
+
+| # | allocation | where |
+|---|---|---|
+| 1 | one `Vec` per PTY read, 16 KiB (`buf[..n].to_vec()`) | reader thread, ~120 000/min in a storm |
+| 2 | one `Vec` per coalesced batch | pump, once per frame |
+| 3 | one `Vec::with_capacity(len)` per frame in the normalizer | pump, once per frame |
+| 4 | `Frame::Data(payload)` - a move, not a copy, in Normalized mode; a copy in RawPassthrough | pump |
+
+Now: the reader takes a buffer from a pool the pump refills (each chunk's buffer goes back
+as soon as its bytes are copied), the coalescer appends into a buffer the pump keeps, the
+normalizer appends into another (`normalize_into`, capacity reused), the protocol frames a
+borrowed slice (`write_data_frame`), and the inline screen model parses the borrowed slice
+instead of copying it (that copy was a regression from the screen-model commit). A
+steady-state session now allocates nothing per frame.
+
+Measured live, two paired 60 s storms (this build against its own parent, alternating):
+
+| run | MB forwarded | normalizer | frame write | parse |
+|---|---|---|---|---|
+| before-1 | 506.4 | 3147 ms | 5458 ms | 11 624 ms |
+| after-1 | 458.9 | **1695 ms** | 5683 ms | 12 664 ms |
+| before-2 | 474.0 | 2140 ms | 5563 ms | 12 406 ms |
+| after-2 | 554.5 | **1691 ms** | 5765 ms | 13 085 ms |
+
+Per forwarded MB the normalizer falls from 4.5-6.2 us to 3.0-3.7 us - **35-40 % less**, and
+the only stage that moved, exactly the one whose allocation was removed. Frame writes are
+unchanged, as predicted: in Normalized mode that frame's `Vec` was already moved into the
+`Frame`, so framing from a slice removes nothing there. Parse time tracks bytes, not the
+build. Byte accounting is identical on both (guest forwarded vs host received 104-105 %,
+the framing overhead) and no run stalled, so the recycling neither lost nor duplicated a
+byte; a unit test pins that a recycled buffer carrying a shorter read never leaks the
+previous read's tail into a frame.
+
+Two corrections recorded rather than glossed:
+
+- **`pump_mb_per_cpu_s` is the host-side PTY path, not the guest pump.** The guest pump's
+  threads live inside the guest kernel's vCPUs (`init.krun`, excluded by the metric), so a
+  guest stage timing and this metric are in different processes. Reading the two tables
+  together, as if the guest's `normalize_total_us` were part of the host sum, adds up to
+  more CPU than the host report shows - which is correct, and was a tempting wrong reading.
+- **Allocation counts are not instrumented.** musl has no `mallinfo`, and a counting global
+  allocator in the guest binary is a bigger change than the fix it would measure. The
+  reader's recycling is therefore a mechanism plus its test, not a number; the normalizer's
+  saving is the number.
+
