@@ -152,8 +152,43 @@ pre-fix code (verified by restoring it) and pass after.
   keystroke waited an extra round for a writability report about bytes it had already
   produced.
 
-What the live runs above say about them: the stream survives (byte agreement), and the
-interactive median is 2 ms against a 0-1 ms no-cang floor. Their *size* is not measured -
-`write_frame`'s saving is a syscall count (a host-only test counts the writes), the
-relay's is one loop iteration no VM-free test can time, and the queue's is a memmove
-volume that only shows as pump CPU per byte, which this arm does not sample.
+What the live runs say about them: the stream survives (byte agreement in every run),
+and the interactive median is 2 ms against `--control`'s 0-1 ms floor. What they are
+*worth* is measured below, and on this workload it is: not much, yet.
+
+## Cost per byte: in the arm, and indistinguishable between the builds
+
+A byte rate cannot price a per-frame cost: a storm that is not CPU-bound reports the
+payload's pace. So the arm now turns the guest probe's per-thread `schedstat` runtime
+into **`pump_mb_per_cpu_s`** - the PTY-path threads' (`session-pty*`, `cang-pty-*`)
+runtime against the guest's own forwarded bytes (`pump_bytes`), run_delay excluded - and
+proves the parser on a known fixture (two threads, 1.5 s of runtime) before spending a
+boot, the way it already proves the tap.
+
+Three paired storm runs, builds alternating so a slow host phase cannot land on one of
+them (6 writers, 40 frames/burst, 50 ms quiet, 60 s, `--schedstat on`):
+
+| pair | this build MB / pump-CPU-s | HEAD MB / pump-CPU-s |
+|---|---|---|
+| 1 | 43.81 | 41.43 |
+| 2 | 38.49 | 38.87 |
+| 3 | 45.76 | 43.03 |
+| mean | **42.69** | **41.11** |
+
+Pair-to-pair spread is ±8 %, the difference between the builds +4 %: **the per-frame
+work this change removes does not show up as pump CPU per byte on this workload.** What
+does show, in the same rows, is where the pump's runtime actually goes - the per-byte
+normalizer and the 2000-row vt100 screen model (untouched here) plus the payload's own
+pacing, against which three syscalls becoming one and one payload copy disappearing are
+small. The first single-run pair (39.95 against 46.85) was noise; it is recorded so it is
+not quoted later.
+
+## The TUI lane's outliers are the host, not the build
+
+In the same session the `--tui interactive` arm went from 0 lost probes with p95 3-7 ms to
+about 25 % lost with p95 ~3.3 s and maxima near 5 s - **on both builds, and with the
+guest probe off as well as on** (63 of 276 lost with `--schedstat` off, 74 with it on,
+same honest p50 of 2 ms in both). Neither the probe nor either build owns that: a host
+that has booted a dozen 13 GiB guests is a different host, and one TUI run cannot carry a
+regression claim in either direction. What does hold in every run: **p50 2 ms** on both
+builds, `--control` 0-1 ms.

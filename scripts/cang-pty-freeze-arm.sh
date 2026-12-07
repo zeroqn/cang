@@ -122,7 +122,11 @@ Options:
                         guest into <cwd>/<probe-name> (default off). The guest
                         writes it through /workspace, so the host reads it after
                         the run: it separates "the pump lost CPU" from "the
-                        writers produced less".
+                        writers produced less". With it on, the arm also turns the
+                        PTY threads' runtime into `pump_mb_per_cpu_s` - the cost per
+                        forwarded byte, which is the number a byte rate cannot give
+                        (a burst that is not CPU-bound reports the payload's rate,
+                        not the path's).
   --launch-cwd DIR      where to launch from, i.e. what /workspace is (default
                         <out-dir>/ws, kept empty so the probe file is isolated)
   --probe-name NAME     the probe's file name in /workspace (default
@@ -329,7 +333,12 @@ probe() {
     # while the pump was busy in another process.
     for d in /proc/[0-9]*/task/[0-9]*; do
       [ -r "$d/schedstat" ] || continue
-      c=$(tr -d '\n' < "$d/comm" 2>/dev/null)
+      # `read` is a builtin: one file read per thread instead of a `tr` fork. The
+      # probe scans every thread in the guest once a second, so forking per thread
+      # was hundreds of processes a second on the guest's own CPU. (It is not the
+      # explanation for the TUI lane's lost probes: the same losses and multi-second
+      # maxima appear with this probe off, on both builds.)
+      IFS= read -r c < "$d/comm" 2>/dev/null
       case "$c" in
         cang-*|session-pty*|init.krun|kworker*) ;;
         *) continue ;;
@@ -530,6 +539,46 @@ if [ "${st_probes:-0}" -ne 2 ] || [ "${st_echoes:-0}" -ne 2 ] || [ "${st_worst:-
 fi
 say "tap self-test: 2 probes, 2 echoes, worst round trip ${st_worst}ms"
 
+# The PTY path's CPU, from the guest probe's own per-thread schedstat rows. This is
+# the cost per byte: a storm that is not CPU-bound reports the payload's rate, so a
+# rate cannot say whether a change made the path cheaper - pump runtime per forwarded
+# byte can. The rows are `<s>\tpump\t<comm>:<pid/tid>\t<runtime_ns> <delay_ns>
+# <slices>\t<state>\t<wchan>`; the threads that carry this path are `session-pty*`
+# (the pump and its input thread) and `cang-pty-*` (the reader), and the probe's other
+# matches (`init.krun`, `kworker*`) are counted separately because they are the boot,
+# not the forwarding.
+probe_cpu_ns() {
+  awk -F'\t' '
+    $2 == "pump" {
+      split($3, parts, ":")
+      comm = parts[1]
+      if (comm !~ /^session-pty/ && comm !~ /^cang-pty/) next
+      split($4, values, " ")
+      runtime = values[1] + 0
+      if (!(comm in lo) || runtime < lo[comm]) lo[comm] = runtime
+      if (!(comm in hi) || runtime > hi[comm]) hi[comm] = runtime
+    }
+    END { for (comm in hi) total += hi[comm] - lo[comm]; printf "%d\n", total }
+  ' "$1" 2>/dev/null
+}
+# Proved before a boot is spent: three rows with known deltas (two threads, 1 s and
+# 0.5 s of runtime) must total 1.5 s, and the noise rows must not be counted.
+probe_fixture="$out_dir/probe-fixture.tsv"
+cat > "$probe_fixture" <<'ROWS'
+1	pump	session-pty-port-pump:1/1000	0 0 10	1	futex
+2	pump	session-pty-port-pump:1/1000	1000000000 0 10	1	futex
+3	pump	cang-pty-reader:1/1001	0 0 5	1	pipe_read
+4	pump	cang-pty-reader:1/1001	500000000 0 5	1	pipe_read
+5	pump	init.krun:1/1	9000000000 0 1	1	ep_poll
+6	pump	kworker/0:1	9000000000 0 1	1	worker
+ROWS
+fixture_ns="$(probe_cpu_ns "$probe_fixture")"
+if [ "${fixture_ns:-0}" -ne 1500000000 ]; then
+  say "probe parser self-test failed: expected 1500000000 ns, computed ${fixture_ns:-<none>}"
+  die "the guest probe parser is broken, so a cost figure would be invented"
+fi
+say "probe parser self-test: 1500000000 ns from known per-thread deltas"
+
 # A storm has no answer source for a keystroke: the generated writers never read
 # stdin, and the payload puts the guest's pty in raw mode (`-echo`), so neither the
 # line discipline nor a payload paints anything back. Measured: 0-1 answered out of
@@ -617,7 +666,7 @@ while :; do
   s=$(( $(date +%s) - t0 ))
   for d in /proc/[0-9]*/task/[0-9]*; do
     [ -r "$d/schedstat" ] || continue
-    c=$(tr -d '\n' < "$d/comm" 2>/dev/null)
+    IFS= read -r c < "$d/comm" 2>/dev/null
     case "$c" in
       cang-*|session-pty*|init.krun|kworker*) ;;
       *) continue ;;
@@ -1083,6 +1132,16 @@ if [ "$schedstat" -eq 1 ]; then
   if [ -s "$launch_cwd/$probe_name" ]; then
     cp "$launch_cwd/$probe_name" "$out_dir/$probe_name" 2>/dev/null
     echo "schedstat_rows=$(wc -l < "$out_dir/$probe_name") path=$out_dir/$probe_name" \
+      >> "$out_dir/report.txt"
+    # The path's cost per byte, from the same file. `pump_bytes` is the guest's own
+    # account of what it forwarded, so the quotient is per forwarded byte, not per
+    # byte the host happened to read.
+    cpu_ns="$(probe_cpu_ns "$out_dir/$probe_name")"
+    cost="$(awk -v ns="${cpu_ns:-0}" -v bytes="${pump_bytes:-0}" 'BEGIN {
+      if (ns <= 0 || bytes <= 0) { print "pump_mb_per_cpu_s=unknown"; exit }
+      printf "pump_mb_per_cpu_s=%.2f", (bytes / 1048576.0) / (ns / 1e9)
+    }')"
+    echo "pump_cpu_ns=${cpu_ns:-0} $cost (the session-pty*/cang-pty-* threads; run_delay excluded)" \
       >> "$out_dir/report.txt"
   else
     echo "schedstat=missing (the guest wrote no probe to /workspace/$probe_name)" \
