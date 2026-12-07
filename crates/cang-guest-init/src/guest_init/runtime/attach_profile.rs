@@ -80,6 +80,94 @@ impl PtyReaderStats {
     }
 }
 
+/// The input lane's own account, measured where the work happens.
+///
+/// A keystroke the pump reads from the port has two possible routes: straight into the
+/// pty from the pump (the direct lane), or through the input thread (the fallback, which
+/// exists because a full tty would otherwise park the pump). The two cost different
+/// things, and a lever on this lane moves one of them: the hand-off is a channel send
+/// plus a wake, the write is the syscall either way. So they are counted separately and
+/// a run says which route it took.
+#[derive(Debug, Default)]
+pub(in crate::guest_init::runtime) struct InputLaneStats {
+    direct_frames: AtomicU64,
+    direct_bytes: AtomicU64,
+    direct_write_total_nanos: AtomicU64,
+    direct_write_max_nanos: AtomicU64,
+    handed_frames: AtomicU64,
+    handed_bytes: AtomicU64,
+    handoff_total_nanos: AtomicU64,
+    handoff_max_nanos: AtomicU64,
+    write_total_nanos: AtomicU64,
+    write_max_nanos: AtomicU64,
+}
+
+/// A plain copy of [`InputLaneStats`] for the single-threaded report.
+#[derive(Debug, Clone, Copy, Default)]
+pub(in crate::guest_init::runtime) struct InputLaneSnapshot {
+    pub(in crate::guest_init::runtime) direct_frames: u64,
+    pub(in crate::guest_init::runtime) direct_bytes: u64,
+    pub(in crate::guest_init::runtime) direct_write_total: Duration,
+    pub(in crate::guest_init::runtime) direct_write_max: Duration,
+    pub(in crate::guest_init::runtime) handed_frames: u64,
+    pub(in crate::guest_init::runtime) handed_bytes: u64,
+    pub(in crate::guest_init::runtime) handoff_total: Duration,
+    pub(in crate::guest_init::runtime) handoff_max: Duration,
+    pub(in crate::guest_init::runtime) write_total: Duration,
+    pub(in crate::guest_init::runtime) write_max: Duration,
+}
+
+impl InputLaneStats {
+    pub(in crate::guest_init::runtime) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bytes the pump wrote into the pty itself.
+    pub(in crate::guest_init::runtime) fn record_direct(&self, bytes: usize, write: Duration) {
+        self.direct_frames.fetch_add(1, Ordering::Relaxed);
+        self.direct_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.direct_write_total_nanos
+            .fetch_add(write.as_nanos() as u64, Ordering::Relaxed);
+        raise_max(&self.direct_write_max_nanos, write);
+    }
+
+    /// Bytes handed to the input thread: what the hand-off cost and what its write cost.
+    pub(in crate::guest_init::runtime) fn record_handed(
+        &self,
+        bytes: usize,
+        handoff: Duration,
+        write: Duration,
+    ) {
+        self.handed_frames.fetch_add(1, Ordering::Relaxed);
+        self.handed_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.handoff_total_nanos
+            .fetch_add(handoff.as_nanos() as u64, Ordering::Relaxed);
+        self.write_total_nanos
+            .fetch_add(write.as_nanos() as u64, Ordering::Relaxed);
+        raise_max(&self.handoff_max_nanos, handoff);
+        raise_max(&self.write_max_nanos, write);
+    }
+
+    pub(in crate::guest_init::runtime) fn snapshot(&self) -> InputLaneSnapshot {
+        InputLaneSnapshot {
+            direct_frames: self.direct_frames.load(Ordering::Relaxed),
+            direct_bytes: self.direct_bytes.load(Ordering::Relaxed),
+            direct_write_total: Duration::from_nanos(
+                self.direct_write_total_nanos.load(Ordering::Relaxed),
+            ),
+            direct_write_max: Duration::from_nanos(
+                self.direct_write_max_nanos.load(Ordering::Relaxed),
+            ),
+            handed_frames: self.handed_frames.load(Ordering::Relaxed),
+            handed_bytes: self.handed_bytes.load(Ordering::Relaxed),
+            handoff_total: Duration::from_nanos(self.handoff_total_nanos.load(Ordering::Relaxed)),
+            handoff_max: Duration::from_nanos(self.handoff_max_nanos.load(Ordering::Relaxed)),
+            write_total: Duration::from_nanos(self.write_total_nanos.load(Ordering::Relaxed)),
+            write_max: Duration::from_nanos(self.write_max_nanos.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(in crate::guest_init::runtime) struct GuestAttachProfiler {
     enabled: bool,
@@ -109,6 +197,16 @@ pub(in crate::guest_init::runtime) struct GuestAttachProfiler {
     frames: u64,
     screen_batches: u64,
     screen_drops: u64,
+    input_direct_frames: u64,
+    input_direct_bytes: u64,
+    input_direct_write_total: Duration,
+    input_direct_write_max: Duration,
+    input_handed_frames: u64,
+    input_handed_bytes: u64,
+    input_handoff_total: Duration,
+    input_handoff_max: Duration,
+    input_write_total: Duration,
+    input_write_max: Duration,
 }
 
 impl GuestAttachProfiler {
@@ -123,6 +221,27 @@ impl GuestAttachProfiler {
         if self.enabled {
             self.pty_readable += 1;
         }
+    }
+
+    /// Fold the input lane's account into the profile: what the hand-off cost, what the
+    /// pty write cost, and how many keystroke frames there were to average over.
+    pub(in crate::guest_init::runtime) fn merge_input_lane(
+        &mut self,
+        snapshot: &InputLaneSnapshot,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.input_direct_frames = snapshot.direct_frames;
+        self.input_direct_bytes = snapshot.direct_bytes;
+        self.input_direct_write_total = snapshot.direct_write_total;
+        self.input_direct_write_max = snapshot.direct_write_max;
+        self.input_handed_frames = snapshot.handed_frames;
+        self.input_handed_bytes = snapshot.handed_bytes;
+        self.input_handoff_total = snapshot.handoff_total;
+        self.input_handoff_max = snapshot.handoff_max;
+        self.input_write_total = snapshot.write_total;
+        self.input_write_max = snapshot.write_max;
     }
 
     /// Fold the screen model's own account into the profile: the parse it did (on a
@@ -234,7 +353,7 @@ impl GuestAttachProfiler {
 
     fn summary_line(&self) -> String {
         format!(
-            "cang attach profile role=guest pty_readable={} pty_reads={} pty_bytes={} pty_read_max_bytes={} pty_read_avg_bytes={} pty_read_saturated_count={} pty_drain_events={} pty_drain_would_block_count={} pty_drain_bound_hit_count={} pty_drain_reads_max={} pty_drain_coalesced_events={} pty_drain_coalesced_reads={} pty_read_total_us={} pty_read_max_us={} normalize_parse_total_us={} normalize_parse_max_us={} normalize_total_us={} normalize_max_us={} parser_total_us={} parser_max_us={} frame_write_total_us={} frame_write_max_us={} frame_bytes={} frame_max_bytes={} frame_avg_bytes={} frames={} screen_batches={} screen_drops={}",
+            "cang attach profile role=guest pty_readable={} pty_reads={} pty_bytes={} pty_read_max_bytes={} pty_read_avg_bytes={} pty_read_saturated_count={} pty_drain_events={} pty_drain_would_block_count={} pty_drain_bound_hit_count={} pty_drain_reads_max={} pty_drain_coalesced_events={} pty_drain_coalesced_reads={} pty_read_total_us={} pty_read_max_us={} normalize_parse_total_us={} normalize_parse_max_us={} normalize_total_us={} normalize_max_us={} parser_total_us={} parser_max_us={} frame_write_total_us={} frame_write_max_us={} frame_bytes={} frame_max_bytes={} frame_avg_bytes={} frames={} screen_batches={} screen_drops={} input_direct_frames={} input_direct_bytes={} input_direct_write_total_us={} input_direct_write_max_us={} input_handed_frames={} input_handed_bytes={} input_handoff_total_us={} input_handoff_max_us={} input_write_total_us={} input_write_max_us={}",
             self.pty_readable,
             self.pty_reads,
             self.pty_bytes,
@@ -263,7 +382,29 @@ impl GuestAttachProfiler {
             self.frames,
             self.screen_batches,
             self.screen_drops,
+            self.input_direct_frames,
+            self.input_direct_bytes,
+            duration_micros(self.input_direct_write_total),
+            duration_micros(self.input_direct_write_max),
+            self.input_handed_frames,
+            self.input_handed_bytes,
+            duration_micros(self.input_handoff_total),
+            duration_micros(self.input_handoff_max),
+            duration_micros(self.input_write_total),
+            duration_micros(self.input_write_max),
         )
+    }
+}
+
+/// Raise an atomic maximum the way the reader stats do, without a lock.
+fn raise_max(target: &AtomicU64, value: Duration) {
+    let nanos = value.as_nanos() as u64;
+    let mut current = target.load(Ordering::Relaxed);
+    while nanos > current {
+        match target.compare_exchange_weak(current, nanos, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(seen) => current = seen,
+        }
     }
 }
 

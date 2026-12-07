@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
@@ -911,6 +911,7 @@ fn serve_attached_client_over_port(
         reader_stats.clone(),
     )?;
     let mut pty_input = PtyInputThread::spawn(master)?;
+    let input_stats = pty_input.stats();
     let fd_env = fdwatch::ProcFdEnv;
     let mut fd_watch = fdwatch::FdWatch::new(fdwatch::DEFAULT_WATCH_INTERVAL);
     let mut frames: Vec<Frame> = Vec::new();
@@ -997,7 +998,12 @@ fn serve_attached_client_over_port(
         }
         if host_gone {
             let _ = profiler.report_to(&mut std::io::stderr().lock());
-            finish_attach_profile(&mut profiler, &reader_stats, &terminal_state.screen);
+            finish_attach_profile(
+                &mut profiler,
+                &reader_stats,
+                &input_stats,
+                &terminal_state.screen,
+            );
             reader.shutdown(chunk_receiver);
             pty_input.shutdown();
             return Ok(ClientResult::Ended);
@@ -1055,7 +1061,12 @@ fn serve_attached_client_over_port(
             // timings at all - the reason a profiling boot kept finding only the
             // host's line. Report here too, before the counters are folded away.
             let _ = profiler.report_to(&mut std::io::stderr().lock());
-            finish_attach_profile(&mut profiler, &reader_stats, &terminal_state.screen);
+            finish_attach_profile(
+                &mut profiler,
+                &reader_stats,
+                &input_stats,
+                &terminal_state.screen,
+            );
             reader.shutdown(chunk_receiver);
             pty_input.shutdown();
             return Ok(ClientResult::ChildExited(code));
@@ -1111,28 +1122,64 @@ enum ClientResult {
     ChildExited(i32),
 }
 
-/// PTY input for the console-port session, on its own thread.
+/// PTY input for the console-port session: a direct write on the pump when the tty
+/// has room, and a thread for everything else.
 ///
-/// Writing host input into the pty can block (a payload that stops reading fills
-/// the buffer), and the pump must not block there: it is the only thing that
-/// forwards output, reaps the payload and reports its exit. The vsock arm has
-/// always done this with a dedicated input thread; the port arm now matches it.
-/// The channel is unbounded so the pump can never park on the hand-off; in
-/// practice it holds what the transport has already buffered.
+/// Writing host input into the pty can block (a payload that stops reading fills the
+/// buffer), and the pump must not block there: it is the only thing that forwards
+/// output, reaps the payload and reports its exit. So the thread exists, and the
+/// session's master is non-blocking for its whole life: the pump writes a keystroke
+/// straight into the tty when it takes the bytes, and hands the rest to the thread.
+///
+/// Measured on the threaded-only shape (466 keystrokes in a 40 s interactive run):
+/// 311 us of hand-off and 221 us of write per keystroke - the hand-off is a channel
+/// send plus a wake, and it is the half this removes.
+///
+/// Ordering is what makes this safe to do at all. `pending` counts frames the thread
+/// has been given and not finished, so the pump writes directly only when nothing is
+/// queued ahead of it; a frame the tty only partly takes is handed over whole-tail
+/// first, and the next frame finds `pending > 0` and queues behind it. Resizes go
+/// through the thread and count too, so a resize never lands after a keystroke that
+/// overtook it.
 enum PtyInput {
-    Data(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
+    /// Keystroke bytes, stamped by the pump when it read the frame: the gap to the
+    /// thread's own `Instant::now()` is the hand-off a lever on this lane must shrink.
+    Data {
+        bytes: Vec<u8>,
+        queued: Instant,
+    },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
 }
 
 struct PtyInputThread {
+    /// A second descriptor for the same (non-blocking) master: the direct lane.
+    direct: File,
     sender: mpsc::Sender<PtyInput>,
+    /// Frames given to the thread and not finished - zero means the tty is idle and
+    /// the pump may write into it directly without overtaking anything.
+    pending: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
+    stats: Arc<attach_profile::InputLaneStats>,
 }
 
 impl PtyInputThread {
     fn spawn(master: &File) -> Result<Self> {
+        // The direct lane writes into the master and must never park there, so the
+        // requirement lives here rather than in the caller: a lane spawned on a blocking
+        // master would block the pump on the first full tty, which is the 20 KB wedge
+        // this thread exists to prevent. Every handler of the description tolerates
+        // `EAGAIN` (this thread's writer, the reader, the detached drain).
+        set_nonblocking(master.as_raw_fd(), true)?;
         let mut writer = duplicate_file(master)?;
+        let direct = duplicate_file(master)?;
         let (sender, receiver) = mpsc::channel::<PtyInput>();
+        let stats = Arc::new(attach_profile::InputLaneStats::new());
+        let thread_stats = stats.clone();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let thread_pending = pending.clone();
         let handle = thread::Builder::new()
             .name("session-pty-port-input".to_owned())
             .spawn(move || {
@@ -1142,16 +1189,26 @@ impl PtyInputThread {
                 );
                 while let Ok(frame) = receiver.recv() {
                     match frame {
-                        PtyInput::Data(data) => {
-                            if let Err(err) = write_all_retrying_would_block(&mut writer, &data) {
-                                eprintln!(
-                                    "cang-guest-init: failed to write session PTY input: {err:#}"
-                                );
+                        PtyInput::Data { bytes, queued } => {
+                            let handoff = queued.elapsed();
+                            let write_started = Instant::now();
+                            let written =
+                                write_all_retrying_would_block(&mut writer, &bytes).is_ok();
+                            thread_stats.record_handed(
+                                bytes.len(),
+                                handoff,
+                                write_started.elapsed(),
+                            );
+                            thread_pending.fetch_sub(1, Ordering::SeqCst);
+                            if !written {
+                                eprintln!("cang-guest-init: failed to write session PTY input");
                                 return;
                             }
                         }
                         PtyInput::Resize { rows, cols } => {
-                            if let Err(err) = set_winsize(writer.as_raw_fd(), rows, cols) {
+                            let resized = set_winsize(writer.as_raw_fd(), rows, cols);
+                            thread_pending.fetch_sub(1, Ordering::SeqCst);
+                            if let Err(err) = resized {
                                 eprintln!(
                                     "cang-guest-init: failed to size the session PTY: {err:#}"
                                 );
@@ -1163,17 +1220,76 @@ impl PtyInputThread {
             })
             .context("failed to spawn the console-port PTY input thread")?;
         Ok(Self {
+            direct,
             sender,
+            pending,
             handle: Some(handle),
+            stats,
         })
     }
 
-    fn data(&self, data: Vec<u8>) {
-        let _ = self.sender.send(PtyInput::Data(data));
+    /// Write a keystroke into the pty, directly when the tty takes it whole.
+    fn data(&mut self, bytes: Vec<u8>) {
+        if self.pending.load(Ordering::SeqCst) == 0 {
+            let write_started = Instant::now();
+            match write_until_full(&mut self.direct, &bytes) {
+                Ok(written) if written == bytes.len() => {
+                    self.stats
+                        .record_direct(bytes.len(), write_started.elapsed());
+                    return;
+                }
+                Ok(written) => {
+                    // The tty filled part-way: its tail goes to the thread, and the next
+                    // frame queues behind it rather than overtaking it.
+                    trace_event_from_env(
+                        "guest",
+                        "pty-direct-input-partial",
+                        &format!("written={written} of={}", bytes.len()),
+                    );
+                    self.stats.record_direct(written, write_started.elapsed());
+                    self.hand_off(bytes[written..].to_vec());
+                }
+                Err(err) => {
+                    // The thread reports a real write error; it gets the whole frame so
+                    // it sees it and says so once.
+                    trace_event_from_env(
+                        "guest",
+                        "pty-direct-input-failed",
+                        &format!("reason={err}"),
+                    );
+                    self.hand_off(bytes);
+                }
+            }
+            return;
+        }
+        self.hand_off(bytes);
+    }
+
+    fn hand_off(&self, bytes: Vec<u8>) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self
+            .sender
+            .send(PtyInput::Data {
+                bytes,
+                queued: Instant::now(),
+            })
+            .is_err()
+        {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn stats(&self) -> Arc<attach_profile::InputLaneStats> {
+        self.stats.clone()
     }
 
     fn resize(&self, rows: u16, cols: u16) {
-        let _ = self.sender.send(PtyInput::Resize { rows, cols });
+        // Through the thread, and counted: a resize must not land behind a keystroke the
+        // pump wrote directly after it was queued.
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.sender.send(PtyInput::Resize { rows, cols }).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Stop handing input over. The thread is deliberately *not* joined: it may
@@ -1409,6 +1525,9 @@ fn attached_pty_reader_loop(
                 wake_pump(&wake);
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            // The master is non-blocking (see the session's own note): a wakeup that
+            // finds nothing queued is not an error, and not the end of the stream.
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
             // A master whose slave side closed reports `EIO` in place of EOF.
             Err(err) if err.raw_os_error() == Some(libc::EIO) => {
                 let _ = chunks.send(AttachedPtyChunk::Eof);
@@ -1567,9 +1686,11 @@ fn final_drain_attached_pty_output(
 fn finish_attach_profile(
     profiler: &mut GuestAttachProfiler,
     reader_stats: &Arc<attach_profile::PtyReaderStats>,
+    input_stats: &Arc<attach_profile::InputLaneStats>,
     screen: &ScreenModel,
 ) {
     profiler.merge_pty_reader(&reader_stats.snapshot());
+    profiler.merge_input_lane(&input_stats.snapshot());
     // The parse runs on the screen worker when the model is threaded, so this is the
     // only place its cost can be reported beside the pump's own timings.
     let stats = screen.stats();
@@ -1662,6 +1783,26 @@ fn stop_client_input(
     let _ = input_thread.join();
 }
 
+/// Write as much as the descriptor takes without blocking, and report how much that
+/// was. `WouldBlock` is the answer, not an error: it means the tty is full and the
+/// remainder has to go to the blocking writer.
+fn write_until_full(file: &mut File, mut data: &[u8]) -> Result<usize> {
+    let mut written = 0;
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => bail!("failed to write PTY input: zero-length write"),
+            Ok(n) => {
+                written += n;
+                data = &data[n..];
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => return Err(err).context("failed to write PTY input directly"),
+        }
+    }
+    Ok(written)
+}
+
 fn write_all_retrying_would_block(file: &mut File, mut data: &[u8]) -> Result<()> {
     while !data.is_empty() {
         match file.write(data) {
@@ -1684,10 +1825,12 @@ fn write_all_retrying_would_block(file: &mut File, mut data: &[u8]) -> Result<()
 
 fn drain_detached_pty_output(master_fd: RawFd, terminal_state: &mut TerminalState) -> Result<()> {
     let mut file = duplicate_fd(master_fd)?;
+    // The mode is set here rather than assumed, because this also runs before the
+    // session has an input lane. It is deliberately *not* restored: the descriptor
+    // shares the master's description with the pump's own input write, and putting
+    // blocking back would let that write park the thread that forwards output.
     set_nonblocking(file.as_raw_fd(), true)?;
-    let result = drain_nonblocking(&mut file, terminal_state);
-    let restore_result = set_nonblocking(file.as_raw_fd(), false);
-    result.and(restore_result)
+    drain_nonblocking(&mut file, terminal_state)
 }
 
 fn drain_nonblocking(file: &mut File, terminal_state: &mut TerminalState) -> Result<()> {
@@ -2940,6 +3083,102 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "neither the hand-off nor the shutdown may wait on the PTY"
         );
+    }
+
+    #[test]
+    fn a_keystroke_goes_straight_into_a_tty_that_takes_it() {
+        // The direct lane exists because the hand-off costs a channel send plus a wake
+        // (measured live at 311 us per keystroke). A pty whose slave is read takes the
+        // bytes whole, so the pump writes them itself and nothing is handed over.
+        let pty = Pty::open().expect("pty");
+        let mut input = PtyInputThread::spawn(&pty.master).expect("input thread");
+        let stats = input.stats();
+        let mut slave = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&pty.slave_path)
+            .expect("slave");
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            loop {
+                match std::io::Read::read(&mut slave, &mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        for _ in 0..4 {
+            input.data(vec![b'k'; 8]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stats.snapshot().direct_frames < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot.direct_frames, 4,
+            "every keystroke went direct: {snapshot:?}"
+        );
+        assert_eq!(snapshot.direct_bytes, 32);
+        assert_eq!(snapshot.handed_frames, 0, "nothing was handed over");
+        assert!(
+            snapshot.direct_write_max > Duration::ZERO,
+            "the write still takes time: {snapshot:?}"
+        );
+        input.shutdown();
+    }
+
+    #[test]
+    fn a_full_tty_hands_the_rest_over_instead_of_parking_the_pump() {
+        // The 20 KB wedge: a payload that stops reading fills the tty, and the thread
+        // that used to be the only writer parked there for ever. The pump now writes
+        // what the tty takes and hands the remainder over, so a full tty costs a
+        // hand-off - and the call returns instead of blocking.
+        let pty = Pty::open().expect("pty");
+        let mut input = PtyInputThread::spawn(&pty.master).expect("input thread");
+        let stats = input.stats();
+        // Nothing reads the slave, so the tty fills and stays full. A burst in the shape
+        // of the repro: several frames, each larger than the tty's buffer. Every call the
+        // pump makes has to return; the thread is the one that may park.
+        let total: usize = 8 * 16 * 1024;
+        let started = Instant::now();
+        for _ in 0..8 {
+            input.data(vec![b'x'; 16 * 1024]);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "the pump must not wait on a full tty: took {elapsed:?}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while stats.snapshot().handed_frames == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let snapshot = stats.snapshot();
+        assert!(
+            snapshot.direct_frames >= 1,
+            "the tty took part of the burst: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.handed_frames, 1,
+            "the first remainder was handed over"
+        );
+        assert!(
+            snapshot.direct_bytes > 0 && snapshot.handed_bytes > 0,
+            "both lanes did work: {snapshot:?}"
+        );
+        // What the tty and the thread have taken, counted once and no more. The rest of
+        // the burst is still queued behind the thread parked in the first remainder's
+        // write, which is the shape this lane is *supposed* to have: the pump returned.
+        assert!(
+            snapshot.direct_bytes + snapshot.handed_bytes < total as u64,
+            "the queue still holds the rest, and nothing is counted twice: {snapshot:?}"
+        );
+        // The thread is parked in the write on a pty nobody reads; shutdown must not
+        // wait for it.
+        input.shutdown();
     }
 
     #[test]

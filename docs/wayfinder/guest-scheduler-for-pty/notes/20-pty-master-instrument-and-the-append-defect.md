@@ -327,3 +327,67 @@ repainting 40 x 120 cells ~1 850 times a second - not the path's, and it is why 
 parser to its own thread bought nothing measurable. No parse lever is worth pulling for
 interactive latency; the keystroke path is where the milliseconds are.
 
+## The input lane: the pump writes the keystroke itself
+
+A keystroke reached the pty through the pump's frame read, a channel send, a thread wake and
+then the write. The first two of those are what a lever can remove, and the instrument that
+says how much they cost is the lane's own account - two intervals, stamped in the guest on
+one clock: the hand-off (pump stamps the frame, the input thread sees it) and the write.
+
+Before, on the threaded-only shape, in four interactive runs of 30-40 s:
+
+| run | keystroke frames | hand-off per frame | write per frame |
+|---|---|---|---|
+| threaded-1 | 283 | 657 us | 223 us |
+| threaded-2 | 287 | 396 us | 217 us |
+| t200-threaded | 96 | 321 us | 268 us |
+| earlier (in14) | 466 | 311 us | 221 us |
+
+So the hand-off is 300-650 us of a keystroke's guest-side cost, comparable to the whole
+write. Now the pump holds its own descriptor for the same master and writes the frame itself
+when the tty takes it whole: hand-off **zero**, and nothing handed over at all.
+
+| run | direct frames | hand-off | write per frame | handed |
+|---|---|---|---|---|
+| direct-1 | 287 | 0 | 207 us | 0 |
+| direct-2 | 285 | 0 | 164 us | 0 |
+| t200-direct | 100 | 0 | 222 us | 0 |
+
+Per keystroke the lane falls from 540-880 us to 165-222 us: **350-650 us removed**, with
+every frame of every run taking the direct route.
+
+Three things make that safe rather than fast:
+
+- **Ordering.** `pending` counts frames the thread holds and has not finished, so the pump
+  writes directly only when nothing is queued ahead of it. A frame the tty takes only
+  partly hands its *tail* over, and the next frame finds `pending > 0` and queues behind it.
+  A resize is counted the same way, so a resize can never land behind a keystroke the pump
+  wrote after it was queued.
+- **The wedge.** The direct write needs a non-blocking master, so the requirement lives in
+  `PtyInputThread::spawn` rather than in the caller: a lane spawned on a blocking master
+  would park the pump on the first full tty, which is the 20 KB wedge this thread exists to
+  prevent. Every handler of that description tolerates `EAGAIN` - the input thread's blocking
+  writer, the reader (a wakeup that finds nothing is not the end of the stream), and the
+  detached drain, which no longer "restores" blocking because the description is shared.
+- **The fallback is unchanged.** A full tty still gets the remainder written by the thread
+  that may park; the pump returns.
+
+Two defects of my own, both caught by tests that already existed. Removing the mode
+handling from `drain_detached_pty_output` (to stop it clearing the flag) left it reading a
+*blocking* master before the session had a lane, so the repaint hung:
+`output_queued_while_the_pump_waits_is_forwarded_without_the_poll_timeout` timed out and
+`an_attach_repaints_the_detached_screen_and_wakes_the_foreground_group` sat for over 60 s.
+And `the_pump_hands_pty_input_to_its_own_thread` hung for the mirror-image reason - it spawns
+the lane directly, so the requirement had to move into `spawn`. Both are why the shape above
+is what it is, and both now have their own tests: `a_keystroke_goes_straight_into_a_tty_that_takes_it`
+and `a_full_tty_hands_the_rest_over_instead_of_parking_the_pump` (an 8-frame 16 KiB burst
+against a payload that reads nothing: every pump call returns in under 100 ms, the tty takes
+part of it, the thread parks with the rest queued, and nothing is counted twice).
+
+**Not measured, stated plainly**: the live 20 KB wedge repro was not re-run this round, so
+the wedge evidence is unit-level; and there is no round-trip number for this change, because
+the probe lane was unusable on the host today - 65 of 73 and 71 of 138 probes lost with a
+p95 of 4.4-4.5 s, on **both** builds, at both 100 ms and 200 ms probe rates. That is the
+same host-state flake already recorded, and it hits both arms identically, so it bounds
+nothing here and proves nothing either.
+
