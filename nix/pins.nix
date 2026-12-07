@@ -304,9 +304,9 @@ in
         # normalized asset - which patchelf normalized it decides the byte
         # stream, and v0.15.1 shipped a pin for the wrong one. See the cang
         # release scheme in docs/maintenance.md.
-        hash = "sha256-Jh4wZcbh9na7/CIS3CmFI0wnBfuDu5bPC8j5j7EtUkE=";
+        hash = "sha256-RzfE7y5WRwL1JR0JAbNp1Dd5doqCfde3LLbNd36T0ak=";
         relayPumpAsset = "cang-relay-pump-v0.29.3-x86_64-unknown-linux-gnu";
-        relayPumpHash = "sha256-gdeCHEop7UBobbssXlrRWAMOljh2FWYF9a9QeDJfO+w=";
+        relayPumpHash = "sha256-JdwcY2mBHlotnH5INO1ry7UHiKo5lXNpDfSbk59WCdA=";
       };
     };
   };
