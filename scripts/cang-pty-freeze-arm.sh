@@ -10,8 +10,9 @@
 # This arm boots one guest, drives a full-screen repaint storm through the PTY,
 # and while it runs it keeps three clocks apart:
 #
-#   1. the **host output clock** - the pty's typescript growing, i.e. bytes that
-#      reached the caller's terminal;
+#   1. the **host output clock** - `bytes=` in the tap's counter file, i.e. bytes
+#      the pty master handed to this harness (the caller's terminal *is* the
+#      harness now, so those are the same thing);
 #   2. the **guest pump clock** - `frames`, `bytes` and `age_ms` in
 #      `<task>/*/status/pty-port.status`, which the pump writes on every state
 #      change and every 2 s while it forwards nothing;
@@ -26,6 +27,15 @@
 # Evidence kept: the preserved task directory, `samples.tsv` (one row per sample),
 # `dump/` (a status file and a thread census from the stall, if one happened) and
 # `report.txt`.
+#
+# The host end is `scripts/pty-master.pl`, not `script(1)`. It owns the pty, spawns
+# the launch on the slave's side and reads the master itself, so the byte that
+# answers a keystroke is timed by the same process that typed it. That is
+# docs/wayfinder/guest-scheduler-for-pty/notes/19 turned into an instrument: every
+# keystroke figure this arm produced through `script` was withdrawn, because a
+# host-only control done the `script` way reproduced 0.9-1.7 s with no cang in the
+# path. `--control` runs the same harness with the payload instead of cang, which is
+# that control, and it is the floor every cang number has to be read against.
 set -uo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,7 +45,7 @@ out_dir=""
 seconds=150
 stall_seconds=8
 arm_after=15
-typescript_keep=$((4 * 1024 * 1024))
+capture_keep=$((4 * 1024 * 1024))
 apps=4
 burst_frames=40
 quiet_seconds=0.05
@@ -62,6 +72,7 @@ launch_cwd=""
 free_bytes_min=1610612736
 stopped_low_disk=0
 keep_task=0
+control=0
 rows=40
 cols=120
 dry_run=0
@@ -133,11 +144,21 @@ Options:
                         15). The guest's first frames arrive in a burst and then
                         pause while the payload starts, which fired the detector
                         at +2 s on ten healthy 1.7 GB boots.
-  --typescript-keep BYTES
-                        how much of the captured output to keep as evidence
-                        (its tail, default 4194304); the storm writes gigabytes,
-                        so the capture is deleted at the end and only the tail
-                        is kept - and kept in full if a stall happened
+  --capture-keep BYTES  how much of the output stream the tap keeps as evidence
+                        (default 4194304). The tap owns the pty master, so this
+                        is a rotating tail it writes itself: the file never grows
+                        past the bound, and nothing is deleted afterwards because
+                        nothing was ever written past it
+  --control             host-only control: run the same tap and the same payload
+                        with no cang and no guest in the chain, and report the
+                        round trip that costs. This is the control
+                        docs/wayfinder/guest-scheduler-for-pty/notes/19 asks for
+                        (its predecessor ran through `script` and reproduced
+                        0.9-1.7 s with nothing from cang in the path). A cang
+                        run's keystroke numbers are only meaningful next to this
+                        number, and a control run scores only the probe lane - a
+                        control that exists to bound an instrument must not be
+                        read as a score on the path
   --keep-task           keep the preserved task directory even when no stall
                         happened (it is a rootfs snapshot, several GiB)
   --rows N --cols N     PTY size the storm repaints (default 40x120)
@@ -146,7 +167,7 @@ Options:
   -h, --help            this text
 
 Scores (report.txt):
-  output advances        the typescript grew while the storm ran
+  output advances        the tap's byte count grew while the storm ran
   pump status advances   the pump's own counters/age moved (it is alive)
   no stall               no `--stall-seconds` window with output frozen
 A stall is not a failure of this arm - it is the finding, and the dump names
@@ -175,7 +196,8 @@ while [ $# -gt 0 ]; do
     --stall-seconds) stall_seconds="$2"; shift 2 ;;
     --arm-after) arm_after="$2"; shift 2 ;;
     --min-free-bytes) free_bytes_min="$2"; shift 2 ;;
-    --typescript-keep) typescript_keep="$2"; shift 2 ;;
+    --capture-keep) capture_keep="$2"; shift 2 ;;
+    --control) control=1; shift ;;
     --keep-task) keep_task=1; shift ;;
     --rows) rows="$2"; shift 2 ;;
     --cols) cols="$2"; shift 2 ;;
@@ -186,16 +208,24 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$cang_bin" ] || cang_bin="$repo_root/result/bin/cang"
-[ -x "$cang_bin" ] || die "no cang binary at $cang_bin (pass --cang, or build .#cang)"
-if [ -z "$guest_init" ]; then
-  for candidate in "$repo_root/result-musl/bin/cang-guest-init" \
-                   "$(dirname "$cang_bin")/cang-guest-init"; do
-    [ -x "$candidate" ] && guest_init="$candidate" && break
-  done
+if [ "$control" -eq 1 ]; then
+  # A control run is the payload on a pty: no cang, no guest-init, and nothing that
+  # samples a guest (a control that sampled a guest would not be a control).
+  tui=1
+  schedstat=0
+  cang_bin="${cang_bin:-<none: control run>}"
+else
+  [ -n "$cang_bin" ] || cang_bin="$repo_root/result/bin/cang"
+  [ -x "$cang_bin" ] || die "no cang binary at $cang_bin (pass --cang, or build .#cang)"
+  if [ -z "$guest_init" ]; then
+    for candidate in "$repo_root/result-musl/bin/cang-guest-init" \
+                     "$(dirname "$cang_bin")/cang-guest-init"; do
+      [ -x "$candidate" ] && guest_init="$candidate" && break
+    done
+  fi
+  [ -n "$guest_init" ] && [ -x "$guest_init" ] \
+    || die "no cang-guest-init (pass --guest-init, or build .#cang-musl)"
 fi
-[ -n "$guest_init" ] && [ -x "$guest_init" ] \
-  || die "no cang-guest-init (pass --guest-init, or build .#cang-musl)"
 
 if [ -z "$out_dir" ]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/cang-pty-freeze.XXXXXX")"
@@ -242,7 +272,11 @@ done
 # survives `-echo`: the host's tap sees the letter the app drew, not an echo the
 # kernel no longer produces.
 draw() {
-  printf '\033[H%s\rKEYS %s FRAMES %s\r\033[J' "$repaint" "$seen" "$n"
+  # Lower-case labels on purpose: the probe marker is `K<letter>` and a probe letter
+  # only ever appears behind that `K`. An upper-case `KEYS` in this frame printed
+  # `KE` on every repaint and the tap counted it as an echo - 125 "answers" for 49
+  # probes before this line changed.
+  printf '\033[H%s\rkeys %s frames %s\r\033[J' "$repaint" "$seen" "$n"
 }
 tui() {
   # The mode is a knob because the *trigger* of the input defect is unknown: a
@@ -259,8 +293,8 @@ tui() {
     # each repaint re-emitted a probe letter and the tap counted 4 685 "echoes"
     # for 305 probes - the arm's keystroke quantiles were then measuring its own
     # ambiguity, not a round trip.
-    if read -rsn1 -t 0.25 k; then
-      printf 'K%s' "$k"
+    if read -rsn__WIDTH__ -t 0.25 k; then
+      printf '__MARKER__%s' "$k"
       seen=$((seen + 1))
     fi
     n=$((n + 1))
@@ -387,6 +421,8 @@ if [ "$schedstat" -eq 1 ]; then
 else
   payload="${payload//__PROBE_START__/:}"
 fi
+payload="${payload//__WIDTH__/$([ "$probe_mode" = ids ] && echo 4 || echo 1)}"
+payload="${payload//__MARKER__/$([ "$probe_mode" = ids ] && echo '@' || echo 'K')}"
 payload="${payload//__BURST__/$burst_frames}"
 payload="${payload//__QUIET__/$quiet_seconds}"
 
@@ -421,19 +457,105 @@ storm_letters="$(printf '%s' "$storm_frame"$'\033[?1049h\033[2J' | grep -o "[${p
   || die "the probe's reports must be written to its file, never the tty"
 fi
 
+# The tap owns the pty master, so it is also the keystroke clock: it types the probe
+# and it timestamps the byte that answers it, in one process, on one clock. The
+# class and the width are what the join below matches on, so they are fixed here,
+# before anything is measured.
+if [ "$probe_mode" = ids ]; then
+  tap_class='@[0-9][0-9][0-9][0-9]'
+  probe_width=4
+else
+  tap_class="K[${probe_alphabet}]"
+  probe_width=1
+fi
+harness="$repo_root/scripts/pty-master.pl"
+[ -f "$harness" ] || die "no pty-master harness at $harness"
+tap_dir="$out_dir/tap"
+mkdir -p "$tap_dir" || die "cannot create $tap_dir"
+tap_count="$tap_dir/tap.count"
+
+# The tap is on the measurement path, so it is proved before a boot is spent - and
+# proved *functionally*. The old tap was checked by feeding it three synthetic
+# bytes, which proved the regex and said nothing about the pty; the pty is the part
+# note 19 found broken. So this allocates a real pty, spawns a real payload on the
+# slave, types two probes into the master and requires two answers back inside a
+# round trip a host pty can produce (< 500 ms; a `script`-shaped harness spent
+# hundreds of ms on this leg alone).
+if [ "$probe_mode" = ids ]; then
+  selftest_payload='while IFS= read -r -n4 k; do printf "@%s\n" "$k"; done'
+  selftest_a="0001"
+  selftest_b="0002"
+else
+  selftest_payload='while IFS= read -r -n1 k; do printf "K%s\n" "$k"; done'
+  selftest_a="${probe_alphabet:0:1}"
+  selftest_b="${probe_alphabet:1:1}"
+fi
+tap_selftest="$out_dir/selftest"
+mkdir -p "$tap_selftest" || die "cannot create $tap_selftest"
+mkfifo "$tap_selftest/probes.fifo" || die "cannot create the self-test fifo"
+(
+  # The tap first, then the write end: opening a fifo for writing blocks until a
+  # reader exists, and the reader here is the tap's own O_RDWR handle. The other
+  # order deadlocks and the arm sits silent until its timeout.
+  perl "$harness" --dir "$tap_selftest" --rows 24 --cols 80 \
+    --class "$tap_class" --width "$probe_width" \
+    --fifo "$tap_selftest/probes.fifo" --capture-keep 65536 --timeout 8 \
+    -- /bin/bash -c "$selftest_payload" \
+    > "$tap_selftest/harness.out" 2> "$tap_selftest/harness.err" &
+  hpid=$!
+  sleep 0.3
+  exec 9> "$tap_selftest/probes.fifo"
+  printf '%s' "$selftest_a" >&9
+  sleep 0.3
+  printf '%s' "$selftest_b" >&9
+  sleep 0.7
+  kill "$hpid" 2>/dev/null
+  wait "$hpid" 2>/dev/null
+)
+st_probes=$(awk -F= '$1=="probes"{print $2+0}' "$tap_selftest/tap.count" 2>/dev/null)
+st_echoes=$(awk -F= '$1=="echoes"{print $2+0}' "$tap_selftest/tap.count" 2>/dev/null)
+st_worst=$(awk -F'\t' 'NR==FNR{sent[$2]=$3; next} {rtt=$2-sent[$1]; if (rtt>w) w=rtt} END{printf "%d", w+0}' \
+  "$tap_selftest/probes.tsv" "$tap_selftest/echoes.tsv" 2>/dev/null)
+if [ "${st_probes:-0}" -ne 2 ] || [ "${st_echoes:-0}" -ne 2 ] || [ "${st_worst:-999}" -ge 500 ]; then
+  say "tap self-test failed: probes=${st_probes:-?} echoes=${st_echoes:-?} worst_rtt_ms=${st_worst:-?}"
+  die "the pty harness is not measuring the pty; see $tap_selftest (a boot would measure the harness)"
+fi
+say "tap self-test: 2 probes, 2 echoes, worst round trip ${st_worst}ms"
+
 say "cang:       $cang_bin"
 say "guest-init: $guest_init"
 say "out-dir:    $out_dir"
 say "storm:      ${apps} apps x ${burst_frames} frames (${rows}x${cols}), quiet ${quiet_seconds}s, ${seconds}s, stall after ${stall_seconds}s frozen"
 say "probes:     one keystroke round trip every ${probe_ms}ms (host clock, both ends)"
+[ "$control" -eq 1 ] && say "control:    host-only - the payload on a pty, no cang and no guest"
 
 launch=("$cang_bin" --root --preserve-debug --log-level debug)
 [ -n "$scx_arg" ] && launch+=("$scx_arg")
 for a in "${extra_args[@]}"; do launch+=("$a"); done
 launch+=(--guest-init "$guest_init" -- bash -lc "$payload")
+if [ "$control" -eq 1 ]; then
+  # Host-only control: the same harness and the same payload, with no cang and no
+  # guest anywhere in the chain. Whatever this reports is the floor the instrument
+  # itself costs, so a cang run's numbers are read against it, never on their own.
+  if [ -n "$payload_script" ]; then
+    run_command=(/bin/bash "$launch_cwd/$(basename "$payload_script")")
+  else
+    run_command=(/bin/bash -c "$payload")
+  fi
+else
+  run_command=("${launch[@]}")
+fi
 if [ "$dry_run" -eq 1 ]; then
-  printf 'launch:  %q ' "${launch[@]}"; echo
-  echo "sample:  typescript size + pty-port.status + /proc threads every 500 ms"
+  # `printf 'fmt' a b c` repeats the format per argument, which made the old
+  # one-liners read `launch:  cang launch:  --root ...` - keep the label once.
+  printf 'harness:'
+  printf ' %q' perl "$harness" --dir "$tap_dir" --rows "$rows" --cols "$cols" \
+    --class "$tap_class" --width "$probe_width" --fifo "$out_dir/probes.fifo"
+  echo
+  printf 'launch:'
+  printf ' %q' "${run_command[@]}"
+  echo
+  echo "sample:  tap counter bytes + pty-port.status + /proc threads every 250 ms"
   exit 0
 fi
 
@@ -444,7 +566,6 @@ done
 sleep 1
 
 now_ms() { echo $(( $(date +%s%N) / 1000000 )); }
-typescript="$out_dir/launch.typescript"
 stdout_log="$out_dir/launch.stdout.log"
 stderr_log="$out_dir/launch.stderr.log"
 
@@ -516,87 +637,29 @@ if [ -n "${free_now:-}" ] && [ "$free_now" -lt "$free_bytes_min" ]; then
   exit 2
 fi
 
-# The pty's stdin is a FIFO, so the arm can type into the session while the storm
-# runs: the keystroke probe has to travel the whole path (CLI stdin -> frames ->
-# relay -> port -> pump -> PTY -> line discipline echo -> back again) for the round
-# trip to mean anything, and both ends are read on *this* clock.
-mkfifo "$out_dir/stdin.fifo" || die "cannot create the stdin fifo"
-: > "$out_dir/probes.tsv"
+# The probe lane: the tap reads one token per write from this fifo and types it into
+# the pty master, and the typist below is its only writer. A probe has to travel the
+# whole path (pty master -> CLI stdin -> frames -> relay -> port -> pump -> guest PTY
+# -> the app's read -> its paint -> back) for the round trip to mean anything, and
+# because the tap owns both ends it stamps them on one clock.
+mkfifo "$out_dir/probes.fifo" || die "cannot create the probe fifo"
 
-# `stty` on the *host* pty first: the worker sizes the guest PTY from it, so the
-# storm's repaint geometry is the one the port and the client both see.
-#
-# cang's own tracing is redirected *off* the pty deliberately: with `--log-level
-# debug` it keeps writing to stderr, and a typescript that carries it would keep
-# growing while the PTY stream is frozen - the stall this arm looks for would be
-# masked by the log of looking for it.
-launch_command="stty rows $rows cols $cols 2>/dev/null; $(printf '%q ' "${launch[@]}") 2>$(printf '%q' "$stderr_log")"
-# `script`'s own stdout is the same bytes as the typescript, so it goes to
-# /dev/null: one copy of a multi-gigabyte stream is enough.
-# `script` writes the capture itself (the output clock, proven over several runs);
-# one perl filter beside it timestamps probe echoes as they stream past. One
-# process on a stream, not `tee | grep | while read`: that pipeline died silently
-# mid-run and left the capture frozen while the guest kept forwarding.
-# Exported, not prefixed: in `VAR=x a | b` the assignment reaches `a` only, and the
-# filter is the other side of the pipe.
-tap_pl="$out_dir/tap.pl"
-cat > "$tap_pl" <<'TAP'
-#!/usr/bin/perl
-# Timestamp every probe-echo byte as it streams past on stdin.
-#
-# One process, fixed-size reads, no line semantics: a repaint burst has no
-# newlines, so anything line-oriented meets a gigabyte-long "line" (that is what
-# made the first tap run out of memory). A probe is a single byte from the arm's
-# alphabet, which the storm never emits - the arm proves that before launching.
-use strict;
-use warnings;
-use Time::HiRes qw(time);
-
-$| = 1;
-my $class = $ENV{PROBE_CLASS} or die "PROBE_CLASS is not set\n";
-my $re = qr/$class/;
-
-while (read(STDIN, my $buf, 65536)) {
-    while ($buf =~ /($re)/g) {
-        # letter mode matches `K<letter>` and reports the letter; ids mode reports
-        # the 4-digit id it matched, so the host can join on it exactly.
-        my $v = $1;
-        # The match carries its marker (`@<id>` or `K<letter>`): drop one leading
-        # non-digit so ids stay 4 digits and letters stay one byte.
-        $v = substr($v, 1) if $v =~ /^[^0-9]/;
-        printf "%s\t%d\n", $v, int(time() * 1000);
-    }
-}
-TAP
-# The tap is on the measurement path, so it is proved before a boot is spent: a
-# stream with three probes must produce exactly three lines.
-if [ "$probe_mode" = ids ]; then
-  tap_input='xx@0001yy@0002zz@0003'
-  tap_class='@[0-9][0-9][0-9][0-9]'
-else
-  tap_input='KAxxKBxxKC'
-  tap_class="K[${probe_alphabet}]"
-fi
-tap_check="$(printf '%s' "$tap_input" | PROBE_CLASS="$tap_class" perl "$tap_pl" 2>/dev/null | wc -l)"
-[ "$tap_check" -eq 3 ] || die "the echo tap is broken (3 test bytes produced ${tap_check} lines)"
-
-# `K<letter>`: the marker makes the match unambiguous, because the storm's frame has
-# no `K` in it and a probe letter only ever appears behind one.
-if [ "$probe_mode" = ids ]; then
-  export PROBE_CLASS='@[0-9][0-9][0-9][0-9]'
-else
-  export PROBE_CLASS="K[${probe_alphabet}]"
-fi
+# cang's own tracing goes *off* the pty deliberately: with `--log-level debug` it
+# keeps writing to stderr, and a capture that carried it would keep growing while the
+# PTY stream is frozen - the stall this arm looks for would be masked by the log of
+# looking for it. The tap passes its own stderr to the launch, so one redirect covers
+# both, and `find_task_dir` below reads the same file.
 (
   cd "$launch_cwd" || exit 1
-  timeout "$((seconds + 60))" script -q -e -c "$launch_command" "$typescript" \
-    < "$out_dir/stdin.fifo" 2> "$out_dir/script.stderr.log" \
-    | perl "$tap_pl" >> "$out_dir/echoes.tsv"
-) &
+  perl "$harness" --dir "$tap_dir" --rows "$rows" --cols "$cols" \
+    --class "$tap_class" --width "$probe_width" --fifo "$out_dir/probes.fifo" \
+    --capture-keep "$capture_keep" --timeout "$((seconds + 60))" \
+    -- "${run_command[@]}"
+) > "$stdout_log" 2> "$stderr_log" &
 launch_pid=$!
-# Held open so the pty never sees EOF on its stdin, which the CLI would read as a
-# closed terminal rather than a quiet one.
-exec 9> "$out_dir/stdin.fifo"
+# Held open for the run's lifetime: the typist writes tokens here, and the tap opens
+# its read end O_RDWR so it never blocks waiting for this handle.
+exec 9> "$out_dir/probes.fifo"
 
 # The keystroke probe: one fixed-width token per probe. It travels the whole path
 # (CLI stdin -> frames -> relay -> port -> pump -> PTY -> line-discipline echo ->
@@ -621,16 +684,18 @@ probe_token() {
   fi
 }
 
-# The typist only types: it records when each token went in and nothing else.
-# Measuring the echo by re-reading the capture would measure the reader - a scan
-# that falls behind a 13 MB/s stream reports its own lag as latency (the first
-# version of this arm did exactly that: p50 91 ms, p95 3.6 s, all of it harness).
+# The typist only types. The tap stamps the send (immediately before the bytes go
+# into the master) and the arrival, in one process: a send timestamp taken here would
+# be a second process's clock and a second write order, which is the join notes 15/16
+# had to discard.
+# Measuring the echo by re-reading the capture would measure the reader - a scan that
+# falls behind a 13 MB/s stream reports its own lag as latency (the first version of
+# this arm did exactly that: p50 91 ms, p95 3.6 s, all of it harness).
 start_typist() {
   (
     local seq=0 token
     while [ ! -f "$out_dir/probes.stop" ]; do
       token="$(probe_token "$seq")"
-      printf '%s\t%s\t%s\n' "$seq" "$token" "$(now_ms)" >> "$out_dir/probes.tsv"
       printf '%s' "$token" >&9
       seq=$((seq + 1))
       sleep "$probe_sleep"
@@ -688,7 +753,7 @@ census() {
 }
 
 samples="$out_dir/samples.tsv"
-printf 't_ms\ttypescript_bytes\tstatus_pump\tstatus_frames\tstatus_bytes\tstatus_age_ms\tstatus_stalls\n' > "$samples"
+printf 't_ms\ttap_bytes\tstatus_pump\tstatus_frames\tstatus_bytes\tstatus_age_ms\tstatus_stalls\n' > "$samples"
 
 typist_pid=""
 [ "$probe_ms" -gt 0 ] && start_typist
@@ -702,6 +767,7 @@ stalled_at=""
 armed=0
 first_output_at=0
 task=""
+sp=""
 pump_state=""
 pump_frames=""
 task_gap_reported=0
@@ -710,18 +776,17 @@ while :; do
   [ "$now" -ge "$deadline" ] && break
   if [ -z "$task" ]; then
     task="$(find_task_dir || true)"
-    if [ -z "$task" ] && [ "$task_gap_reported" -eq 0 ] && [ $((now - started)) -gt 40000 ]; then
+    if [ "$control" -eq 0 ] && [ -z "$task" ] && [ "$task_gap_reported" -eq 0 ] \
+       && [ $((now - started)) -gt 40000 ]; then
       task_gap_reported=1
       echo "note: no task_id line after 40 s; sampling threads only" >&2
     fi
   fi
-  # The typescript is the output clock, not a transcript: it grows by tens of
-  # megabytes a second, and it is NOT truncated here because `script` keeps its own
-  # file offset and would refill the file as a sparse hole at that offset, which
-  # reads back as instant growth of a size nobody wrote. It is deleted at the end
-  # (only its tail is kept), and the free-space guard below stops the run before
-  # the disk is at risk.
-  size=$(stat -c %s "$typescript" 2>/dev/null || echo 0)
+  # The output clock is the tap's own byte count, rewritten atomically every 250 ms.
+  # It is not a file size any more: the capture is a rotating tail the tap bounds
+  # itself, so its size stops growing by design and could not clock anything.
+  size=$(awk -F= '$1=="bytes"{print $2+0}' "$tap_count" 2>/dev/null)
+  size=${size:-0}
   free_now=$(df -B1 --output=avail "$out_dir" 2>/dev/null | tail -1 | tr -d ' ')
   if [ -n "${free_now:-}" ] && [ "$free_now" -lt "$free_bytes_min" ]; then
     say "stopping early: only $((free_now / 1048576)) MiB free on $out_dir"
@@ -751,10 +816,12 @@ while :; do
        && [ $(((now - started) / 1000)) -ge "$arm_after" ] \
        && [ $(((now - last_growth) / 1000)) -ge "$stall_seconds" ]; then
     stalled_at="$((now - started))"
-    say "STALL at +${stalled_at}ms: the typescript has not grown for ${stall_seconds}s"
+    say "STALL at +${stalled_at}ms: the tap has counted no new bytes for ${stall_seconds}s"
     {
       echo "t_ms=$stalled_at"
-      echo "typescript_bytes=$size"
+      echo "tap_bytes=$size"
+      echo "--- tap at the stall"
+      cat "$tap_count" 2>/dev/null
       [ -n "$sp" ] && { echo "--- $sp"; cat "$sp"; }
       echo "--- threads"
       census
@@ -802,7 +869,6 @@ while :; do
 done
 
 final=$(now_ms)
-final_size=$(stat -c %s "$typescript" 2>/dev/null || echo 0)
 : > "$out_dir/probes.stop"
 if [ -n "$typist_pid" ]; then
   sleep 1
@@ -811,11 +877,19 @@ if [ -n "$typist_pid" ]; then
 fi
 kill "$launch_pid" 2>/dev/null
 wait "$launch_pid" 2>/dev/null
-# A launch killed through `timeout` still tears its VM down; anything left over is
-# a stray this arm must not hand to the next one.
+# The tap signals and reaps its own launch, and cang tears its VM down when it goes;
+# anything left over is a stray this arm must not hand to the next one. A control run
+# has no cang to leave one behind.
 sleep 2
-strays=$(pgrep -fc 'cang internal libkrun-vm-worker-enter' 2>/dev/null || true)
-[ "${strays:-0}" -gt 0 ] && pkill -f 'cang internal libkrun-vm-worker-enter' 2>/dev/null
+if [ "$control" -eq 0 ]; then
+  strays=$(pgrep -fc 'cang internal libkrun-vm-worker-enter' 2>/dev/null || true)
+  [ "${strays:-0}" -gt 0 ] && pkill -f 'cang internal libkrun-vm-worker-enter' 2>/dev/null
+fi
+# Read the tap's final account *after* the teardown: the byte count is complete then
+# and `launch_exit` exists only once the tap has reaped the launch.
+final_size=$(awk -F= '$1=="bytes"{print $2+0}' "$tap_count" 2>/dev/null)
+final_size=${final_size:-0}
+launch_exit=$(awk -F= '$1=="launch_exit"{print $2}' "$tap_count" 2>/dev/null)
 
 if [ "$stopped_low_disk" -eq 1 ]; then
   # An abort before the storm is a preflight refusal, not evidence about the path:
@@ -847,7 +921,11 @@ scored() {
   echo "guest_init=$guest_init"
   echo "task=${task:-<unknown>}"
   echo "storm_seconds=$seconds stall_seconds=$stall_seconds rows=$rows cols=$cols"
-  echo "typescript_bytes=$final_size elapsed_ms=$((final - started))"
+  # `tap` is the pty master's owner and the arm's output clock; `launch_exit` is what
+  # the launch returned (`-N` for signal N), which a control run reports too.
+  echo "tap=$harness capture_keep=$capture_keep"
+  echo "tap_bytes=$final_size elapsed_ms=$((final - started)) launch_exit=${launch_exit:-unknown}"
+  [ "$control" -eq 1 ] && echo "control=1 (host-only: the payload on a pty, no cang, no guest)"
   # Two independent clocks: the host's own byte count (this file) and the pump's
   # `bytes`. They measure the same payload from opposite ends, so a large gap is a
   # harness or lane problem - reported, not scored, because a stalled lane is
@@ -859,23 +937,28 @@ scored() {
 
 # A repaint storm of this shape moves far more than this when the path is healthy:
 # a frame is ~5 KiB, so 20 KiB is a handful of frames, not a pass on near-silence.
-if [ "$final_size" -gt 20480 ]; then
-  scored "output advances" 1 "$final_size bytes"
-else
-  scored "output advances" 0 "$final_size bytes (too little output to score the path)"
-fi
-# The pump's own account of the storm: it forwarded frames, and one heartbeat ago
-# it was still fresh. A pump that never forwarded anything, or whose counters the
-# host could not read, is a status channel failure rather than a silent session.
-if [ -n "${pump_frames:-}" ] && [ "${pump_frames:-0}" -gt 0 ]; then
-  scored "pump status advances" 1 "pump=$pump_state frames=$pump_frames bytes=${pump_bytes:-?} age_ms=${pump_age:-?}"
-else
-  scored "pump status advances" 0 "pump=${pump_state:-<missing>} frames=${pump_frames:-<none>}"
+# A control run is not scored on output or on the pump: it has no guest, so those
+# lines would either fail for the wrong reason or pass for no reason. Its one score
+# is the probe lane, and its job is to be the number a cang run is read against.
+if [ "$control" -eq 0 ]; then
+  if [ "$final_size" -gt 20480 ]; then
+    scored "output advances" 1 "$final_size bytes"
+  else
+    scored "output advances" 0 "$final_size bytes (too little output to score the path)"
+  fi
+  # The pump's own account of the storm: it forwarded frames, and one heartbeat ago
+  # it was still fresh. A pump that never forwarded anything, or whose counters the
+  # host could not read, is a status channel failure rather than a silent session.
+  if [ -n "${pump_frames:-}" ] && [ "${pump_frames:-0}" -gt 0 ]; then
+    scored "pump status advances" 1 "pump=$pump_state frames=$pump_frames bytes=${pump_bytes:-?} age_ms=${pump_age:-?}"
+  else
+    scored "pump status advances" 0 "pump=${pump_state:-<missing>} frames=${pump_frames:-<none>}"
+  fi
 fi
 # Keystroke round trips, host clock at both ends. A TUI session dies in the
 # interaction, not in the byte rate: this is the number a freeze is felt as.
 probe_summary=""
-if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
+if [ "$probe_ms" -gt 0 ] && [ -s "$tap_dir/probes.tsv" ]; then
   # Join the two files the pipeline produced: when each token went in, and when its
   # echo came back. A token with no echo is lost (the lane dropped it, or the run
   # ended before it returned).
@@ -905,7 +988,7 @@ if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
         p95 = v[int((n * 95 + 99) / 100)]
         printf "probes=%d lost=%d pre_ready=%d p50_ms=%d p95_ms=%d max_ms=%d max_at_s=%d", \
           n, lost + 0, pre_ready + 0, p50, p95, v[n], first_output_at ? int((worst_at - first_output_at) / 1000) : -1
-      }' "$out_dir/probes.tsv" "$out_dir/echoes.tsv")"
+      }' "$tap_dir/probes.tsv" "$tap_dir/echoes.tsv")"
   else
   probe_summary="$(awk -F'\t' -v ready_at="$(( first_output_at + 1000 ))" -v window=5000 \
       -v first_output_at="$first_output_at" '
@@ -943,7 +1026,7 @@ if [ "$probe_ms" -gt 0 ] && [ -s "$out_dir/probes.tsv" ]; then
       p50 = v[int((n * 50 + 99) / 100)]
       p95 = v[int((n * 95 + 99) / 100)]
       printf "probes=%d lost=%d pre_ready=%d p50_ms=%d p95_ms=%d max_ms=%d", n, lost + 0, pre_ready + 0, p50, p95, v[n]
-    }' "$out_dir/probes.tsv" "$out_dir/echoes.tsv")"
+    }' "$tap_dir/probes.tsv" "$tap_dir/echoes.tsv")"
   fi
   echo "keystroke_round_trip $probe_summary" >> "$out_dir/report.txt"
   answered="$(printf '%s' "$probe_summary" | sed -n 's/.*probes=\([0-9]*\).*/\1/p')"
@@ -984,18 +1067,17 @@ if [ "$schedstat" -eq 1 ]; then
   fi
 fi
 
-# The capture is gigabytes; its tail is the evidence. A stall keeps the whole
-# thing (it is the sequence that froze), otherwise only the last bytes survive and
-# the rest goes back to the disk.
-if [ -f "$typescript" ]; then
-  tail -c "$typescript_keep" "$typescript" > "$out_dir/typescript.tail" 2>/dev/null
-  kept=$(( $(stat -c %s "$out_dir/typescript.tail" 2>/dev/null || echo 0) ))
-  if [ -z "$stalled_at" ]; then
-    rm -f "$typescript"
-    echo "capture_deleted=1 tail_bytes=$kept" >> "$out_dir/report.txt"
-  else
-    echo "capture_kept=$typescript tail_bytes=$kept" >> "$out_dir/report.txt"
-  fi
+# The capture is the tap's rotating tail, so it is already bounded: there is nothing
+# to truncate afterwards and nothing to delete, which is the whole reason the disk
+# guard above can stay a guard rather than an instrument. A run that produced no
+# capture at all is reported, never assumed empty.
+if [ -f "$tap_dir/stream.tail" ]; then
+  cp "$tap_dir/stream.tail" "$out_dir/stream.tail" 2>/dev/null
+  kept=$(( $(stat -c %s "$out_dir/stream.tail" 2>/dev/null || echo 0) ))
+  echo "capture=stream.tail capture_keep=$capture_keep tail_bytes=$kept (rotated in place by the tap)" \
+    >> "$out_dir/report.txt"
+else
+  echo "capture=missing (the tap wrote no stream.tail)" >> "$out_dir/report.txt"
 fi
 
 if [ -n "$task" ] && [ -d "$task" ]; then
