@@ -2040,8 +2040,16 @@ mod tests {
         let mut profiler = GuestAttachProfiler::new(true);
         let mut writer = FailAfterSuccessfulWrites::new(1);
 
+        // The payload is padded past `cang_attach_protocol`'s inline bound so the frame
+        // costs two writes: a small frame leaves in one, and there is no partial write
+        // left to fail. The failures this test is about are the parser state that a
+        // half-sent frame must not record, so the shape it needs is header-written,
+        // payload-refused.
+        let mut pty_bytes = b"\x1b(0qx\x1b(B\n".to_vec();
+        pty_bytes.resize(300, b'.');
+
         let forwarded = normalize_and_write_pty_output(
-            b"\x1b(0qx\x1b(B\n",
+            &pty_bytes,
             &mut writer,
             &mut terminal_state,
             &mut profiler,

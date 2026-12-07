@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, anyhow, bail};
+use std::borrow::Cow;
 use std::io::{Read, Write};
+
+/// Frames start with this many bytes: one tag and a big-endian length.
+const FRAME_HEADER_LEN: usize = 5;
 
 pub mod terminal_trace;
 
@@ -64,32 +68,59 @@ impl Frame {
         }
     }
 
-    fn payload(&self) -> Vec<u8> {
+    /// The frame's payload, borrowed when it already is bytes.
+    ///
+    /// `Data` is the only frame that carries a real payload at any rate, and cloning
+    /// it here would copy every forwarded byte once more - on the guest pump's output
+    /// path that is a full-payload copy per frame, in front of the frame's own copy
+    /// into the port's queue.
+    fn payload(&self) -> Cow<'_, [u8]> {
         match self {
-            Self::Hello { version } => version.to_be_bytes().to_vec(),
-            Self::Attach | Self::Detach | Self::Busy | Self::ForceAttach => Vec::new(),
-            Self::Data(data) => data.clone(),
-            Self::Resize { rows, cols } => [rows.to_be_bytes(), cols.to_be_bytes()].concat(),
-            Self::Exit { code } => code.to_be_bytes().to_vec(),
-            Self::Error(message) => message.as_bytes().to_vec(),
+            Self::Hello { version } => Cow::Owned(version.to_be_bytes().to_vec()),
+            Self::Attach | Self::Detach | Self::Busy | Self::ForceAttach => Cow::Owned(Vec::new()),
+            Self::Data(data) => Cow::Borrowed(data),
+            Self::Resize { rows, cols } => {
+                Cow::Owned([rows.to_be_bytes(), cols.to_be_bytes()].concat())
+            }
+            Self::Exit { code } => Cow::Owned(code.to_be_bytes().to_vec()),
+            Self::Error(message) => Cow::Borrowed(message.as_bytes()),
         }
     }
 }
+
+/// Payloads up to this size leave in a single `write` with their header.
+///
+/// A keystroke is a six-byte frame, and three `write` calls for it is three skbs on
+/// the socket the interactive path waits behind (tag, length, payload - each one its
+/// own syscall because `write_all` cannot know they are contiguous). Anything a TUI
+/// sends interactively fits here; a repaint does not, and for those the header and the
+/// payload go separately so the payload is never copied to be made contiguous.
+const INLINE_FRAME_MAX: usize = 256;
 
 pub fn write_frame(writer: &mut impl Write, frame: &Frame) -> Result<()> {
     let payload = frame.payload();
     if payload.len() > MAX_PAYLOAD_LEN {
         bail!("cang attach protocol payload is too large");
     }
-    writer.write_all(&[frame.tag()])?;
-    writer.write_all(&(payload.len() as u32).to_be_bytes())?;
-    writer.write_all(&payload)?;
+    if payload.len() <= INLINE_FRAME_MAX {
+        let mut line = [0u8; FRAME_HEADER_LEN + INLINE_FRAME_MAX];
+        line[0] = frame.tag();
+        line[1..FRAME_HEADER_LEN].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        line[FRAME_HEADER_LEN..FRAME_HEADER_LEN + payload.len()].copy_from_slice(&payload);
+        writer.write_all(&line[..FRAME_HEADER_LEN + payload.len()])?;
+    } else {
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        header[0] = frame.tag();
+        header[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        writer.write_all(&header)?;
+        writer.write_all(&payload)?;
+    }
     writer.flush()?;
     Ok(())
 }
 
 pub fn read_frame(reader: &mut impl Read) -> Result<Option<Frame>> {
-    let mut header = [0u8; 5];
+    let mut header = [0u8; FRAME_HEADER_LEN];
     match read_exact_or_clean_eof(reader, &mut header)
         .context("failed to read cang attach protocol frame header")?
     {
@@ -333,6 +364,75 @@ struct CsiUEvent {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Counts the `write` calls a frame costs: the interactive path waits behind this
+    /// socket, and every call is its own skb.
+    #[derive(Default)]
+    struct CountingWriter {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_small_frame_costs_one_write() {
+        let mut writer = CountingWriter::default();
+        write_frame(&mut writer, &Frame::Data(b"k".to_vec())).expect("encode");
+        assert_eq!(writer.writes, 1, "one write for a keystroke's six bytes");
+        assert_eq!(writer.bytes, b"\x03\x00\x00\x00\x01k");
+    }
+
+    #[test]
+    fn a_large_frame_costs_two_writes_and_is_unchanged_on_the_wire() {
+        let payload = vec![b'x'; INLINE_FRAME_MAX + 1];
+        let mut writer = CountingWriter::default();
+        write_frame(&mut writer, &Frame::Data(payload.clone())).expect("encode");
+        assert_eq!(
+            writer.writes, 2,
+            "a repaint's payload is not copied to join its header"
+        );
+        let mut expected = vec![TAG_DATA];
+        expected.extend_from_slice(&((payload.len() as u32).to_be_bytes()));
+        expected.extend_from_slice(&payload);
+        assert_eq!(
+            writer.bytes, expected,
+            "the same bytes as the three-write form"
+        );
+        let frame = read_frame(&mut Cursor::new(writer.bytes))
+            .expect("decode")
+            .expect("one frame");
+        assert!(matches!(frame, Frame::Data(bytes) if bytes == payload));
+    }
+
+    #[test]
+    fn both_sizes_round_trip_through_every_frame_that_carries_bytes() {
+        // The inline/header split must not change what a frame means: a reader cannot
+        // see which path encoded it.
+        let frames = vec![
+            Frame::Data(b"tiny".to_vec()),
+            Frame::Data(vec![b'z'; INLINE_FRAME_MAX + 64]),
+            Frame::Error("a message".to_owned()),
+        ];
+        for frame in frames {
+            let mut encoded = CountingWriter::default();
+            write_frame(&mut encoded, &frame).expect("encode");
+            let decoded = read_frame(&mut Cursor::new(encoded.bytes))
+                .expect("decode")
+                .expect("one frame");
+            assert_eq!(decoded, frame);
+        }
+    }
 
     #[test]
     fn frames_round_trip() {

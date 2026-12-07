@@ -20,6 +20,7 @@
 //! a whole frame, and queued outgoing frames stay in one FIFO so a stalled write
 //! resumes without splitting or reordering a frame.
 
+use crate::buffer::ByteQueue;
 use anyhow::{Context, Result, bail};
 use cang_attach_protocol::Frame;
 use std::fs::{File, OpenOptions};
@@ -64,9 +65,9 @@ pub struct PortTransport {
     /// inherits it.
     nonblocking_was_set: bool,
     /// Bytes read but not yet a whole frame.
-    incoming: Vec<u8>,
+    incoming: ByteQueue,
     /// Encoded frames the port has not accepted yet, in order.
-    outgoing: Vec<u8>,
+    outgoing: ByteQueue,
     /// Stall episodes: one per transition into `Stalled`, so a wedged pipe is a
     /// named condition instead of a silent park.
     stalls: u64,
@@ -106,8 +107,8 @@ impl PortTransport {
             file,
             device: None,
             nonblocking_was_set,
-            incoming: Vec::new(),
-            outgoing: Vec::new(),
+            incoming: ByteQueue::default(),
+            outgoing: ByteQueue::default(),
             stalls: 0,
             stalled: false,
         })
@@ -138,9 +139,7 @@ impl PortTransport {
         loop {
             match self.file.read(&mut buf) {
                 Ok(0) => return Ok(PortRead::HostGone),
-                Ok(n) => {
-                    self.incoming.extend_from_slice(&buf[..n]);
-                }
+                Ok(n) => self.incoming.push(&buf[..n]),
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err).context("failed to read the console port"),
@@ -160,24 +159,27 @@ impl PortTransport {
     /// Queue one whole frame. It is written by `flush`, never piecemeal from the
     /// caller, so a stall cannot split a frame across two calls.
     pub fn queue_frame(&mut self, frame: &Frame) -> Result<()> {
-        // Encode through the protocol so its own payload bound and framing are
-        // the single source of truth; the bytes stay queued until `flush`.
-        let mut encoded = Vec::new();
-        cang_attach_protocol::write_frame(&mut encoded, frame)
+        // Encode through the protocol so its own payload bound and framing are the
+        // single source of truth, and encode *into* the queue: the queue already is
+        // a byte buffer, so a temporary `Vec` here would be a full-payload copy per
+        // frame on the output path for nothing.
+        cang_attach_protocol::write_frame(&mut self.outgoing, frame)
             .context("failed to encode a console port frame")?;
-        self.outgoing.extend_from_slice(&encoded);
         Ok(())
     }
 
     /// Push queued bytes at the device until it stops accepting them.
     pub fn flush_queued(&mut self) -> Result<PortFlush> {
         while !self.outgoing.is_empty() {
-            match self.file.write(&self.outgoing) {
+            match self.file.write(self.outgoing.as_slice()) {
                 // A full tx ring frees the buffer and reports zero bytes
                 // (`virtio_console.c:640-700`): nothing was queued.
                 Ok(0) => return Ok(self.record_stall()),
                 Ok(n) => {
-                    self.outgoing.drain(..n);
+                    // A cursor, not a drain: the device takes at most 32 KiB per
+                    // write (`virtio_console.c:858`), so a drained queue would
+                    // memmove the whole remainder once per 32 KiB of every frame.
+                    self.outgoing.consumed(n);
                     self.stalled = false;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -227,7 +229,7 @@ impl Write for PortTransport {
     /// tag + length + payload, so a byte-at-a-time write here still lands a
     /// whole frame in the queue before anything is pushed at the device.
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.outgoing.extend_from_slice(buf);
+        self.outgoing.push(buf);
         Ok(buf.len())
     }
 
@@ -240,26 +242,35 @@ impl Write for PortTransport {
 }
 
 /// Pull every whole frame out of `incoming`, leaving a partial one in place.
-fn decode_available(incoming: &mut Vec<u8>) -> Result<Vec<Frame>> {
+///
+/// Consumed from a cursor rather than drained: a burst arrives as many frames in one
+/// read, and draining each would memmove every frame behind it.
+fn decode_available(incoming: &mut ByteQueue) -> Result<Vec<Frame>> {
     let mut frames = Vec::new();
     loop {
-        if incoming.len() < FRAME_HEADER_LEN {
-            break;
-        }
-        let payload_len =
-            u32::from_be_bytes([incoming[1], incoming[2], incoming[3], incoming[4]]) as usize;
-        if payload_len > MAX_FRAME_PAYLOAD {
-            bail!("console port frame payload exceeds the protocol maximum");
-        }
-        let total = FRAME_HEADER_LEN + payload_len;
-        if incoming.len() < total {
-            break;
-        }
-        let mut bytes = &incoming[..total];
-        let frame = cang_attach_protocol::read_frame(&mut bytes)
-            .context("failed to decode a console port frame")?
-            .context("a complete console port frame decoded to nothing")?;
-        incoming.drain(..total);
+        let (total, frame) = {
+            let queued = incoming.as_slice();
+            if queued.len() < FRAME_HEADER_LEN {
+                break;
+            }
+            let payload_len =
+                u32::from_be_bytes([queued[1], queued[2], queued[3], queued[4]]) as usize;
+            if payload_len > MAX_FRAME_PAYLOAD {
+                bail!("console port frame payload exceeds the protocol maximum");
+            }
+            let total = FRAME_HEADER_LEN + payload_len;
+            if queued.len() < total {
+                break;
+            }
+            // The queue keeps the bytes until the decode succeeds, so a malformed
+            // frame is refused rather than consumed.
+            let mut bytes = &queued[..total];
+            let frame = cang_attach_protocol::read_frame(&mut bytes)
+                .context("failed to decode a console port frame")?
+                .context("a complete console port frame decoded to nothing")?;
+            (total, frame)
+        };
+        incoming.consumed(total);
         frames.push(frame);
     }
     Ok(frames)
@@ -443,6 +454,64 @@ mod tests {
             .expect("decode")
             .expect("one frame");
         assert!(matches!(frame, Frame::Data(bytes) if bytes.len() == payload));
+    }
+
+    /// The queue's invariant across the partial write a real device imposes: what the
+    /// peer received plus what the queue still holds is the whole encoding, and the
+    /// bytes that arrive are the encoding in order - never a duplicate, never a gap.
+    ///
+    /// This is the test that found the append defect: the device takes at most 32 KiB
+    /// per write (`virtio_console.c:858`), so a 96 KiB frame is still partly pending
+    /// when the next frame is queued - and a queue that reused the consumed prefix for
+    /// that append delivered the earlier bytes again in place of the new ones.
+    #[test]
+    fn a_partial_write_hands_over_the_rest_of_the_frame_in_order() {
+        let (peer, mut transport) = transport_pair();
+        make_nonblocking(peer.as_raw_fd());
+        let mut peer = peer;
+        let payload = 96 * 1024;
+        let mut first = Vec::new();
+        cang_attach_protocol::write_frame(&mut first, &data_frame(payload)).expect("encode 1");
+        transport
+            .queue_frame(&data_frame(payload))
+            .expect("queue 1");
+        assert_eq!(transport.flush_queued().expect("flush"), PortFlush::Stalled);
+
+        let mut received = Vec::new();
+        drain_available(&mut peer, &mut received);
+        assert!(!received.is_empty(), "the device accepted a prefix");
+        assert!(
+            received.len() < first.len(),
+            "the frame is bigger than one device write, or this proves nothing"
+        );
+
+        // A second frame queued while the first is still partly unconsumed: this is
+        // the branch that reuses the consumed prefix.
+        let mut second = Vec::new();
+        cang_attach_protocol::write_frame(&mut second, &Frame::Data(b"tail".to_vec()))
+            .expect("encode 2");
+        transport
+            .queue_frame(&Frame::Data(b"tail".to_vec()))
+            .expect("queue 2");
+        assert_eq!(
+            received.len() + transport.queued_bytes(),
+            first.len() + second.len(),
+            "received plus queued is the whole encoding"
+        );
+
+        let mut rounds = 0;
+        while transport.queued_bytes() > 0 && rounds < 200 {
+            drain_available(&mut peer, &mut received);
+            if transport.flush_queued().expect("flush") == PortFlush::Drained {
+                break;
+            }
+            rounds += 1;
+        }
+        drain_available(&mut peer, &mut received);
+        let mut expected = first;
+        expected.extend_from_slice(&second);
+        assert_eq!(received.len(), expected.len(), "every byte crossed");
+        assert!(received == expected, "and in the order it was queued");
     }
 
     #[test]

@@ -8,5 +8,6 @@
 //! mode, input filtering, detach, busy/force decisions on the CLI side; identity,
 //! permissions and status files on the guest side) deliberately does not.
 
+pub(crate) mod buffer;
 pub mod port;
 pub mod relay;

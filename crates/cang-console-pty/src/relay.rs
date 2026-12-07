@@ -20,7 +20,8 @@
 //! everything still queued, so forwarding one 16 KiB chunk out of a full
 //! [`RELAY_BUFFER_LIMIT`] queue copied 1 MiB to hand over 16 KiB - 64 bytes of
 //! copying per byte forwarded, and it got worse exactly when a queue grew. A
-//! cursor makes the front cheap and pays one copy per [`RELAY_COMPACT_AT`] bytes.
+//! cursor makes the front cheap and pays one copy per compaction threshold (see
+//! [`crate::buffer`]).
 //! Draining to `EAGAIN` also turns one poll round per chunk into one per burst,
 //! which a guest burst exercises: the pump coalesces up to 256 KiB into a frame
 //! and the port writes at most 32 KiB at a time. The buffers stay bounded by
@@ -40,79 +41,9 @@ use std::path::Path;
 const RELAY_BUFFER_LIMIT: usize = 1024 * 1024;
 const RELAY_POLL_MS: i32 = 50;
 const RELAY_READ_CHUNK: usize = 16 * 1024;
-/// How much of a buffer's consumed prefix is tolerated before the front is
-/// memmoved away. Draining byte ranges per forwarding step costs a memmove of
-/// everything still queued, so the cost grew exactly when a queue did; a cursor
-/// makes the front cheap and pays for one copy per [`RELAY_COMPACT_AT`] bytes.
-const RELAY_COMPACT_AT: usize = 64 * 1024;
 
-/// One direction's queue: appended at the back, consumed from the front by a
-/// cursor, compacted only when the consumed prefix is worth copying.
-///
-/// `room` and `len` are what the relay's backpressure is made of: a direction is
-/// read from only while it has room under [`RELAY_BUFFER_LIMIT`], so a slow far
-/// side stops the source instead of growing the queue.
-#[derive(Default)]
-struct RelayBuffer {
-    buf: Vec<u8>,
-    /// Bytes at the front already handed to the far side.
-    off: usize,
-}
-
-impl RelayBuffer {
-    fn len(&self) -> usize {
-        self.buf.len() - self.off
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// How much may still be appended under `limit`.
-    fn room(&self, limit: usize) -> usize {
-        limit.saturating_sub(self.len())
-    }
-
-    fn push(&mut self, data: &[u8]) {
-        if self.off >= RELAY_COMPACT_AT {
-            self.compact();
-        }
-        // Reuse the consumed prefix rather than growing past the limit: a burst
-        // arriving while the front is still unconsumed must not allocate more than
-        // the limit either.
-        if self.off > 0 && data.len() <= self.off {
-            let start = self.buf.len() - self.off;
-            self.buf[start..start + data.len()].copy_from_slice(data);
-            self.off -= data.len();
-            return;
-        }
-        self.buf.extend_from_slice(data);
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.buf[self.off..]
-    }
-
-    fn consumed(&mut self, n: usize) {
-        self.off += n;
-        if self.off >= self.buf.len() {
-            self.buf.clear();
-            self.off = 0;
-        } else if self.off >= RELAY_COMPACT_AT {
-            self.compact();
-        }
-    }
-
-    fn compact(&mut self) {
-        self.buf.drain(..self.off);
-        self.off = 0;
-    }
-
-    fn clear(&mut self) {
-        self.buf.clear();
-        self.off = 0;
-    }
-}
+// The relay calls the shared queue its buffer: one direction of this socket.
+use crate::buffer::ByteQueue as RelayBuffer;
 
 /// The one-byte preamble and its meaning live in the protocol crate, next to the
 /// frames, because the CLI that writes it and the relay that strips it must agree
@@ -259,6 +190,31 @@ fn bind(socket_path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+/// Push queued client bytes at the port until the device stops taking them.
+///
+/// Called wherever client bytes can appear, not only where the *previous* poll set
+/// said the port was writable: that set is built before this round reads the client,
+/// so gating the write on it deferred every keystroke to the next round - one extra
+/// poll and one extra loop per press, for bytes that were already in hand. The fd is
+/// non-blocking, so an attempt that finds no room costs one `EAGAIN` and the backlog
+/// waits for `POLLOUT` exactly as before.
+fn flush_to_port(input: &mut File, to_port: &mut RelayBuffer) -> Result<()> {
+    while !to_port.is_empty() {
+        match input.write(to_port.as_slice()) {
+            Ok(0) => break,
+            Ok(n) => {
+                timing_log("to-port", n);
+                to_port.consumed(n)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => {
+                return Err(err).context("console-port relay could not write to the port");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Encode a `Detach` into the port's inbound side.
 ///
 /// The relay owns client identity, so it also owns telling the pump that a
@@ -332,14 +288,15 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
             });
             fds.len() - 1
         };
-        let input_index = {
-            fds.push(libc::pollfd {
-                fd: input.as_raw_fd(),
-                events: if to_port.is_empty() { 0 } else { libc::POLLOUT },
-                revents: 0,
-            });
-            fds.len() - 1
-        };
+        // The port is registered for writability only while a backlog waits for it,
+        // and that is what wakes this loop to retry after an `EAGAIN`. Its revents are
+        // not consulted: every round attempts the write anyway, because the bytes to
+        // write are usually the ones this round just read from the client.
+        fds.push(libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: if to_port.is_empty() { 0 } else { libc::POLLOUT },
+            revents: 0,
+        });
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, RELAY_POLL_MS) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
@@ -437,6 +394,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                 // the session ended either way.
                 queue_pump_detach(&mut to_port);
                 client = None;
+                flush_to_port(&mut input, &mut to_port)?;
                 continue;
             }
             if revents & libc::POLLIN != 0 && to_port.room(RELAY_BUFFER_LIMIT) > 0 {
@@ -466,6 +424,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                     to_port.clear();
                     queue_pump_detach(&mut to_port);
                     client = None;
+                    flush_to_port(&mut input, &mut to_port)?;
                     continue;
                 }
             }
@@ -495,21 +454,14 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
             }
         }
 
-        if fds[input_index].revents & libc::POLLOUT != 0 && !to_port.is_empty() {
-            while !to_port.is_empty() {
-                match input.write(to_port.as_slice()) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        timing_log("to-port", n);
-                        to_port.consumed(n)
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(err) => {
-                        return Err(err).context("console-port relay could not write to the port");
-                    }
-                }
-            }
-        }
+        // Everything this round read from the client - and whatever an accept in it
+        // queued for the pump - goes out here. The previous shape gated this on the
+        // port's `POLLOUT` from the poll set above, which was built before the client
+        // was read: for a keystroke that meant handing it over one round later, and
+        // the round it waited for was the one the port had to be polled again to find
+        // writable. `flush_to_port` stops at `EAGAIN`, so an attempt with no room
+        // costs one syscall and the backlog still waits for `POLLOUT`.
+        flush_to_port(&mut input, &mut to_port)?;
 
         if fds[output_index].revents & libc::POLLIN != 0 && to_client.room(RELAY_BUFFER_LIMIT) > 0 {
             // The guest coalesces up to 256 KiB into one frame and the port cap is
@@ -815,6 +767,44 @@ mod tests {
         );
     }
 
+    /// A client that bundles its preamble with its first bytes. The relay strips the
+    /// byte and hands the rest over *in the round it accepted*, which is the widened
+    /// call site's job - and the rest must arrive once, not twice.
+    #[test]
+    fn a_preamble_bundled_with_its_payload_forwards_the_payload_once() {
+        let (_temp, socket, mut guest_reads, _guest_writes) = relay_harness();
+        let mut client = UnixStream::connect(&socket).expect("connect");
+        let mut bundled = vec![RELAY_PREAMBLE_ATTACH];
+        bundled.extend_from_slice(b"bundled");
+        std::io::Write::write_all(&mut client, &bundled).expect("bundled write");
+        assert_eq!(read_exact_from(&mut guest_reads, 7), b"bundled");
+        guest_reads
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("timeout");
+        let mut extra = Vec::new();
+        match std::io::Read::read(&mut guest_reads, &mut extra) {
+            Ok(0) => panic!("the port closed instead of idling"),
+            Ok(n) => panic!("the port received {n} bytes twice"),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) => panic!("port read failed: {err}"),
+        }
+    }
+
+    /// Both directions busy in one round: the guest has an output backlog and the
+    /// client types into it. Each direction crosses exactly once, in order - the
+    /// property the ports' widened write sites must not break.
+    #[test]
+    fn a_round_with_both_directions_busy_forwards_each_once() {
+        let mut h = harness();
+        let mut client = connect_with_preamble(&h.socket, RELAY_PREAMBLE_ATTACH);
+        let backlog = vec![b'g'; 64 * 1024];
+        std::io::Write::write_all(&mut h.guest_writes, &backlog).expect("guest write");
+        std::io::Write::write_all(&mut client, b"keys").expect("client write");
+        assert_eq!(read_exact_from(&mut h.guest_reads, 4), b"keys");
+        let got = read_exact_from(&mut client, backlog.len());
+        assert_eq!(got, backlog, "the guest's backlog crosses once, in order");
+    }
+
     #[test]
     fn the_preamble_byte_never_reaches_the_port() {
         let (_temp, socket, mut guest_reads, _guest_writes) = relay_harness();
@@ -854,19 +844,22 @@ mod tests {
         );
     }
 
+    /// A frame arriving while an earlier one is still partly handed over goes after
+    /// it, never over it. The version this replaced wrote the new bytes into the
+    /// consumed prefix and dropped `off` by their length, which looks correct only
+    /// when the consumed and the pending bytes are the same byte - so the test that
+    /// pinned it used one byte for both and could not fail. In the port's direction
+    /// the two differ by construction: the device takes 32 KiB per write, so a frame
+    /// larger than that is always partly pending when the next keystroke arrives.
     #[test]
-    fn a_consumed_prefix_is_reused_instead_of_growing_past_the_limit() {
+    fn an_append_lands_after_the_bytes_still_pending() {
         let mut buffer = RelayBuffer::default();
         buffer.push(&[1u8; 4096]);
         buffer.consumed(2048);
-        buffer.push(&[2u8; 2048]);
-        // Two kilobytes were taken out of the front, so the next append lands in
-        // that space: the buffer is the same size it started at, and its contents
-        // are exactly the unread bytes plus the new ones.
-        assert_eq!(buffer.buf.len(), 4096);
-        assert_eq!(buffer.len(), 4096);
+        buffer.push(&[2u8; 512]);
+        assert_eq!(buffer.len(), 2048 + 512);
         assert_eq!(&buffer.as_slice()[..2048], &[1u8; 2048]);
-        assert_eq!(&buffer.as_slice()[2048..], &[2u8; 2048]);
+        assert_eq!(&buffer.as_slice()[2048..], &[2u8; 512]);
     }
 
     #[test]
