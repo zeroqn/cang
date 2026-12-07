@@ -1026,6 +1026,7 @@ fn serve_attached_client_over_port(
             &chunk_receiver,
             first_chunk,
             ATTACHED_PTY_COALESCE_MAX_BYTES,
+            Some(&reader_stats),
         );
         more_queued = batch.stop == AttachedPtyCoalesceStop::ByteBound;
         let drained = batch.chunks > 0;
@@ -1098,7 +1099,9 @@ fn serve_attached_client_over_port(
         pump_status.heartbeat("attached", Instant::now());
         // One attempt per round; a stall is counted by the transport and the
         // poll below waits for POLLOUT to retry it.
+        let flush_started = Instant::now();
         let flushed = port.flush_queued()?;
+        profiler.record_port_flush(flush_started.elapsed());
         if flushed == PortFlush::Stalled {
             trace_event_from_env(
                 "guest",
@@ -1322,6 +1325,9 @@ enum AttachedPtyChunk {
     Data {
         buf: Vec<u8>,
         len: usize,
+        /// When the reader queued it: the pump's take minus this is the hand-off -
+        /// the channel send, the wake byte and the hop between the two threads.
+        queued: Instant,
     },
     Eof,
     /// The reader could not continue; the reason is recorded as a trace event.
@@ -1519,7 +1525,15 @@ fn attached_pty_reader_loop(
             }
             Ok(n) => {
                 stats.record_read(n, read_started.elapsed(), IO_BUF_SIZE);
-                if chunks.send(AttachedPtyChunk::Data { buf, len: n }).is_err() {
+                let queued = Instant::now();
+                if chunks
+                    .send(AttachedPtyChunk::Data {
+                        buf,
+                        len: n,
+                        queued,
+                    })
+                    .is_err()
+                {
                     return;
                 }
                 wake_pump(&wake);
@@ -1576,6 +1590,7 @@ fn coalesce_attached_pty_output(
     chunks: &mpsc::Receiver<AttachedPtyChunk>,
     first: Option<AttachedPtyChunk>,
     max_bytes: usize,
+    handoffs: Option<&attach_profile::PtyReaderStats>,
 ) -> AttachedPtyBatch {
     let PtyForwardBuffers {
         recycle,
@@ -1601,8 +1616,11 @@ fn coalesce_attached_pty_output(
             },
         };
         match chunk {
-            AttachedPtyChunk::Data { buf, len } => {
+            AttachedPtyChunk::Data { buf, len, queued } => {
                 coalesced += 1;
+                if let Some(stats) = handoffs {
+                    stats.record_handoff(queued.elapsed());
+                }
                 out.extend_from_slice(&buf[..len]);
                 let _ = recycle.try_send(buf);
                 if out.len() >= max_bytes {
@@ -1666,8 +1684,13 @@ fn final_drain_attached_pty_output(
             Err(mpsc::RecvTimeoutError::Timeout) => return,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(AttachedPtyChunk::Eof),
         };
-        let batch =
-            coalesce_attached_pty_output(buffers, chunks, first, ATTACHED_PTY_COALESCE_MAX_BYTES);
+        let batch = coalesce_attached_pty_output(
+            buffers,
+            chunks,
+            first,
+            ATTACHED_PTY_COALESCE_MAX_BYTES,
+            None,
+        );
         if batch.chunks > 0 {
             profiler.record_pty_drain(
                 batch.chunks,
@@ -2397,7 +2420,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !collected.windows(5).any(|window| window == b"hello") && Instant::now() < deadline {
             match receiver.recv_timeout(Duration::from_millis(200)) {
-                Ok(AttachedPtyChunk::Data { buf, len }) => collected.extend_from_slice(&buf[..len]),
+                Ok(AttachedPtyChunk::Data { buf, len, .. }) => {
+                    collected.extend_from_slice(&buf[..len])
+                }
                 Ok(AttachedPtyChunk::Eof | AttachedPtyChunk::Failed) => break,
                 Err(_) => {}
             }
@@ -2416,7 +2441,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             match receiver.recv_timeout(Duration::from_millis(200)) {
-                Ok(AttachedPtyChunk::Data { buf, len }) => collected.extend_from_slice(&buf[..len]),
+                Ok(AttachedPtyChunk::Data { buf, len, .. }) => {
+                    collected.extend_from_slice(&buf[..len])
+                }
                 Ok(AttachedPtyChunk::Eof | AttachedPtyChunk::Failed) => {
                     saw_end = true;
                     break;
@@ -2440,12 +2467,13 @@ mod tests {
                 .send(AttachedPtyChunk::Data {
                     buf: b"abcd".to_vec(),
                     len: 4,
+                    queued: Instant::now(),
                 })
                 .unwrap();
         }
 
         let mut buffers = PtyForwardBuffers::new(recycle_sender);
-        let batch = coalesce_attached_pty_output(&mut buffers, &receiver, None, 10);
+        let batch = coalesce_attached_pty_output(&mut buffers, &receiver, None, 10, None);
 
         assert_eq!(buffers.raw, b"abcdabcdabcd".to_vec());
         assert_eq!(batch.bytes, 12);
@@ -2456,7 +2484,7 @@ mod tests {
         // does not allocate one per read.
         assert_eq!(recycle_receiver.try_iter().count(), 3);
 
-        let empty = coalesce_attached_pty_output(&mut buffers, &receiver, None, 10);
+        let empty = coalesce_attached_pty_output(&mut buffers, &receiver, None, 10, None);
         assert!(
             buffers.raw.is_empty(),
             "the buffer is cleared for the next round"
@@ -2476,17 +2504,29 @@ mod tests {
         // bytes past `len` - a previous read's - must never reach a frame.
         let mut buf = vec![0u8; 16];
         buf[..8].copy_from_slice(b"first...");
-        sender.send(AttachedPtyChunk::Data { buf, len: 5 }).unwrap();
+        sender
+            .send(AttachedPtyChunk::Data {
+                buf,
+                len: 5,
+                queued: Instant::now(),
+            })
+            .unwrap();
 
-        coalesce_attached_pty_output(&mut buffers, &receiver, None, 1 << 20);
+        coalesce_attached_pty_output(&mut buffers, &receiver, None, 1 << 20, None);
         assert_eq!(buffers.raw, b"first".to_vec());
 
         // The same buffer comes back and is filled with a longer read over the same
         // bytes, so a frame built from the stale tail would say so.
         let mut buf: Vec<u8> = recycle_receiver.try_recv().expect("the buffer came back");
         buf[..8].copy_from_slice(b"second..");
-        sender.send(AttachedPtyChunk::Data { buf, len: 6 }).unwrap();
-        coalesce_attached_pty_output(&mut buffers, &receiver, None, 1 << 20);
+        sender
+            .send(AttachedPtyChunk::Data {
+                buf,
+                len: 6,
+                queued: Instant::now(),
+            })
+            .unwrap();
+        coalesce_attached_pty_output(&mut buffers, &receiver, None, 1 << 20, None);
         assert_eq!(buffers.raw, b"second".to_vec(), "only this read's bytes");
         assert_eq!(recycle_receiver.try_iter().count(), 1);
     }

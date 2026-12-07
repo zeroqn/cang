@@ -31,6 +31,9 @@ pub(in crate::guest_init::runtime) struct PtyReaderStats {
     read_total_nanos: AtomicU64,
     read_max_nanos: AtomicU64,
     saturated: AtomicU64,
+    handoff_total_nanos: AtomicU64,
+    handoff_max_nanos: AtomicU64,
+    handoffs: AtomicU64,
 }
 
 /// A plain copy of [`PtyReaderStats`] for the single-threaded report.
@@ -42,6 +45,9 @@ pub(in crate::guest_init::runtime) struct PtyReaderSnapshot {
     pub(in crate::guest_init::runtime) read_total: Duration,
     pub(in crate::guest_init::runtime) read_max: Duration,
     pub(in crate::guest_init::runtime) saturated: u64,
+    pub(in crate::guest_init::runtime) handoffs: u64,
+    pub(in crate::guest_init::runtime) handoff_total: Duration,
+    pub(in crate::guest_init::runtime) handoff_max: Duration,
 }
 
 impl PtyReaderStats {
@@ -68,6 +74,17 @@ impl PtyReaderStats {
             .fetch_max(bytes as u64, Ordering::Relaxed);
     }
 
+    /// How long a chunk the reader queued waited for the pump to take it: the
+    /// channel send, the wake byte, and the scheduler hop between the two threads.
+    /// On this leg there is no blocking hazard to design around, so this is a price,
+    /// not a risk - it says whether a lever exists before anyone reaches for one.
+    pub(in crate::guest_init::runtime) fn record_handoff(&self, waited: Duration) {
+        self.handoffs.fetch_add(1, Ordering::Relaxed);
+        self.handoff_total_nanos
+            .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+        raise_max(&self.handoff_max_nanos, waited);
+    }
+
     pub(in crate::guest_init::runtime) fn snapshot(&self) -> PtyReaderSnapshot {
         PtyReaderSnapshot {
             reads: self.reads.load(Ordering::Relaxed),
@@ -76,6 +93,9 @@ impl PtyReaderStats {
             read_total: Duration::from_nanos(self.read_total_nanos.load(Ordering::Relaxed)),
             read_max: Duration::from_nanos(self.read_max_nanos.load(Ordering::Relaxed)),
             saturated: self.saturated.load(Ordering::Relaxed),
+            handoffs: self.handoffs.load(Ordering::Relaxed),
+            handoff_total: Duration::from_nanos(self.handoff_total_nanos.load(Ordering::Relaxed)),
+            handoff_max: Duration::from_nanos(self.handoff_max_nanos.load(Ordering::Relaxed)),
         }
     }
 }
@@ -182,6 +202,12 @@ pub(in crate::guest_init::runtime) struct GuestAttachProfiler {
     pty_drain_reads_max: usize,
     pty_drain_coalesced_events: u64,
     pty_drain_coalesced_reads: u64,
+    port_flush_total: Duration,
+    port_flush_max: Duration,
+    port_flush_rounds: u64,
+    pty_handoffs: u64,
+    pty_handoff_total: Duration,
+    pty_handoff_max: Duration,
     pty_read_total: Duration,
     pty_read_max: Duration,
     normalize_parse_total: Duration,
@@ -221,6 +247,18 @@ impl GuestAttachProfiler {
         if self.enabled {
             self.pty_readable += 1;
         }
+    }
+
+    /// The port flush: the actual write of a queued frame into the console data port,
+    /// which is the guest's only way out and the one stage of a round that was not
+    /// measured before. Framing queues the bytes; this is the syscall that moves them.
+    pub(in crate::guest_init::runtime) fn record_port_flush(&mut self, duration: Duration) {
+        if !self.enabled {
+            return;
+        }
+        self.port_flush_rounds += 1;
+        self.port_flush_total += duration;
+        self.port_flush_max = self.port_flush_max.max(duration);
     }
 
     /// Fold the input lane's account into the profile: what the hand-off cost, what the
@@ -280,6 +318,9 @@ impl GuestAttachProfiler {
         self.pty_read_max_bytes = self.pty_read_max_bytes.max(snapshot.read_max_bytes);
         self.pty_read_total += snapshot.read_total;
         self.pty_read_max = self.pty_read_max.max(snapshot.read_max);
+        self.pty_handoffs = snapshot.handoffs;
+        self.pty_handoff_total = snapshot.handoff_total;
+        self.pty_handoff_max = snapshot.handoff_max;
     }
 
     pub(in crate::guest_init::runtime) fn record_pty_drain(
@@ -353,7 +394,7 @@ impl GuestAttachProfiler {
 
     fn summary_line(&self) -> String {
         format!(
-            "cang attach profile role=guest pty_readable={} pty_reads={} pty_bytes={} pty_read_max_bytes={} pty_read_avg_bytes={} pty_read_saturated_count={} pty_drain_events={} pty_drain_would_block_count={} pty_drain_bound_hit_count={} pty_drain_reads_max={} pty_drain_coalesced_events={} pty_drain_coalesced_reads={} pty_read_total_us={} pty_read_max_us={} normalize_parse_total_us={} normalize_parse_max_us={} normalize_total_us={} normalize_max_us={} parser_total_us={} parser_max_us={} frame_write_total_us={} frame_write_max_us={} frame_bytes={} frame_max_bytes={} frame_avg_bytes={} frames={} screen_batches={} screen_drops={} input_direct_frames={} input_direct_bytes={} input_direct_write_total_us={} input_direct_write_max_us={} input_handed_frames={} input_handed_bytes={} input_handoff_total_us={} input_handoff_max_us={} input_write_total_us={} input_write_max_us={}",
+            "cang attach profile role=guest pty_readable={} pty_reads={} pty_bytes={} pty_read_max_bytes={} pty_read_avg_bytes={} pty_read_saturated_count={} pty_drain_events={} pty_drain_would_block_count={} pty_drain_bound_hit_count={} pty_drain_reads_max={} pty_drain_coalesced_events={} pty_drain_coalesced_reads={} pty_handoffs={} pty_handoff_total_us={} pty_handoff_max_us={} pty_read_total_us={} pty_read_max_us={} normalize_parse_total_us={} normalize_parse_max_us={} normalize_total_us={} normalize_max_us={} parser_total_us={} parser_max_us={} frame_write_total_us={} frame_write_max_us={} frame_bytes={} frame_max_bytes={} frame_avg_bytes={} frames={} port_flush_rounds={} port_flush_total_us={} port_flush_max_us={} screen_batches={} screen_drops={} input_direct_frames={} input_direct_bytes={} input_direct_write_total_us={} input_direct_write_max_us={} input_handed_frames={} input_handed_bytes={} input_handoff_total_us={} input_handoff_max_us={} input_write_total_us={} input_write_max_us={}",
             self.pty_readable,
             self.pty_reads,
             self.pty_bytes,
@@ -366,6 +407,9 @@ impl GuestAttachProfiler {
             self.pty_drain_reads_max,
             self.pty_drain_coalesced_events,
             self.pty_drain_coalesced_reads,
+            self.pty_handoffs,
+            duration_micros(self.pty_handoff_total),
+            duration_micros(self.pty_handoff_max),
             duration_micros(self.pty_read_total),
             duration_micros(self.pty_read_max),
             duration_micros(self.normalize_parse_total),
@@ -380,6 +424,9 @@ impl GuestAttachProfiler {
             self.frame_max_bytes,
             average(self.frame_bytes, self.frames),
             self.frames,
+            self.port_flush_rounds,
+            duration_micros(self.port_flush_total),
+            duration_micros(self.port_flush_max),
             self.screen_batches,
             self.screen_drops,
             self.input_direct_frames,

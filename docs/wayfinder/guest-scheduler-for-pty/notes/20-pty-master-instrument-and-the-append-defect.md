@@ -422,3 +422,43 @@ What this does *not* show: it cannot reproduce the original intermittent 1-in-3 
 "output kept flowing" is the observable signature of a pump that did not park, not proof
 that no syscall on that thread ever blocked.
 
+## The output leg, priced: there is no lever on it
+
+The leg I proposed next was `cang-pty-reader` -> wake pipe -> pump -> port, with the same
+question the input lane answered. Instrumenting it took two counters and gave a complete
+bill, because the last stage of a round - the write into the console data port - had never
+been measured either.
+
+45 s storm, 6 writers, 386 MB forwarded, 110 313 frames:
+
+| stage | time | share of the pump's own work |
+|---|---|---|
+| `vt100` parse | 8.59 s | 65 % |
+| frame write (framing into the port's queue) | 3.38 s | 26 % |
+| output normalizer | 1.16 s | 9 % |
+| **port flush (the actual write to the data port)** | **0.08 s** | **1 %** - 0.7 us a round, max 687 us |
+| pty reads (reader thread) | 4.44 s | - |
+
+110 313 rounds in 45 s is 408 us a round, of which only 120 us is measured work. The rest is
+not the pump: 386 MB in 45 s is 8.6 MB/s, which is what the pty and the payload deliver - the
+pump is waiting for bytes that were never produced. That matches the earlier finding that a
+storm's rate is the payload's and nobody starves six writers on 28 cores.
+
+**The one number that would have been misread**: the reader->pump hand-off measures 82 us a
+chunk, 12.1 s over the run, 42 % of the sum of all stages - and it is *not a cost*. It is the
+time a queued chunk waits for the pump to take it, and the pump is busy or the pty is empty.
+The input lane's identical-looking counter (`handoff`) meant the opposite: there the consumer
+was an idle thread, so its number *was* the hop. Same instrument, opposite meaning; recorded
+here so the two are not added together later.
+
+Interactive, 30 s `--tui interactive --probe-mode ids`: 378 frames, port flush 2.1 us a
+round, parse 41 ms for the whole session, and the output hand-off 568 us a chunk, max 72 ms.
+With `status_stalls=0` for the entire run, that tail is **not** port backpressure - it is
+unexplained, and the next step if it matters is to join a chunk's wait against what the pump
+was doing at that instant (the round's own stages are all in the profile now, so that join is
+possible without a new boot).
+
+Verdict: no lever on the output leg. Every stage is either cheap (flush 1 %, normalize 9 %),
+the payload's own shape (parse 65 %), or the pty's delivery rate; and unlike the input lane
+there is no blocking hazard on it that a design change could remove.
+
