@@ -1209,15 +1209,12 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
     /// why cang waits for that socket before the VM starts.
     ///
     /// Attached before the balloon, which has to stay the last device.
-    fn configure_workspace_relay(
-        &mut self,
-        devices: Handle,
-        config: &LaunchConfig,
-    ) -> Result<()> {
+    fn configure_workspace_relay(&mut self, devices: Handle, config: &LaunchConfig) -> Result<()> {
         let Some(relay) = &config.workspace_relay else {
             return Ok(());
         };
-        let queue_sizes = [WORKSPACE_RELAY_CONSOLE_QUEUE_SIZE; WORKSPACE_RELAY_CONSOLE_QUEUES as usize];
+        let queue_sizes =
+            [WORKSPACE_RELAY_CONSOLE_QUEUE_SIZE; WORKSPACE_RELAY_CONSOLE_QUEUES as usize];
         tracing::debug!(
             socket = %relay.socket.display(),
             port_name = %relay.port_name,

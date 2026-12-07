@@ -46,8 +46,7 @@ pub(in crate::guest_init) const WORKSPACE_DISK_ID_ENV: &str = "CANG_WORKSPACE_DI
 pub(in crate::guest_init) const WORKSPACE_DISK_LABEL_ENV: &str = "CANG_WORKSPACE_DISK_LABEL";
 /// `--workspace-relay`: the name of the virtio-console port the guest's FUSE
 /// server opens, and the tree it serves. Both are set or neither is.
-pub(in crate::guest_init) const WORKSPACE_RELAY_PORT_ENV: &str =
-    "CANG_WORKSPACE_RELAY_PORT_NAME";
+pub(in crate::guest_init) const WORKSPACE_RELAY_PORT_ENV: &str = "CANG_WORKSPACE_RELAY_PORT_NAME";
 pub(in crate::guest_init) const WORKSPACE_RELAY_ROOT_ENV: &str = "CANG_WORKSPACE_RELAY_ROOT";
 pub(in crate::guest_init) const NIX_LOWER_DISK_ID_ENV: &str = "CANG_NIX_LOWER_DISK_ID";
 pub(in crate::guest_init) const NIX_LOWER_DISK_LABEL_ENV: &str = "CANG_NIX_LOWER_DISK_LABEL";

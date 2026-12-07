@@ -28,9 +28,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cang_guest_relay::READY_MARKER;
+use cang_guest_relay::console_port::ConsolePort;
 use cang_guest_relay::inval::{Notifier, SharedWriter};
 use cang_guest_relay::server::RelayServer;
-use cang_guest_relay::console_port::ConsolePort;
 use cang_guest_relay::watch::{self, WatchThread};
 
 #[global_allocator]

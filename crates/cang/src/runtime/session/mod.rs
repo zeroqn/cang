@@ -35,8 +35,8 @@ use crate::runtime::RuntimeProfileScope;
 use crate::runtime::launch::components::persistent_disks::{self, workspace};
 use crate::runtime::launch::config::{
     self, DEFAULT_PULSE_BRIDGE_PORT, DEFAULT_WAYPIPE_PORT, ExecConfig, LaunchConfig, LaunchSpec,
-    ManagedSessionConfig, PulseBridgeConfig, WaypipeConfig, WorkspaceRelayConfig,
-    WORKSPACE_RELAY_PORT_NAME,
+    ManagedSessionConfig, PulseBridgeConfig, WORKSPACE_RELAY_PORT_NAME, WaypipeConfig,
+    WorkspaceRelayConfig,
 };
 use crate::runtime::launch::{
     HostPersistentDiskPreparer, LaunchPlan, NixLowerDiskStatus, PersistentDiskPreparer,

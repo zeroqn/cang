@@ -3056,9 +3056,12 @@ fn the_release_driver_arms_the_registry_smoke() {
 fn the_relay_port_name_is_one_word_in_both_halves() {
     let host = include_str!("../../../crates/cang/src/runtime/launch/config/model.rs");
     let pump = include_str!("../../../crates/cang-relay-pump/src/vhu_console.rs");
-    let guest_env = include_str!("../../../crates/cang-guest-init/src/guest_init/components/env.rs");
+    let guest_env =
+        include_str!("../../../crates/cang-guest-init/src/guest_init/components/env.rs");
     assert!(
-        host.contains("pub(crate) const WORKSPACE_RELAY_PORT_NAME: &str = \"cang-workspace-relay\";"),
+        host.contains(
+            "pub(crate) const WORKSPACE_RELAY_PORT_NAME: &str = \"cang-workspace-relay\";"
+        ),
         "the host must declare the relay's console port name"
     );
     assert!(

@@ -101,11 +101,11 @@ fn main() -> Result<()> {
         }
     };
     let guest_open = transport.guest_open();
-    if let Err(err) =
-        wait_for_guest_open(&guest_open, Duration::from_secs(args.connect_timeout_secs), || {
-            transport.is_dead()
-        })
-    {
+    if let Err(err) = wait_for_guest_open(
+        &guest_open,
+        Duration::from_secs(args.connect_timeout_secs),
+        || transport.is_dead(),
+    ) {
         report(&args.state_file, &format!("error connect {err:#}"));
         eprintln!(
             "relay-pump: the guest did not open the workspace relay port on '{}' within {}s: {err:#}",

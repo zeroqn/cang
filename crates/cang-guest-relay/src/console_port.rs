@@ -40,11 +40,17 @@ impl ConsolePort {
         // the wait narrates what it sees: one line when it starts, then one per
         // second naming the ports that do exist. stderr is inherited, which is how
         // these lines reach the launch's log.
-        eprintln!("relay: waiting up to {deadline:?} for the console port named '{name}' ({CLASS_DIR}: {})", describe_ports());
+        eprintln!(
+            "relay: waiting up to {deadline:?} for the console port named '{name}' ({CLASS_DIR}: {})",
+            describe_ports()
+        );
         let mut next_report = Instant::now() + Duration::from_secs(1);
         loop {
             if Instant::now() >= next_report {
-                eprintln!("relay: still waiting for '{name}' ({CLASS_DIR}: {})", describe_ports());
+                eprintln!(
+                    "relay: still waiting for '{name}' ({CLASS_DIR}: {})",
+                    describe_ports()
+                );
                 next_report = Instant::now() + Duration::from_secs(1);
             }
             match find_node(name) {

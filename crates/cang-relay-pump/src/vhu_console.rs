@@ -234,7 +234,10 @@ impl ConsoleBackend {
         buf.extend_from_slice(VirtioConsoleControl { id, event, value }.as_slice());
         buf.extend_from_slice(payload);
         if self.debug {
-            eprintln!("relay-pump: vhu-console queued control event={event} len={}", buf.len());
+            eprintln!(
+                "relay-pump: vhu-console queued control event={event} len={}",
+                buf.len()
+            );
         }
         self.ctrl_out.push_back((event, buf));
     }
@@ -324,13 +327,19 @@ impl ConsoleBackend {
     /// existed in the guest, unnamed and never opened.
     fn flush_ctrl(&mut self, vring: &VringRwLock) -> bool {
         if self.debug {
-            eprintln!("relay-pump: vhu-console flush_ctrl enter queued={}", self.ctrl_out.len());
+            eprintln!(
+                "relay-pump: vhu-console flush_ctrl enter queued={}",
+                self.ctrl_out.len()
+            );
         }
         let mem = self.memory();
         let mem_ref: &GuestMemoryMmap = &mem;
         let mut used = false;
         while !self.ctrl_out.is_empty() {
-            let Some(desc_chain) = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref)
+            let Some(desc_chain) = vring
+                .get_mut()
+                .get_queue_mut()
+                .pop_descriptor_chain(mem_ref)
             else {
                 if self.debug {
                     let ready = vring.get_mut().get_queue_mut().ready();
@@ -397,7 +406,10 @@ impl ConsoleBackend {
             // and a temporary inside a `while let` condition lives for the whole
             // body, so the `add_used` below would try to lock the same vring
             // again and deadlock the device thread.
-            let popped = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref);
+            let popped = vring
+                .get_mut()
+                .get_queue_mut()
+                .pop_descriptor_chain(mem_ref);
             let Some(desc_chain) = popped else { break };
             let mut consumed = 0u32;
             if let Ok(mut reader) = desc_chain.clone().reader(mem_ref)
@@ -437,7 +449,10 @@ impl ConsoleBackend {
         loop {
             // Same reason as `flush_ctrl_tx`: the guard must not outlive its
             // statement, or `add_used` deadlocks on it.
-            let popped = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref);
+            let popped = vring
+                .get_mut()
+                .get_queue_mut()
+                .pop_descriptor_chain(mem_ref);
             let Some(desc_chain) = popped else { break };
             let mut bytes = Vec::new();
             let mut consumed = 0u32;
@@ -505,7 +520,10 @@ impl ConsoleBackend {
             if self.out_pos >= self.out.len() {
                 break;
             }
-            let Some(desc_chain) = vring.get_mut().get_queue_mut().pop_descriptor_chain(mem_ref)
+            let Some(desc_chain) = vring
+                .get_mut()
+                .get_queue_mut()
+                .pop_descriptor_chain(mem_ref)
             else {
                 if self.debug {
                     let ready = vring.get_mut().get_queue_mut().ready();
@@ -541,13 +559,19 @@ impl ConsoleBackend {
             }
             self.out_pos += take;
             delivered += take;
-            if vring.add_used(desc_chain.head_index(), take as u32).is_err() {
+            if vring
+                .add_used(desc_chain.head_index(), take as u32)
+                .is_err()
+            {
                 break;
             }
             used = true;
         }
         if self.debug && delivered > 0 {
-            eprintln!("relay-pump: vhu-console rx delivered={delivered} left={}", self.out.len() - self.out_pos);
+            eprintln!(
+                "relay-pump: vhu-console rx delivered={delivered} left={}",
+                self.out.len() - self.out_pos
+            );
         }
         if self.out_pos >= self.out.len() {
             self.out.clear();
@@ -799,9 +823,9 @@ impl Write for RelayTransport {
         // One FUSE message is one channel message; the backend splits it into
         // guest buffers. A bounded channel is the backpressure: a guest that is
         // not draining parks the pump instead of growing an unbounded queue.
-        self.to_guest.send(buf.to_vec()).map_err(|_| {
-            io::Error::new(io::ErrorKind::BrokenPipe, "the console device is gone")
-        })?;
+        self.to_guest
+            .send(buf.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the console device is gone"))?;
         let _ = self.kick.write(1);
         Ok(buf.len())
     }
@@ -964,8 +988,8 @@ mod tests {
     /// guest memory, so this runs without a VM.
     #[test]
     fn popping_a_descriptor_chain_is_one_at_a_time() {
-        use virtio_queue::mock::MockSplitQueue;
         use virtio_queue::Queue;
+        use virtio_queue::mock::MockSplitQueue;
 
         let mem: GuestMemoryMmap =
             GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x10000)])
@@ -1042,19 +1066,16 @@ mod tests {
     /// * the data rx queue never hands back a zero-length used entry.
     mod rig {
         use super::*;
-        use vm_memory::Bytes as _;
         use virtio_queue::mock::MockSplitQueue;
         use virtio_queue::{QueueOwnedT, QueueT};
+        use vm_memory::Bytes as _;
 
         fn mem() -> GuestMemoryMmap {
             GuestMemoryMmap::from_ranges(&[(vm_memory::GuestAddress(0), 0x40000)])
                 .expect("guest memory")
         }
 
-        fn backend(
-            mem: &GuestMemoryMmap,
-            port_name: &str,
-        ) -> ConsoleBackend {
+        fn backend(mem: &GuestMemoryMmap, port_name: &str) -> ConsoleBackend {
             let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
             // The pump's end is never driven here; keep the sender alive so the
             // receiver does not report a disconnect.
@@ -1106,8 +1127,14 @@ mod tests {
             // in (the flag lives at offset 12 of a split descriptor).
             for slot in 0..3u16 {
                 mock.add_chain(1).expect("chain");
-                let index = mock.avail().ring().ref_at(slot as usize).expect("avail").load();
-                let flag_addr = vm_memory::GuestAddress(mock.desc_table_addr().0 + 16 * index as u64 + 12);
+                let index = mock
+                    .avail()
+                    .ring()
+                    .ref_at(slot as usize)
+                    .expect("avail")
+                    .load();
+                let flag_addr =
+                    vm_memory::GuestAddress(mock.desc_table_addr().0 + 16 * index as u64 + 12);
                 // VIRTQ_DESC_F_WRITE: the flag word is the third 16-bit field of a
                 // split descriptor (addr 8, len 4, flags 2, next 2).
                 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -1169,10 +1196,17 @@ mod tests {
             let mut mock = MockSplitQueue::new(&mem, 128);
             for slot in 0..128u16 {
                 mock.add_chain(1).expect("rx buffer");
-                let index = mock.avail().ring().ref_at(slot as usize).expect("avail").load();
-                let flag_addr = vm_memory::GuestAddress(mock.desc_table_addr().0 + 16 * index as u64 + 12);
+                let index = mock
+                    .avail()
+                    .ring()
+                    .ref_at(slot as usize)
+                    .expect("avail")
+                    .load();
+                let flag_addr =
+                    vm_memory::GuestAddress(mock.desc_table_addr().0 + 16 * index as u64 + 12);
                 const VIRTQ_DESC_F_WRITE: u16 = 2;
-                mem.write_obj(VIRTQ_DESC_F_WRITE, flag_addr).expect("write flag");
+                mem.write_obj(VIRTQ_DESC_F_WRITE, flag_addr)
+                    .expect("write flag");
             }
             let atomic = GuestMemoryAtomic::new(mem.clone());
             let vring = VringRwLock::new(atomic, 128).expect("vring");
@@ -1313,8 +1347,15 @@ mod tests {
             transport.as_raw_fd()
         };
         let ready = |fd: i32| {
-            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            assert!(unsafe { libc::poll(&mut pfd, 1, 0) } >= 0, "poll must not fail");
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert!(
+                unsafe { libc::poll(&mut pfd, 1, 0) } >= 0,
+                "poll must not fail"
+            );
             pfd.revents & libc::POLLIN != 0
         };
 
@@ -1329,7 +1370,10 @@ mod tests {
         let mut buf = [0u8; 4];
         transport.read_exact(&mut buf).expect("read the chunk");
         assert_eq!(buf, [1, 2, 3, 4]);
-        assert!(!ready(fd), "the consumed chunk must leave the flag disarmed");
+        assert!(
+            !ready(fd),
+            "the consumed chunk must leave the flag disarmed"
+        );
 
         {
             let mut queue = from_guest.lock().unwrap();
@@ -1339,7 +1383,4 @@ mod tests {
         signal.write(1).expect("arm again");
         assert!(ready(fd), "a fresh push must re-arm the flag");
     }
-
-
-
 }

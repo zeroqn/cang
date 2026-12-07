@@ -26,7 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use krun::{
     BalloonDevice, BlockDevice, ConsoleBuilder, ConsoleDevice, DiskFormat, FsDevice, FsOverlay,
     GpuDevice, LogLevel, LogOptions, LogStyle, MmioDeviceManager, NetDevice, NetFlags, Payload,
-    RtcDevice, TsiFlags, VirglRendererFlags, Vmm, VmmBuilder, VsockDevice, VhostUserDevice,
+    RtcDevice, TsiFlags, VhostUserDevice, VirglRendererFlags, Vmm, VmmBuilder, VsockDevice,
 };
 use krun_init::{Builder as InitBuilder, Config as InitConfig};
 
