@@ -44,9 +44,10 @@ pub(in crate::guest_init) const NIX_LOWER_BLOCK_ENV: &str = "CANG_NIX_LOWER_BLOC
 /// The `--workspace-disk` contract: which disk to mount at `/workspace`.
 pub(in crate::guest_init) const WORKSPACE_DISK_ID_ENV: &str = "CANG_WORKSPACE_DISK_ID";
 pub(in crate::guest_init) const WORKSPACE_DISK_LABEL_ENV: &str = "CANG_WORKSPACE_DISK_LABEL";
-/// `--workspace-relay`: the vsock port the guest's FUSE server listens on, and
-/// the tree it serves. Both are set or neither is.
-pub(in crate::guest_init) const WORKSPACE_RELAY_PORT_ENV: &str = "CANG_WORKSPACE_RELAY_PORT";
+/// `--workspace-relay`: the name of the virtio-console port the guest's FUSE
+/// server opens, and the tree it serves. Both are set or neither is.
+pub(in crate::guest_init) const WORKSPACE_RELAY_PORT_ENV: &str =
+    "CANG_WORKSPACE_RELAY_PORT_NAME";
 pub(in crate::guest_init) const WORKSPACE_RELAY_ROOT_ENV: &str = "CANG_WORKSPACE_RELAY_ROOT";
 pub(in crate::guest_init) const NIX_LOWER_DISK_ID_ENV: &str = "CANG_NIX_LOWER_DISK_ID";
 pub(in crate::guest_init) const NIX_LOWER_DISK_LABEL_ENV: &str = "CANG_NIX_LOWER_DISK_LABEL";
@@ -199,11 +200,11 @@ pub(in crate::guest_init) struct CangEnv {
     pub(in crate::guest_init) nix_lower: Option<NixLowerContract>,
 }
 
-/// What a `--workspace-relay` launch needs from the host: the vsock port the
-/// guest's FUSE server listens on, and the tree it serves.
+/// What a `--workspace-relay` launch needs from the host: the name of the
+/// virtio-console port the guest's FUSE server opens, and the tree it serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::guest_init) struct WorkspaceRelayContract {
-    pub(in crate::guest_init) port: u32,
+    pub(in crate::guest_init) port_name: String,
     pub(in crate::guest_init) root: String,
 }
 
@@ -213,18 +214,15 @@ impl WorkspaceRelayContract {
     pub(in crate::guest_init) fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>> {
-        let port = lookup(WORKSPACE_RELAY_PORT_ENV);
+        let port_name = lookup(WORKSPACE_RELAY_PORT_ENV);
         let root = lookup(WORKSPACE_RELAY_ROOT_ENV);
-        match (port, root) {
+        match (port_name, root) {
             (None, None) => Ok(None),
-            (Some(port), Some(root)) => {
-                let port = port.parse::<u32>().with_context(|| {
-                    format!("{WORKSPACE_RELAY_PORT_ENV} '{port}' is not a vsock port")
-                })?;
-                if port == 0 {
-                    anyhow::bail!("{WORKSPACE_RELAY_PORT_ENV} must be nonzero");
+            (Some(port_name), Some(root)) => {
+                if port_name.trim().is_empty() {
+                    anyhow::bail!("{WORKSPACE_RELAY_PORT_ENV} must name the console port");
                 }
-                Ok(Some(Self { port, root }))
+                Ok(Some(Self { port_name, root }))
             }
             (Some(_), None) => anyhow::bail!(
                 "{WORKSPACE_RELAY_PORT_ENV} is set but {WORKSPACE_RELAY_ROOT_ENV} is not"

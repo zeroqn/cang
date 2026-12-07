@@ -279,6 +279,47 @@ scx_bpfland --stats 1 & sleep 3            # `tasks -> r: N` counts ITS runnable
 `state=enabled` alone does not prove it is scheduling: `switch_all=1` and an
 `r:` count that matches how many busy loops you started do.
 
+## Workspace relay direction benchmark
+
+`--workspace-relay`'s traffic is a FUSE filesystem the guest serves and the host
+mounts, so a transport question is always a direction question: the bytes that
+matter are the ones the guest sends back, which on the wire are the **replies**
+of the host kernel's READs. `scripts/cang-relay-direction-benchmark.sh` measures
+that lane, with host writes (the request lane) as the control arm in the same
+launch:
+
+```bash
+scripts/cang-relay-direction-benchmark.sh \
+  --workspace-disk /var/tmp/bench-workspace --size-mib 256 --iterations 3
+```
+
+`--workspace-disk` names a directory cang owns (an absent one is created, a
+regular file is refused), and the script fixes the mount at `<out-dir>/launch-cwd-<n>`.
+
+It boots one VM per iteration with `--workspace-relay --profile --preserve-debug
+--log-level debug`, has the guest create a `SIZE` MiB file in `/workspace`, reads
+it from the host through the mount (guest-to-host) and writes a second file
+(host-to-guest), then stops the payload through the mount itself. The pump's own
+per-operation TSV (`relay-pump.stats.tsv` in the task directory, one row per
+relayed op with `opcode unique req_len reply_len nanos status`) is copied out and
+aggregated, so the report scores bytes *by lane* - READ replies for
+guest-to-host, WRITE requests for host-to-guest - instead of trusting the label,
+and prints p50/p95/p99 per opcode. `metrics.jsonl`, `summary.json` and
+`report.txt` land in `--out-dir`, with one log per direction per iteration under
+`logs/`.
+
+`--self-test` drives the aggregation over a synthetic TSV with no VM (it is how
+the parser is kept honest when the only other evidence needs a boot), and
+`--dry-run` prints the exact launch and `dd` commands. `--label` names the row,
+defaulting to the branch name, which is what makes two worktrees comparable: run
+it in the vsock tree and in the vhost-user console tree and compare rows whose
+label differs. Guest page cache is deliberately warm - that isolates the
+transport - and the write arm grows the workspace disk by `SIZE` per iteration.
+Every `dd` arm is bounded by `--arm-timeout` (default 300 s), so a wedged
+transport fails an iteration instead of hanging the run, and the script refuses
+to start while a cang VM is running (that VM holds the shared workspace image
+lease, and the launch behind it waits silently).
+
 ## PTY benchmark
 
 To collect repeatable PTY benchmark artifacts, run the repo-local benchmark

@@ -40,6 +40,17 @@ pub(in crate::runtime::vm::libkrun) const GUEST_KERNEL_CMDLINE_APPEND: &str =
 /// host when no virtio-net device is configured.
 const CANG_TSI_FLAG_HIJACK_INET: u32 = 1;
 const CANG_VSOCK_GUEST_CID: u64 = 3;
+/// `VIRTIO_ID_CONSOLE`: the virtio device type of the workspace relay's
+/// vhost-user console port.
+const VIRTIO_ID_CONSOLE: u32 = 3;
+/// The console device's queue geometry, which both halves must agree on: two
+/// control queues plus an rx/tx pair per port, 128 descriptors each.
+///
+/// The depth is `cang_relay_pump::vhu_console::QUEUE_SIZE` on the backend side;
+/// cang cannot depend on that helper crate from the worker, so the pair is
+/// documented instead of shared and a mismatch fails the attach loudly.
+const WORKSPACE_RELAY_CONSOLE_QUEUES: u16 = 4;
+const WORKSPACE_RELAY_CONSOLE_QUEUE_SIZE: u16 = 128;
 const CANG_NET_DEVICE_ID: &str = "net0";
 const CANG_PASST_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
 const VIRGLRENDERER_USE_EGL: u32 = 1 << 0;
@@ -589,6 +600,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         self.configure_vsock(devices, config)?;
         self.configure_network(devices, config)?;
         self.configure_rtc(devices)?;
+        self.configure_workspace_relay(devices, config)?;
         self.configure_balloon(devices)?;
 
         if let Some(profile_path) = profile_path {
@@ -1073,8 +1085,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             || config.pulse_bridge.is_some()
             || config.waypipe.is_some()
             || config.exec.is_some()
-            || config.managed_session.is_some()
-            || config.workspace_relay.is_some();
+            || config.managed_session.is_some();
         if !needs_vsock {
             return Ok(());
         }
@@ -1140,43 +1151,6 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             )?;
             tracing::debug!("krun_vsock_device_add_unix_port: exec registered");
         }
-        if let Some(relay) = &config.workspace_relay {
-            // The workspace relay listens in the guest and the host connects in,
-            // exactly like `cang exec`: `listen = true` is the reverse-share
-            // direction (note 61 §2).
-            tracing::debug!(
-                guest_port = relay.guest_port,
-                socket = %relay.socket.display(),
-                "krun_vsock_device_add_unix_port: workspace relay begin"
-            );
-            setup(
-                "krun_vsock_device_add_unix_port workspace relay",
-                self.api
-                    .vsock_device_add_unix_port(vsock, relay.guest_port, &relay.socket, true),
-            )?;
-            tracing::debug!("krun_vsock_device_add_unix_port: workspace relay registered");
-            // The socket has to end up owned by the host user for its pump to
-            // connect; the identities the other worker-created sockets already
-            // carry are that user, and the worker (which created this one) is
-            // the only identity that can `chown` it.
-            let host_owner = config
-                .managed_session
-                .as_ref()
-                .map(|managed| (managed.attach_socket_uid, managed.attach_socket_gid))
-                .or_else(|| {
-                    config
-                        .exec
-                        .as_ref()
-                        .map(|exec| (exec.socket_uid, exec.socket_gid))
-                });
-            match host_owner {
-                Some((uid, gid)) => hand_relay_socket_to_host(relay, uid, gid),
-                None => tracing::warn!(
-                    socket = %relay.socket.display(),
-                    "no managed or exec socket identity to hand the workspace relay socket to"
-                ),
-            }
-        }
         if config.network_mode == NetworkMode::Tsi && !config.publish.is_empty() {
             let forwards =
                 tsi_port_forwards(&config.publish).context("libkrun TSI publish setup failed")?;
@@ -1215,6 +1189,55 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         let device = setup("krun_rtc_device_new", self.api.rtc_device_new())?;
         add_device(&mut self.api, devices, device)?;
         tracing::debug!(device, "krun_rtc_device_new: complete");
+        Ok(())
+    }
+
+    /// Attach the workspace relay's virtio-console device.
+    ///
+    /// The relay is *not* a port on the launch's single virtio-vsock device: the
+    /// guest kernel refuses a second vsock (`virtio_vsock_probe` -> `-EBUSY`),
+    /// so a vsock-carried relay shares three virtqueues and one host muxer
+    /// thread with the PTY, `cang exec`, the Pulse bridge, waypipe and (in TSI
+    /// mode) the guest's network. A virtio-console device has its own rx/tx pair
+    /// per port and the guest admits any number of them.
+    ///
+    /// The device is a **vhost-user** one whose backend is the relay pump
+    /// (`crates/cang-relay-pump`): the pump binds `relay.socket` and implements
+    /// the console device, so the emulation and the FUSE data path share one
+    /// process outside this worker's Landlock/seccomp. This side is only the
+    /// frontend - it dials `relay.socket` when the device is attached, which is
+    /// why cang waits for that socket before the VM starts.
+    ///
+    /// Attached before the balloon, which has to stay the last device.
+    fn configure_workspace_relay(
+        &mut self,
+        devices: Handle,
+        config: &LaunchConfig,
+    ) -> Result<()> {
+        let Some(relay) = &config.workspace_relay else {
+            return Ok(());
+        };
+        let queue_sizes = [WORKSPACE_RELAY_CONSOLE_QUEUE_SIZE; WORKSPACE_RELAY_CONSOLE_QUEUES as usize];
+        tracing::debug!(
+            socket = %relay.socket.display(),
+            port_name = %relay.port_name,
+            "krun_vhost_user_device_new: workspace relay console begin"
+        );
+        let device = setup(
+            "krun_vhost_user_device_new workspace relay console",
+            self.api.vhost_user_device_new(
+                VIRTIO_ID_CONSOLE,
+                &relay.socket,
+                &relay.port_name,
+                WORKSPACE_RELAY_CONSOLE_QUEUES,
+                &queue_sizes,
+            ),
+        )?;
+        add_device(&mut self.api, devices, device)?;
+        tracing::debug!(
+            device,
+            "krun_vhost_user_device_new: workspace relay console attached"
+        );
         Ok(())
     }
 
@@ -1263,82 +1286,6 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         Ok(())
     }
 }
-
-/// Hand the relay's acceptor socket to the host user.
-///
-/// libkrun's muxer creates it from this process, which is the mapped worker
-/// identity (`165536` on this host), mode `0755` - and a `connect(2)` on a Unix
-/// socket needs *write* permission, so the unprivileged `cang` process and its
-/// pump would get `EACCES` forever. `managed_ready` already repairs the attach
-/// and exec sockets the same way, from inside the worker's namespace, because
-/// only the creating identity can `chown` one.
-///
-/// The pump retries its connect until it is allowed, so a socket that appears a
-/// moment after this call is still served; the deadline only bounds the thread.
-fn hand_relay_socket_to_host(
-    relay: &crate::runtime::launch::config::WorkspaceRelayConfig,
-    uid: u32,
-    gid: u32,
-) {
-    const OWNER_FIX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
-    const POLL: std::time::Duration = std::time::Duration::from_millis(20);
-    let path = relay.socket.clone();
-    std::thread::Builder::new()
-        .name("cang-workspace-relay-socket-owner".to_owned())
-        .spawn(move || {
-            let started = std::time::Instant::now();
-            while started.elapsed() < OWNER_FIX_DEADLINE {
-                if path.exists() {
-                    let mut owned = false;
-                    for (what, rc) in [
-                        ("chown", unsafe {
-                            libc::chown(
-                                c_path_launcher(&path).as_ptr(),
-                                uid as libc::uid_t,
-                                gid as libc::gid_t,
-                            )
-                        }),
-                        ("chmod", unsafe {
-                            libc::chmod(c_path_launcher(&path).as_ptr(), 0o600)
-                        }),
-                    ] {
-                        if rc != 0 {
-                            tracing::warn!(
-                                socket = %path.display(),
-                                operation = what,
-                                error = %std::io::Error::last_os_error(),
-                                "workspace relay socket owner repair failed"
-                            );
-                        } else {
-                            owned = true;
-                        }
-                    }
-                    if owned {
-                        tracing::debug!(
-                            socket = %path.display(),
-                            uid,
-                            gid,
-                            "workspace relay socket handed to the host user"
-                        );
-                        return;
-                    }
-                }
-                std::thread::sleep(POLL);
-            }
-            tracing::warn!(
-                socket = %path.display(),
-                "the workspace relay socket never appeared for owner repair"
-            );
-        })
-        .ok();
-}
-
-/// A NUL-terminated copy of `path` for the libc calls above.
-fn c_path_launcher(path: &std::path::Path) -> std::ffi::CString {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
-}
-
 /// The paths libkrun's init binds from the rendezvous share when it composes the
 /// root overlay: this launch's own grafts, filtered to the ones cang's guest init
 /// validates, and nothing it does not serve.

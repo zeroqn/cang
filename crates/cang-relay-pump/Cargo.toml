@@ -13,6 +13,14 @@ anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
+vhost.workspace = true
+vhost-user-backend.workspace = true
+virtio-queue.workspace = true
+vm-memory.workspace = true
+vmm-sys-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# `virtio_queue::mock` (`MockSplitQueue`) builds a real split virtqueue in guest
+# memory, which is how the descriptor discipline is tested without a VM.
+virtio-queue = { workspace = true, features = ["test-utils"] }

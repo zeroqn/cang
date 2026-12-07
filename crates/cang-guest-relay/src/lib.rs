@@ -4,11 +4,9 @@
 //! host through a FUSE relay whose server runs *in the guest*, over the btrfs
 //! tree the guest mounted at `/workspace`. This crate is that server:
 //!
-//! 1. bind an `AF_VSOCK` stream listener inside the guest (libkrun's vsock
-//!    device carries it to a host unix socket, `listen = true`);
-//! 2. accept one connection at a time (a second concurrent stream is out of
-//!    scope for stage 1);
-//! 3. serve the FUSE protocol over that connection with
+//! 1. open the guest's end of the host's virtio-console port, found by the
+//!    port's *name* in `/sys/class/virtio-ports` ([`console_port`]);
+//! 2. serve the FUSE protocol on that port with
 //!    `fuse_backend_rs::passthrough::PassthroughFs` rooted at `/workspace`.
 //!
 //! The wire shape carries no extra framing: one FUSE message is one contiguous
@@ -43,10 +41,10 @@
 //! those limits on the reply it forwards ([`server::advertise_big_writes`]),
 //! which is the same negotiation without a patch to a third-party tree.
 
+pub mod console_port;
 pub mod inval;
 pub mod nodeids;
 pub mod server;
-pub mod vsock;
 pub mod watch;
 
 /// Marker the relay prints once its listener is bound, so `cang-guest-init`

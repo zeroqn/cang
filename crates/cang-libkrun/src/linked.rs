@@ -26,7 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use krun::{
     BalloonDevice, BlockDevice, ConsoleBuilder, ConsoleDevice, DiskFormat, FsDevice, FsOverlay,
     GpuDevice, LogLevel, LogOptions, LogStyle, MmioDeviceManager, NetDevice, NetFlags, Payload,
-    RtcDevice, TsiFlags, VirglRendererFlags, Vmm, VmmBuilder, VsockDevice,
+    RtcDevice, TsiFlags, VirglRendererFlags, Vmm, VmmBuilder, VsockDevice, VhostUserDevice,
 };
 use krun_init::{Builder as InitBuilder, Config as InitConfig};
 
@@ -45,6 +45,7 @@ enum Slot {
     VsockDevice(VsockDevice),
     ConsoleBuilder(ConsoleBuilder<'static>),
     ConsoleDevice(ConsoleDevice<'static>),
+    VhostUserDevice(VhostUserDevice),
     GpuDevice(GpuDevice),
     BalloonDevice(BalloonDevice),
     RtcDevice(RtcDevice),
@@ -166,6 +167,9 @@ fn attach_device(manager: &mut MmioDeviceManager<'static>, slot: Slot) -> Result
             manager.add(device);
         }
         Slot::RtcDevice(device) => {
+            manager.add(device);
+        }
+        Slot::VhostUserDevice(device) => {
             manager.add(device);
         }
         _ => bail!("libkrun device manager add was given a non-device object"),
@@ -560,6 +564,25 @@ impl LibkrunApi for LinkedLibkrunApi {
         )?;
         self.put(handle, Slot::ConsoleBuilder(builder));
         Ok(())
+    }
+
+    fn vhost_user_device_new(
+        &mut self,
+        device_type: u32,
+        socket: &Path,
+        name: &str,
+        num_queues: u16,
+        queue_sizes: &[u16],
+    ) -> Result<Handle> {
+        let device = VhostUserDevice::new(
+            device_type,
+            &socket.to_string_lossy(),
+            name,
+            num_queues,
+            queue_sizes,
+        )
+        .map_err(|err| anyhow!("krun vhost-user device: {err:?}"))?;
+        Ok(self.push(Slot::VhostUserDevice(device)))
     }
 
     fn console_builder_build(&mut self, handle: Handle) -> Result<Handle> {

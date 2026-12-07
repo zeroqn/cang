@@ -81,6 +81,9 @@ pub(in crate::runtime::session) const WATCH_ENV: &str = "CANG_WORKSPACE_RELAY_WA
 const MOUNT_OPTIONS: &str = "fsname=cang-workspace";
 /// How long the mount gets to appear before the launch is told it will not.
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long the pump gets to bind its vhost-user socket. It does so before it
+/// mounts, so this is a few hundred milliseconds of thread start-up, not a boot.
+const DEVICE_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_POLL: Duration = Duration::from_millis(20);
 /// How long the pump gets to unmount itself after `SIGTERM`.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -144,13 +147,14 @@ impl WorkspaceRelayGuard {
         task_dir: &Path,
         mountpoint: &Path,
         socket: &Path,
+        port_name: &str,
         want_stats: bool,
         log_level: LogLevel,
     ) -> Result<Self> {
         let state_file = task_dir.join(PUMP_STATE_FILE);
         let _ = std::fs::remove_file(&state_file);
         let mut command = pump_command(
-            &program, task_dir, mountpoint, socket, want_stats, log_level,
+            &program, task_dir, mountpoint, socket, port_name, want_stats, log_level,
         );
         // SAFETY: `prctl` is async-signal-safe and only sets the parent-death
         // signal for the child that is about to exec.
@@ -160,7 +164,7 @@ impl WorkspaceRelayGuard {
                 Ok(())
             });
         }
-        let child = command.spawn().with_context(|| {
+        let mut child = command.spawn().with_context(|| {
             format!(
                 "failed to start the cang workspace relay pump '{program:?}' \
                  (CANG_RELAY_PUMP overrides the helper, package builds resolve it \
@@ -168,6 +172,18 @@ impl WorkspaceRelayGuard {
             )
         })?;
         let pid = child.id() as i32;
+        // The worker's console frontend dials this path when it attaches the
+        // device, so it has to exist before the VM starts. The pump binds it
+        // itself (it is the device's backend), which is also why no identity
+        // repair is needed: the pump runs as the caller.
+        if let Err(err) = wait_for_device_socket(socket, DEVICE_SOCKET_TIMEOUT) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context(format!(
+                "the workspace relay's console device never bound '{}'",
+                socket.display()
+            ));
+        }
         // Out of the launch directory before anything else can pin the mount.
         if let Ok(current) = std::env::current_dir()
             && current.starts_with(mountpoint)
@@ -249,6 +265,7 @@ fn pump_command(
     task_dir: &Path,
     mountpoint: &Path,
     socket: &Path,
+    port_name: &str,
     want_stats: bool,
     log_level: LogLevel,
 ) -> Command {
@@ -256,6 +273,8 @@ fn pump_command(
     command
         .arg("--socket")
         .arg(socket)
+        .arg("--port-name")
+        .arg(port_name)
         .arg("--mountpoint")
         .arg(mountpoint)
         .arg("--options")
@@ -275,6 +294,23 @@ fn pump_command(
         command.env(PUMP_DEBUG_ENV, "1");
     }
     command
+}
+
+/// Wait for the pump to bind the console device's socket.
+fn wait_for_device_socket(socket: &Path, deadline: Duration) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        if socket.exists() {
+            return Ok(());
+        }
+        if started.elapsed() >= deadline {
+            bail!(
+                "gave up after {:.1}s; the pump never bound the socket",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// What became of the mount when the guard tore it down.
@@ -631,10 +667,15 @@ mod tests {
         let pump = fake_pump(
             dir.path(),
             r#"state=""
+sock=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--state-file" ]; then state="$2"; fi
+  if [ "$1" = "--socket" ]; then sock="$2"; fi
   shift
 done
+# The real pump binds the console device's socket before it mounts, and cang
+# waits for it, so the fake has to do the same.
+: > "$sock"
 echo "ready /somewhere" > "$state"
 while true; do sleep 1; done"#,
         );
@@ -644,6 +685,7 @@ while true; do sleep 1; done"#,
             &task,
             &mountpoint,
             &socket,
+            "cang-workspace-relay",
             false,
             LogLevel::Off,
         )
@@ -675,10 +717,13 @@ while true; do sleep 1; done"#,
         let pump = fake_pump(
             dir.path(),
             r#"state=""
+sock=""
 while [ "$#" -gt 0 ]; do
   if [ "$1" = "--state-file" ]; then state="$2"; fi
+  if [ "$1" = "--socket" ]; then sock="$2"; fi
   shift
 done
+: > "$sock"
 echo "error connect refused by the guest" > "$state"
 exit 1"#,
         );
@@ -688,6 +733,7 @@ exit 1"#,
             &task,
             &mountpoint,
             &socket,
+            "cang-workspace-relay",
             false,
             LogLevel::Off,
         )
@@ -722,6 +768,7 @@ exit 1"#,
             &task,
             &mountpoint,
             &dir.path().join("relay.sock"),
+            "cang-workspace-relay",
             false,
             LogLevel::Off,
         )
@@ -852,7 +899,15 @@ exit 1"#,
         let mountpoint = Path::new("/tmp/relay-mnt");
         let socket = Path::new("/tmp/relay.sock");
 
-        let quiet = pump_command(&program, task, mountpoint, socket, false, LogLevel::Off);
+        let quiet = pump_command(
+            &program,
+            task,
+            mountpoint,
+            socket,
+            "cang-workspace-relay",
+            false,
+            LogLevel::Off,
+        );
         assert!(
             quiet
                 .get_envs()
@@ -860,7 +915,15 @@ exit 1"#,
             "a plain launch must not ask for the pump's diagnostics"
         );
 
-        let debug = pump_command(&program, task, mountpoint, socket, false, LogLevel::Debug);
+        let debug = pump_command(
+            &program,
+            task,
+            mountpoint,
+            socket,
+            "cang-workspace-relay",
+            false,
+            LogLevel::Debug,
+        );
         let switch = debug
             .get_envs()
             .find(|(key, _)| key.to_string_lossy() == PUMP_DEBUG_ENV);
@@ -881,6 +944,8 @@ exit 1"#,
             [
                 "--socket",
                 "/tmp/relay.sock",
+                "--port-name",
+                "cang-workspace-relay",
                 "--mountpoint",
                 "/tmp/relay-mnt",
                 "--options",

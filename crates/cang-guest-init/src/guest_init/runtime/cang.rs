@@ -260,7 +260,7 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
         // before the task command can do anything useful - and it serves what
         // `mount-workspace-disk` just mounted, which is why this step is after it.
         if let Some(contract) = env_contract.cang.workspace_relay.as_ref() {
-            crate::guest_init::components::relay::start(contract.port, &contract.root)?;
+            crate::guest_init::components::relay::start(&contract.port_name, &contract.root)?;
         }
         Ok(())
     })?;

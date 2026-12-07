@@ -17,8 +17,9 @@ pub(crate) use model::{
     LaunchConfig, LaunchSpec, MANAGED_GUEST_KERNEL_CONSOLE_LOG, ManagedSessionConfig, NIX_TARGET,
     NetworkMode, PI_TAG, PI_TARGET, PulseBridgeConfig, PulseServer, ROOT_IMAGE_DISK_ID,
     WORKSPACE_DISK_ID, WORKSPACE_RELAY_ROOT, WORKSPACE_TAG, WORKSPACE_TARGET, WaypipeConfig,
-    WorkspaceRelayConfig, ZVEC_GREP_TAG, ZVEC_GREP_TARGET, canonical_mount_target,
-    share_relative_target, workspace_relay_port,
+    WORKSPACE_RELAY_PORT_NAME, WorkspaceRelayConfig, ZVEC_GREP_TAG, ZVEC_GREP_TARGET,
+    canonical_mount_target,
+    share_relative_target,
 };
 
 #[cfg(test)]
@@ -115,7 +116,7 @@ impl LaunchConfig {
             guest_env::insert_env(
                 &mut guest_config_env,
                 model::GUEST_WORKSPACE_RELAY_PORT_ENV,
-                &relay.guest_port.to_string(),
+                &relay.port_name,
             );
             guest_env::insert_env(
                 &mut guest_config_env,

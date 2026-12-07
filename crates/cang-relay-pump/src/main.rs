@@ -1,5 +1,5 @@
 //! `relay-pump`: own a FUSE mount and relay its frames to the guest's workspace
-//! relay over libkrun's vsock unix port.
+//! relay over a virtio-console port this process is the device for.
 //!
 //! ```text
 //! relay-pump --socket /tmp/cang-1000/wr-<task>.sock \
@@ -8,24 +8,27 @@
 //!            [--options fsname=cang-workspace] [--stats <task dir>/relay.stats.tsv]
 //! ```
 //!
-//! Order matters and is enforced: the transport is connected (and proven live)
-//! **before** the mount, because `mount(2)` blocks until the server answers the
-//! kernel's INIT request - a mount taken before the guest is listening hangs
-//! `fusermount3` instead of failing.
+//! Order matters and is enforced. `--socket` is a path this process **binds**:
+//! it is the vhost-user socket libkrun's console frontend dials, so the socket
+//! must exist before the VM attaches the device, and the guest's `open(2)` of the
+//! console port must have happened **before** `mount(2)`. A mount taken earlier
+//! would push the kernel's INIT request into a port the guest is not reading
+//! yet, and the driver drops what arrives then.
 //!
 //! See the crate documentation for why this runs outside cang's
 //! Landlock/seccomp and for the death contract (`-EIO`, never an unmount).
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cang_relay_pump::fusermount;
 use cang_relay_pump::mount;
 use cang_relay_pump::pump::{self, Stats};
+use cang_relay_pump::vhu_console;
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -41,13 +44,10 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// the relay's side alone without turning on everything cang logs.
 const DEBUG_ENV: &str = "CANG_RELAY_PUMP_DEBUG";
 
-/// How long the transport gets to become usable. The guest's relay binds its
-/// vsock port during guest-init, a second or so after the VM starts; the
-/// deadline only has to be longer than a slow boot.
+/// How long the guest gets to open the console port. The guest's relay opens it
+/// during guest-init, a second or so after the VM starts; the deadline only has
+/// to be longer than a slow boot.
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 120;
-/// How long the "connected" probe waits for the peer to close before deciding
-/// the guest is actually listening.
-const PROBE_WAIT: Duration = Duration::from_millis(250);
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Parser)]
@@ -57,9 +57,14 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(50);
     about = "Relay a FUSE mount's frames to the guest serving the workspace tree"
 )]
 struct Args {
-    /// The unix socket libkrun bound for the guest's vsock listener.
+    /// The vhost-user socket this pump binds for libkrun's console frontend.
     #[arg(long)]
     socket: PathBuf,
+    /// The console port's name, which the guest finds in
+    /// `/sys/class/virtio-ports/*/name`. cang always passes it, so the two halves
+    /// agree by that argument; the default is the same word for a hand-run pump.
+    #[arg(long, default_value = vhu_console::PORT_NAME)]
+    port_name: String,
     /// The host directory to mount the guest's tree at.
     #[arg(long)]
     mountpoint: PathBuf,
@@ -84,19 +89,37 @@ fn main() -> Result<()> {
     report(&args.state_file, "starting");
 
     let fusermount_program = fusermount::program();
-    let mut transport =
-        match connect_transport(&args.socket, Duration::from_secs(args.connect_timeout_secs)) {
-            Ok(transport) => transport,
-            Err(err) => {
-                report(&args.state_file, &format!("error connect {err:#}"));
-                eprintln!(
-                    "relay-pump: no workspace relay answered on '{}' within {}s: {err:#}",
-                    args.socket.display(),
-                    args.connect_timeout_secs
-                );
-                bail!("failed to reach the guest's workspace relay");
-            }
-        };
+    let mut transport = match vhu_console::start(&args.socket, &args.port_name, diagnostics) {
+        Ok(transport) => transport,
+        Err(err) => {
+            report(&args.state_file, &format!("error device {err:#}"));
+            eprintln!(
+                "relay-pump: failed to start the console device on '{}': {err:#}",
+                args.socket.display()
+            );
+            bail!("failed to start the workspace relay's console device");
+        }
+    };
+    let guest_open = transport.guest_open();
+    if let Err(err) =
+        wait_for_guest_open(&guest_open, Duration::from_secs(args.connect_timeout_secs), || {
+            transport.is_dead()
+        })
+    {
+        report(&args.state_file, &format!("error connect {err:#}"));
+        eprintln!(
+            "relay-pump: the guest did not open the workspace relay port on '{}' within {}s: {err:#}",
+            args.socket.display(),
+            args.connect_timeout_secs
+        );
+        bail!("the guest never opened the workspace relay's console port");
+    }
+    if diagnostics {
+        eprintln!(
+            "relay-pump: the guest opened the console port (device socket '{}')",
+            args.socket.display()
+        );
+    }
 
     let mount = match mount::mount(&fusermount_program, &args.mountpoint, &args.options) {
         Ok(mount) => mount,
@@ -139,7 +162,20 @@ fn main() -> Result<()> {
                     eprintln!("{line}");
                 }
             });
-        pump::relay(fuse_fd, &mut transport, &mut stats, log).context("workspace relay stopped")?
+        // `CANG_RELAY_PUMP_SERIAL=1` drops the transport from the poll set, which
+        // is the shape that shipped before note 66: a guest-originated frame can
+        // then only be delivered while a request is in flight. It exists as a
+        // measurement arm for the idle-transport wake-up race (a wake byte that
+        // lands after the pump has already drained the pipe makes `poll` report a
+        // readable transport with nothing behind it, and the pump then waits for a
+        // frame the guest is not sending), not as a user-facing switch.
+        if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
+            pump::relay_serial_control(fuse_fd, &mut transport, &mut stats, log)
+                .context("workspace relay stopped")?
+        } else {
+            pump::relay(fuse_fd, &mut transport, &mut stats, log)
+                .context("workspace relay stopped")?
+        }
     };
     stats.flush();
     let _ = transport.flush();
@@ -202,30 +238,28 @@ fn report(path: &Option<PathBuf>, line: &str) {
     let _ = std::fs::write(path, format!("{line}\n"));
 }
 
-/// Connect to the guest's relay, retrying until the VM has bound the socket and
-/// the guest has started listening.
+/// Wait until the guest opens the console port.
 ///
-/// A successful `connect(2)` is not enough: libkrun's acceptor accepts the host
-/// connection immediately and only then dials the guest port, so a guest that is
-/// not listening yet shows up as a connection that closes at once. The probe
-/// below sends nothing and waits for that close, which is the only signal the
-/// proxy gives.
-pub fn connect_transport(socket: &Path, deadline: Duration) -> Result<UnixStream> {
+/// The port's node belongs to the guest, so this is the only signal that the
+/// guest's relay is up and reading: the driver drops host->guest data that
+/// arrives before its `PORT_OPEN`, and a mount taken earlier would hand the
+/// kernel's INIT request to that hole.
+fn wait_for_guest_open(
+    open: &AtomicBool,
+    deadline: Duration,
+    dead: impl Fn() -> bool,
+) -> Result<()> {
     let started = Instant::now();
-    let mut attempts = 0u32;
-    let mut last_error;
     loop {
-        attempts += 1;
-        match UnixStream::connect(socket) {
-            Ok(stream) => match probe_listening(&stream) {
-                Ok(()) => return Ok(stream),
-                Err(err) => last_error = err.to_string(),
-            },
-            Err(err) => last_error = err.to_string(),
+        if open.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if dead() {
+            bail!("the console device went away before the guest opened the port");
         }
         if started.elapsed() >= deadline {
             bail!(
-                "gave up after {attempts} attempts and {:.1}s; last error: {last_error}",
+                "gave up after {:.1}s; the guest never opened the port",
                 started.elapsed().as_secs_f64()
             );
         }
@@ -233,87 +267,74 @@ pub fn connect_transport(socket: &Path, deadline: Duration) -> Result<UnixStream
     }
 }
 
-/// `Ok` means the peer stayed connected across a short grace period, i.e. the
-/// guest relay accepted and is waiting for a request.
-fn probe_listening(stream: &UnixStream) -> Result<()> {
-    stream
-        .set_read_timeout(Some(PROBE_WAIT))
-        .context("failed to set the transport probe timeout")?;
-    let mut byte = [0u8; 1];
-    let mut reader = stream;
-    let verdict = match reader.read(&mut byte) {
-        Ok(0) => Err(anyhow::anyhow!(
-            "the guest closed the connection immediately (its relay is not listening yet)"
-        )),
-        Ok(read) => {
-            // The guest never speaks first; a byte here is a protocol fault, and
-            // the connection is still usable, so it is reported rather than
-            // thrown away.
-            eprintln!("relay-pump: the guest sent {read} byte(s) before any request");
-            Ok(())
-        }
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(anyhow::anyhow!("probe read failed: {err}")),
-    };
-    stream
-        .set_read_timeout(None)
-        .context("failed to clear the transport probe timeout")?;
-    verdict
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
 
-    /// A listener that accepts and holds the connection: the pump must accept it
-    /// as "the guest is listening" and hand the same stream back.
+    /// The pump must not mount before the guest is reading: the flag is the
+    /// gate, and a flag that never sets is a bounded failure, not a hang.
     #[test]
-    fn a_listening_peer_is_accepted() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("relay.sock");
-        let listener = UnixListener::bind(&path).expect("bind");
-        let accepted = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            std::thread::sleep(Duration::from_secs(2));
-            drop(stream);
-        });
+    fn an_unopened_port_times_out_and_an_opened_one_passes() {
+        let open = AtomicBool::new(false);
+        let err = wait_for_guest_open(&open, Duration::from_millis(150), || false)
+            .expect_err("an unopened port must not pass");
+        assert!(format!("{err:#}").contains("gave up"), "{err:#}");
 
-        let stream = connect_transport(&path, Duration::from_secs(5)).expect("should connect");
-        assert!(stream.peer_addr().is_ok());
-        accepted.join().expect("accept thread");
+        let open = AtomicBool::new(true);
+        wait_for_guest_open(&open, Duration::from_millis(150), || false)
+            .expect("an opened port must pass at once");
     }
 
-    /// A listener that accepts and closes at once is libkrun's shape when the
-    /// guest has no listener yet: the pump must not mistake it for success.
+    /// A device that dies while the pump waits is reported as such, not as a
+    /// timeout: the launch is failing for another reason.
     #[test]
-    fn a_peer_that_closes_immediately_is_retried() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("relay.sock");
-        let listener = UnixListener::bind(&path).expect("bind");
-        let handle = std::thread::spawn(move || {
-            // Keep accepting and dropping, the way libkrun's proxy does while the
-            // guest's listener does not exist yet.
-            listener.set_nonblocking(true).expect("nonblocking");
-            let deadline = Instant::now() + Duration::from_secs(1);
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Ok((_stream, _)) => {}
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
-        });
-        let err = connect_transport(&path, Duration::from_millis(400))
-            .expect_err("a closing peer must not be accepted");
-        assert!(format!("{err:#}").contains("gave up"), "{err:#}");
-        handle.join().expect("listener thread");
+    fn a_dead_device_fails_fast() {
+        let open = AtomicBool::new(false);
+        let err = wait_for_guest_open(&open, Duration::from_secs(30), || true)
+            .expect_err("a dead device must not pass");
+        assert!(format!("{err:#}").contains("went away"), "{err:#}");
+    }
+
+    /// The pump's argument surface has to keep accepting exactly what cang
+    /// passes it: the two halves are separate crates (this one is a helper
+    /// binary), so a flag added on cang's side and not here fails at launch time as
+    /// `unexpected argument` - which is how this test came to exist. `pump_command` in `crates/cang/src/runtime/session/workspace_relay.rs`
+    /// is the other half of the pair; its own test pins the same list.
+    #[test]
+    fn the_command_line_cang_builds_parses() {
+        let args = Args::try_parse_from([
+            "relay-pump",
+            "--socket",
+            "/tmp/cang-1000/wr-task.sock",
+            "--port-name",
+            "cang-workspace-relay",
+            "--mountpoint",
+            "/home/dev/work",
+            "--options",
+            "fsname=cang-workspace",
+            "--state-file",
+            "/tmp/tasks/task/relay-pump.state",
+            "--stats",
+            "/tmp/tasks/task/relay.stats.tsv",
+        ])
+        .expect("the argv cang builds must parse");
+        assert_eq!(args.port_name, "cang-workspace-relay");
+        assert_eq!(args.socket.to_string_lossy(), "/tmp/cang-1000/wr-task.sock");
+    }
+
+    /// The port name is one definition in this crate, so the default must be it:
+    /// a hand-run pump and a cang-run pump then announce the same port.
+    #[test]
+    fn the_port_name_default_is_the_device_constant() {
+        let args = Args::try_parse_from([
+            "relay-pump",
+            "--socket",
+            "/tmp/s.sock",
+            "--mountpoint",
+            "/tmp/m",
+        ])
+        .expect("minimal argv parses");
+        assert_eq!(args.port_name, vhu_console::PORT_NAME);
     }
 
     /// The progress lines are opt-in, so a launch that sets nothing prints
@@ -327,14 +348,5 @@ mod tests {
         assert!(!diagnostics_enabled(Some("false")));
         assert!(diagnostics_enabled(Some("1")));
         assert!(diagnostics_enabled(Some(" ON ")));
-    }
-
-    #[test]
-    fn an_absent_socket_is_retried_until_the_deadline() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("absent.sock");
-        let err = connect_transport(&path, Duration::from_millis(250))
-            .expect_err("an absent socket must not connect");
-        assert!(format!("{err:#}").contains("gave up"), "{err:#}");
     }
 }

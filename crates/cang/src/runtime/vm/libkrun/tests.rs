@@ -78,6 +78,7 @@ enum Call {
     ConsoleBuilderAddDefaultConsole(usize, i32, i32, i32),
     ConsoleBuilderAddInoutPort(usize, String, Option<i32>, Option<i32>),
     ConsoleBuilderBuild(usize),
+    VhostUserDeviceNew(u32, String, String, u16, Vec<u16>),
     GpuDeviceNew(u32, u64, i32, bool),
     VmmBuilderNew,
     VmmBuilderVcpus(usize, u8),
@@ -460,6 +461,25 @@ impl LibkrunApi for FakeLibkrunApi {
     fn console_builder_build(&mut self, builder: usize) -> Result<usize> {
         self.record(Call::ConsoleBuilderBuild(builder));
         self.checked("krun_console_builder_build")?;
+        Ok(self.next_console_device())
+    }
+
+    fn vhost_user_device_new(
+        &mut self,
+        device_type: u32,
+        socket: &std::path::Path,
+        name: &str,
+        num_queues: u16,
+        queue_sizes: &[u16],
+    ) -> Result<usize> {
+        self.record(Call::VhostUserDeviceNew(
+            device_type,
+            socket.display().to_string(),
+            name.to_owned(),
+            num_queues,
+            queue_sizes.to_vec(),
+        ));
+        self.checked("krun_vhost_user_device_new")?;
         Ok(self.next_console_device())
     }
 

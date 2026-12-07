@@ -62,6 +62,14 @@ cang-exec-protocol = { path = "crates/cang-exec-protocol" }
 cang-rootfs = { path = "crates/cang-rootfs" }
 cang-workspace-disk = { path = "crates/cang-workspace-disk" }
 seccompiler = { version = "0.5", features = ["json"] }
+# The relay pump's own virtio-console device (`crates/cang-relay-pump`): it runs
+# the vhost-user *backend* for the console port that carries the workspace relay,
+# so these are the rust-vmm crates libkrun's frontend already speaks.
+vhost = "0.18"
+vhost-user-backend = "0.24"
+virtio-queue = "0.18"
+vm-memory = "0.18"
+vmm-sys-util = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.23"

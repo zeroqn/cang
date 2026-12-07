@@ -114,6 +114,21 @@ pub trait LibkrunApi {
         output_fd: Option<i32>,
     ) -> Result<()>;
     fn console_builder_build(&mut self, builder: Handle) -> Result<Handle>;
+    /// `VhostUserDevice::new`: a virtio device whose backend is a separate
+    /// process speaking the vhost-user protocol over `socket`.
+    ///
+    /// `device_type` is the bare virtio ID (3 = console). `num_queues = 0` asks
+    /// the backend through the MQ protocol; an empty `queue_sizes` takes
+    /// libkrun's default of 256 per queue. cang passes both explicitly so the
+    /// two halves agree without negotiating.
+    fn vhost_user_device_new(
+        &mut self,
+        device_type: u32,
+        socket: &Path,
+        name: &str,
+        num_queues: u16,
+        queue_sizes: &[u16],
+    ) -> Result<Handle>;
     /// `krun_gpu_device_new` plus the zero-copy SHM request.
     ///
     /// `zero_copy_shm` is cang's `--zero-copy-shm`: it asks libkrun for the

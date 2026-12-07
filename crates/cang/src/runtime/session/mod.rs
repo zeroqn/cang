@@ -36,7 +36,7 @@ use crate::runtime::launch::components::persistent_disks::{self, workspace};
 use crate::runtime::launch::config::{
     self, DEFAULT_PULSE_BRIDGE_PORT, DEFAULT_WAYPIPE_PORT, ExecConfig, LaunchConfig, LaunchSpec,
     ManagedSessionConfig, PulseBridgeConfig, WaypipeConfig, WorkspaceRelayConfig,
-    workspace_relay_port,
+    WORKSPACE_RELAY_PORT_NAME,
 };
 use crate::runtime::launch::{
     HostPersistentDiskPreparer, LaunchPlan, NixLowerDiskStatus, PersistentDiskPreparer,
@@ -44,7 +44,7 @@ use crate::runtime::launch::{
 };
 use attach::AttachInputPolicy;
 use cang_attach_protocol::{
-    DEFAULT_ATTACH_PORT, PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
     terminal_trace::{
         prepare_terminal_trace_file_from_process_env, terminal_trace_env_pair_from_process_env,
     },
@@ -601,9 +601,10 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                         lease.handle().task_dir(),
                     )
                     .context("failed to allocate cang exec socket")?;
-                    // `--workspace-relay`: the socket libkrun binds for the
-                    // guest's relay listener, and the guest port it carries -
-                    // the first free one in the launch's own port registry.
+                    // `--workspace-relay`: the vhost-user socket the pump binds
+                    // for libkrun's console frontend, and the port name both
+                    // halves agree on. The relay is not on the vsock device, so
+                    // it takes no number from the port registry.
                     let workspace_relay = plan
                         .workspace_relay
                         .then(|| {
@@ -616,15 +617,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                         .context("failed to allocate cang workspace relay socket")?
                         .map(|socket| WorkspaceRelayConfig {
                             socket,
-                            guest_port: workspace_relay_port(&[
-                                // The retired attach port's number stays reserved, so a
-                                // relay never lands where an older guest or tool expects
-                                // the session's attach port.
-                                DEFAULT_ATTACH_PORT,
-                                DEFAULT_WAYPIPE_PORT,
-                                DEFAULT_EXEC_PORT,
-                                DEFAULT_PULSE_BRIDGE_PORT,
-                            ]),
+                            port_name: WORKSPACE_RELAY_PORT_NAME.to_owned(),
                         });
                     let pulse_bridge = if let Some(host_port) =
                         plan.pulse.and_then(|pulse| pulse.host_loopback_port())
@@ -919,6 +912,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                     lease.handle().task_dir(),
                                     &plan.workspace_dir,
                                     &relay.socket,
+                                    &relay.port_name,
                                     plan.profile,
                                     plan.log_level,
                                 )?),
@@ -985,7 +979,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             );
                             if let Some(relay) = &workspace_relay {
                                 tracing::debug!(
-                                    guest_port = relay.guest_port,
+                                    port_name = %relay.port_name,
                                     socket = %relay.socket.display(),
                                     "cang workspace relay"
                                 );

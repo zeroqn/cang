@@ -233,11 +233,7 @@ impl LaunchConfig {
                 "workspace_relay.socket",
                 &relay.socket.display().to_string(),
             );
-            push_field(
-                &mut out,
-                "workspace_relay.guest_port",
-                &relay.guest_port.to_string(),
-            );
+            push_field(&mut out, "workspace_relay.port_name", &relay.port_name);
         }
         if let Some(managed) = &self.managed_session {
             push_field(
@@ -444,7 +440,7 @@ impl LaunchConfig {
                     | "exec.socket_uid"
                     | "exec.socket_gid"
                     | "workspace_relay.socket"
-                    | "workspace_relay.guest_port"
+                    | "workspace_relay.port_name"
                     | "managed_session.attach_socket"
                     | "managed_session.pty_socket"
                     | "managed_session.protocol_version"
@@ -662,21 +658,19 @@ fn parse_exec(fields: &BTreeMap<String, String>) -> Result<Option<ExecConfig>> {
 fn parse_workspace_relay(
     fields: &BTreeMap<String, String>,
 ) -> Result<Option<WorkspaceRelayConfig>> {
-    let keys_present = ["workspace_relay.socket", "workspace_relay.guest_port"]
+    let keys_present = ["workspace_relay.socket", "workspace_relay.port_name"]
         .iter()
         .any(|key| fields.contains_key(*key));
     if !keys_present {
         return Ok(None);
     }
-    let guest_port = required_field(fields, "workspace_relay.guest_port")?
-        .parse::<u32>()
-        .context("cang launch config workspace_relay.guest_port is invalid")?;
-    if guest_port == 0 {
-        anyhow::bail!("cang launch config workspace_relay.guest_port must be nonzero");
+    let port_name = required_field(fields, "workspace_relay.port_name")?;
+    if port_name.trim().is_empty() {
+        anyhow::bail!("cang launch config workspace_relay.port_name must name the console port");
     }
     Ok(Some(WorkspaceRelayConfig {
         socket: PathBuf::from(required_field(fields, "workspace_relay.socket")?),
-        guest_port,
+        port_name,
     }))
 }
 

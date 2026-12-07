@@ -1,0 +1,42 @@
+[package]
+name = "vhost-device-vsock"
+version = "0.3.0"
+authors = ["Harshavardhan Unnibhavi <harshanavkis@gmail.com>", "Stefano Garzarella <sgarzare@redhat.com>"]
+description = "A virtio-vsock device using the vhost-user protocol."
+repository = "https://github.com/rust-vmm/vhost-device"
+readme = "README.md"
+keywords = ["vhost", "vsock"]
+license = "Apache-2.0 OR BSD-3-Clause"
+edition = "2021"
+
+[features]
+default = ["backend_vsock"]
+backend_vsock = ["vsock", "libc"]
+xen = ["vm-memory/xen", "vhost/xen", "vhost-user-backend/xen"]
+
+[dependencies]
+byteorder = "1"
+clap = { version = "4.6",  features = ["derive"] }
+env_logger = "0.11"
+epoll = "4.4.0"
+log = "0.4"
+thiserror = "2.0"
+vhost = { workspace = true }
+vhost-user-backend = { workspace = true }
+virtio-bindings = { workspace = true }
+virtio-queue = { workspace = true }
+virtio-vsock = "0.12"
+vm-memory = { workspace = true }
+vmm-sys-util = { workspace = true }
+figment = { version = "0.10.19", features = ["yaml"] }
+vsock = { version = "0.5.4", optional = true }
+libc = { version = "0.2.186", optional = true }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+assert_matches = "1.5"
+virtio-queue = { workspace = true, features = ["test-utils"] }
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

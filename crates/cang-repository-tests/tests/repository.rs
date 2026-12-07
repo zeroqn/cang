@@ -3046,3 +3046,47 @@ fn the_release_driver_arms_the_registry_smoke() {
         );
     }
 }
+
+/// The relay's console port name is one word in two crates that cannot see each
+/// other: the host declares it (`WORKSPACE_RELAY_PORT_NAME`, handed to the pump
+/// and to the guest's environment) and the pump's device announces it as the
+/// port's name. A drift between them is not a compile error - the guest would
+/// simply never find a port by that name - so the literal is pinned here.
+#[test]
+fn the_relay_port_name_is_one_word_in_both_halves() {
+    let host = include_str!("../../../crates/cang/src/runtime/launch/config/model.rs");
+    let pump = include_str!("../../../crates/cang-relay-pump/src/vhu_console.rs");
+    let guest_env = include_str!("../../../crates/cang-guest-init/src/guest_init/components/env.rs");
+    assert!(
+        host.contains("pub(crate) const WORKSPACE_RELAY_PORT_NAME: &str = \"cang-workspace-relay\";"),
+        "the host must declare the relay's console port name"
+    );
+    assert!(
+        pump.contains("pub const PORT_NAME: &str = \"cang-workspace-relay\";"),
+        "the pump's device must announce the same port name"
+    );
+    // The guest reads the name from the environment, so only the variable's own
+    // spelling is pinned: the value is whatever the host passed.
+    assert!(
+        guest_env.contains("CANG_WORKSPACE_RELAY_PORT_NAME"),
+        "the guest contract must name the port by name, not by vsock port number"
+    );
+}
+
+/// The pump is a separate binary, so cang's command line and the pump's clap
+/// surface can drift until a live launch says `unexpected argument`. Both halves
+/// carry a test over the same list; this one pins that cang passes the name at
+/// all, which is what the device needs to announce the port.
+#[test]
+fn cang_passes_the_relay_port_name_to_the_pump() {
+    let relay = include_str!("../../../crates/cang/src/runtime/session/workspace_relay.rs");
+    assert!(
+        relay.contains(".arg(\"--port-name\")"),
+        "cang must hand the console port name to the pump"
+    );
+    let pump = include_str!("../../../crates/cang-relay-pump/src/main.rs");
+    assert!(
+        pump.contains("#[arg(long, default_value = vhu_console::PORT_NAME)]"),
+        "the pump must accept --port-name and default it to the device's constant"
+    );
+}
