@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "cang"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "cang-attach-protocol",
@@ -187,14 +187,14 @@ dependencies = [
 
 [[package]]
 name = "cang-attach-protocol"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "cang-console-pty"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "cang-attach-protocol",
@@ -205,14 +205,14 @@ dependencies = [
 
 [[package]]
 name = "cang-exec-protocol"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "cang-guest-init"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "cang-attach-protocol",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "cang-guest-relay"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "cang-libkrun"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "krun-init-blob",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "cang-relay-pump"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -267,11 +267,11 @@ dependencies = [
 
 [[package]]
 name = "cang-repository-tests"
-version = "0.30.1"
+version = "0.30.2"
 
 [[package]]
 name = "cang-rootfs"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "cang-workspace-disk"
-version = "0.30.1"
+version = "0.30.2"
 dependencies = [
  "anyhow",
  "libc",
