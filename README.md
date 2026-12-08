@@ -318,6 +318,8 @@ nix build .#cang-dev
 nix build .#cang-prebuilt
 nix build .#cang-musl
 nix build .#bun
+nix build .#pi
+nix build .#rpi
 nix build .#rmux-prebuilt
 nix build .#rtk-prebuilt
 nix build .#herdr-prebuilt
@@ -707,8 +709,11 @@ a guest that never builds never runs one.
 The container provides:
 
 - interactive `fish` + `starship`
-- bubblewrap (`bwrap`) and Pi (`pi`: stock upstream pi, compiled ahead of time
-  with Bun's `--aot` and taken from the pinned zeroqn/pi release)
+- bubblewrap (`bwrap`), Pi (`pi`: stock upstream pi, compiled ahead of time
+  with Bun's `--aot` and taken from the pinned zeroqn/pi release) and its
+  terminal client `rpi` (that repository's prebuilt Rust TUI, from its own
+  `tui-v…` release stream and wrapped to start the pinned AOT `pi` in
+  `--mode rpc`)
 - `zg` (zvec-grep's Rust build) with llama.cpp's Vulkan backend and the two
   embedding models it needs already installed, so a first `zg --index` works
   offline: `local/potion-code-16m-v2` on a CPU guest, `local/qwen3-embedding-0.6b`
@@ -720,7 +725,7 @@ The container provides:
   sandboxed Python kernel
 - cargo-deny and Symposium (`cargo-agents`, invoked as `cargo agents`)
 - Python 3 (`PyYAML`, Tree-sitter, Tree-sitter Rust parser), Node.js
-- `bun` 1.4.6 (the upstream canary `1.4.6-canary.1+e13b16bc7`), the release
+- `bun` 1.4.6 (the upstream canary `1.4.6-canary.1+f5e8f6286`), the release
   whose embedded root store rejects the compromised eMudhra/emSign intermediates
   (`CVE-2026-111943`); it is the archive the `pi` above was compiled with, so
   the two are the paired assets of one pinned release (`nix/pins.nix`,
@@ -931,8 +936,25 @@ ships, so a host can install it as the matching client for `cang --waypipe`:
 cang.packages.${pkgs.system}.waypipe-bin
 ```
 
+The image's `pi` and its terminal client `rpi` are package outputs too, so a
+host can install the same pair the guest runs instead of its own pi. `pi` is the
+pinned zeroqn/pi AOT release asset with cang's wrapper around it (the
+`PI_PACKAGE_DIR` and native addon runtime delivery of
+[ADR 0009](docs/adr/0009-pi-extension-cxx-runtime-delivery.md)), and `rpi` is the
+released Rust client, wrapped so it starts that exact host in `--mode rpc`:
+
+```nix
+cang.packages.${pkgs.system}.pi
+cang.packages.${pkgs.system}.rpi
+```
+
+`pi` is the same derivation `pi-coding-agent` names, so a downstream that already
+installs `pi-coding-agent` keeps it; install `pi` to have the AOT host as `pi` on
+`PATH`. `rpi`'s `PI_TUI_HOST` default is a *default*: exporting the variable
+points it at another host.
+
 The image's `bun` is a package output too. It is the upstream canary that
-compiled the image's `pi` (`1.4.6-canary.1+e13b16bc7`), which is both the only
+compiled the image's `pi` (`1.4.6-canary.1+f5e8f6286`), which is both the only
 Bun line with `bun build --compile --aot` and newer than every release whose
 embedded root store trusts the compromised eMudhra/emSign intermediates
 (`CVE-2026-111943`), so a host can take the same binary the image ships instead

@@ -5,6 +5,7 @@
   wild,
   kache,
   piCodingAgent,
+  piTui,
   herdrPrebuilt,
   montyPrebuilt,
   rmuxPrebuilt,
@@ -34,6 +35,7 @@ let
       wild
       kache
       piCodingAgent
+      piTui
       herdrPrebuilt
       montyPrebuilt
       rmuxPrebuilt
@@ -71,6 +73,7 @@ let
       wild
       kache
       piCodingAgent
+      piTui
       herdrPrebuilt
       montyPrebuilt
       rmuxPrebuilt

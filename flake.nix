@@ -181,6 +181,15 @@
               ;
             nativeAddonCxxRuntime = zgPkgs.stdenv.cc.cc.lib;
           };
+          # The image's `rpi`: the Rust terminal client for that host, from
+          # the client's own release stream (`tui-v<version>`,
+          # nix/pkgs/pi-tui.nix), wrapped so it starts the pinned AOT host in
+          # `--mode rpc` rather than whatever `pi` it finds on PATH. Built with
+          # the image's default package set: it needs glibc and libgcc_s only.
+          piTui = import ./nix/pkgs/pi-tui.nix {
+            inherit pkgs pins;
+            piCodingAgent = piCodingAgent;
+          };
           herdrPrebuilt = import ./nix/pkgs/herdr-prebuilt.nix {
             inherit pkgs pins;
           };
@@ -313,6 +322,7 @@
                 kache
 
                 piCodingAgent
+                piTui
                 herdrPrebuilt
                 montyPrebuilt
                 rmuxPrebuilt
@@ -353,7 +363,16 @@
         in
         {
           default = rustPackages.rustPackage;
+          # The AOT host under the name a downstream flake installs it by
+          # (`inputs.cang.packages.<system>.pi`): the pinned zeroqn/pi release
+          # asset, never a pi built here. `pi-coding-agent` stays as the same
+          # derivation for consumers that already name it.
+          pi = piCodingAgent;
           pi-coding-agent = piCodingAgent;
+          # The terminal client that starts that host in `--mode rpc`
+          # (`nix/pkgs/pi-tui.nix`), under the name of its own binary.
+          rpi = piTui;
+          pi-tui = piTui;
           onnxruntime-shim = onnxruntimeShim;
           rmux-prebuilt = rmuxPrebuilt;
           symposium = symposium;
@@ -459,6 +478,7 @@
               ;
             bun = bun;
             piCodingAgent = packages.pi-coding-agent;
+            piTui = packages.pi-tui;
             herdrPrebuilt = packages.herdr-prebuilt or null;
             montyPrebuilt = packages.monty-prebuilt or null;
             rmuxPrebuilt = packages.rmux-prebuilt;
@@ -493,6 +513,40 @@
               ''
                 $bun/bin/bun --version | grep -Fx '${pins.piAotRelease.bunVersion}'
                 $bun/bin/bun --revision | grep -Fx '${pins.piAotRelease.bunRevision}'
+                touch $out
+              '';
+        }
+        # The client's own release stream (`tui-v<version>`), which a system can
+        # lack independently of the host: the wrapper is what pairs the two
+        # pins, so a system with a client and no host (or the reverse) fails
+        # here instead of installing half of the pair.
+        // pkgs.lib.optionalAttrs (builtins.hasAttr system pins.piTuiRelease.systems) {
+          pi-tui-contracts =
+            pkgs.runCommand "pi-tui-contracts"
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                ];
+              }
+              ''
+                test -x ${packages.pi-tui}/bin/rpi
+                test -x ${packages.pi-tui}/libexec/pi-tui/rpi
+                ${packages.pi-tui}/bin/rpi --version | grep -F '${pins.piTuiRelease.version}'
+                test -x ${packages.pi-coding-agent}/bin/pi
+                # `rpi` has no host flag, so the wrapper's `PI_TUI_HOST` is the
+                # whole pairing: pointing it anywhere else (another pi, or none)
+                # must not be possible without changing this line.
+                grep -F 'PI_TUI_HOST' ${packages.pi-tui}/bin/rpi
+                # Behavioural: mentioning the host is not enough - a child
+                # process started through the wrapper must actually see it.
+                sed -e 's|^exec .*|exec env|' ${packages.pi-tui}/bin/rpi > rpi-env
+                if cmp -s rpi-env ${packages.pi-tui}/bin/rpi; then
+                  echo "pi-tui: could not rewrite the rpi wrapper's exec line" >&2
+                  exit 1
+                fi
+                chmod +x rpi-env
+                env -u PI_TUI_HOST ./rpi-env | grep -F 'PI_TUI_HOST=${packages.pi-coding-agent}/bin/pi --mode rpc'
                 touch $out
               '';
         }

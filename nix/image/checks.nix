@@ -5,6 +5,7 @@
   wild,
   kache,
   piCodingAgent,
+  piTui,
   herdrPrebuilt,
   montyPrebuilt,
   rmuxPrebuilt,
@@ -34,6 +35,7 @@ let
       wild
       kache
       piCodingAgent
+      piTui
       herdrPrebuilt
       montyPrebuilt
       rmuxPrebuilt
@@ -343,6 +345,24 @@ let
     ${layers.toolingImageLayer}/bin/bun --revision | grep -Fx '${bun.bunRevision}'
   '';
 
+  # `rpi` is the terminal client for the same host and has no host flag: the
+  # `PI_TUI_HOST` its wrapper sets is the whole pairing, both halves have to be
+  # in the guest, and the variable has to reach the client's process rather
+  # than only sit in the wrapper file.
+  piTuiContracts = ''
+    test -x ${piTui}/bin/rpi
+    ${piTui}/bin/rpi --version | grep -F '${piTui.version}'
+    test -x ${layers.agentImageLayer}/bin/rpi
+    grep -F 'PI_TUI_HOST' ${piTui}/bin/rpi
+    sed -e 's|^exec .*|exec env|' ${piTui}/bin/rpi > pi-tui-wrapper-env
+    if cmp -s pi-tui-wrapper-env ${piTui}/bin/rpi; then
+      echo "pi-tui: could not rewrite the rpi wrapper's exec line" >&2
+      exit 1
+    fi
+    chmod +x pi-tui-wrapper-env
+    env -u PI_TUI_HOST ./pi-tui-wrapper-env | grep -F 'PI_TUI_HOST=${piCodingAgent}/bin/pi --mode rpc'
+  '';
+
   # Prebuilt addons that pi extensions install at runtime (magic-context's
   # `sharp` and `onnxruntime-node`) are glibc ELF objects with
   # `DT_NEEDED libstdc++.so.6`, while the pi binary is a bun standalone artifact
@@ -500,6 +520,7 @@ let
         ${sqliteContracts}
         ${montyContracts}
         ${nativeAddonRuntimeContracts}
+        ${piTuiContracts}
         ${bunContracts}
 
         grep -F 'CANG_NIX_OVERLAY' ${layers.nixCommandCompat}/bin/nix

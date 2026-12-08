@@ -5,6 +5,7 @@
   wild,
   kache,
   piCodingAgent,
+  piTui,
   herdrPrebuilt,
   montyPrebuilt,
   rmuxPrebuilt,
@@ -428,6 +429,10 @@ let
     # repair a corrupted local database.
     pkgs.sqlite
     piCodingAgent
+    # `rpi`, that host's terminal client, wrapped so it starts the pinned host
+    # in `--mode rpc` instead of whatever `pi` its PATH finds
+    # (nix/pkgs/pi-tui.nix).
+    piTui
     zvecGrep
     # The embedding models `zg` resolves from here instead of downloading in the
     # guest (guest-init links them into the task user's cache; the path is in the

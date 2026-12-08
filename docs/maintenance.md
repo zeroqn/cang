@@ -111,7 +111,7 @@ are per-system assets of one `pi-v<version>` release of
 `tui/nix/manifest.nix`, so cang takes them as one pinned pair
 (`piAotRelease` in `nix/pins.nix`) rather than building pi from source. The pin
 lists exactly the systems that manifest lists - x86_64-linux alone for
-`pi-v1.6.1`, which publishes no aarch64 asset - and a system without an entry
+`pi-v1.8.0`, which publishes no aarch64 asset - and a system without an entry
 makes `pi`/`bun` refuse to build instead of pairing artifacts the release does
 not ship:
 
@@ -129,6 +129,20 @@ not ship:
 
 Both packages are built with the flake's nixpkgs-unstable set, because the shim
 pi exposes is linked against that glibc.
+
+The terminal client is the same repository's other release stream, and it is a
+second pin rather than a second field of this one: `tui-v<version>` publishes the
+client (`pi-tui-<version>-<system>.tar.gz`, `rpi`) on its own schedule, so a
+client release never waits for a pi one and a pi release never carries a
+half-finished client. `piTuiRelease` in `nix/pins.nix` pins that asset, and
+`nix/pkgs/pi-tui.nix` installs the released `rpi` wrapped with
+`PI_TUI_HOST=<pi>/bin/pi --mode rpc` - the client has no host flag and otherwise
+falls back to whatever `pi` its `PATH` finds, and `--mode rpc` is part of that
+line because the client adds no mode of its own. The wrapper is the pairing: the
+two pins move independently, but a guest's `rpi` always starts the host the pin
+describes. `checks.<system>.pi-tui-contracts` (generated for the systems the
+client pin lists) asserts the version and that the variable reaches the client's
+process.
 
 To move to a new release, run the updater described under "Refresh the pinned
 zeroqn/pi AOT host" above. It reads the per-system `pi-aot`/`bun-aot` entries of
@@ -867,6 +881,19 @@ nix develop --command ./scripts/update-pi-aot.sh --tag pi-v1.6.1
 Nothing is compiled from pi's source tree any more: the host is the released
 `pi-aot-*` tarball and the toolchain is the released `bun-aot-*` archive, both
 installed by `nix/pkgs/pi-aot.nix` and `nix/pkgs/bun-aot.nix`.
+
+Refresh the pinned terminal client - a release stream of its own (`tui-v…`), so
+this moves `piTuiRelease` alone and leaves the host where it is. The updater
+takes the per-system entries of that repository's `tui/nix/manifest-tui.nix` and
+checks each download against the manifest's hash and the digest GitHub reports:
+
+```bash
+nix develop --command ./scripts/update-pi-tui.sh --tag tui-v0.1.0
+```
+
+The client's wrapper names the pinned host (`PI_TUI_HOST`), so a client bump does
+not need a host bump, and a host bump keeps `rpi` starting the host that pin
+names.
 
 Refresh pinned `herdrdev/herdr` prebuilt release metadata (tag and per-system
 asset hashes) in `nix/pins.nix`:

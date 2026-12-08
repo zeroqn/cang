@@ -2302,7 +2302,10 @@ fn pi_and_bun_are_the_paired_assets_of_one_pi_aot_release() {
         FLAKE_NIX.contains(
             "bun = import ./nix/pkgs/bun-aot.nix {\n            pkgs = zgPkgs;\n            inherit pins;\n          };"
         ) && FLAKE_NIX.contains("piCodingAgent = import ./nix/pkgs/pi-aot.nix {")
-            && FLAKE_NIX.contains("pi-coding-agent = piCodingAgent;"),
+            && FLAKE_NIX.contains("pi-coding-agent = piCodingAgent;")
+            // `pi` is the name a downstream flake installs the AOT host by, and
+            // it is the same derivation: no second pi is built anywhere.
+            && FLAKE_NIX.contains("pi = piCodingAgent;"),
         "the flake should package pi and bun from the pinned pi AOT release"
     );
 
@@ -2319,6 +2322,107 @@ fn pi_and_bun_are_the_paired_assets_of_one_pi_aot_release() {
         assert!(
             UPDATE_PI_AOT_SCRIPT.contains(required),
             "scripts/update-pi-aot.sh should mention {required}"
+        );
+    }
+}
+
+/// The image's `rpi` is zeroqn/pi's prebuilt Rust client, published on a
+/// `tui-v<version>` release stream of its own (`tui/nix/manifest-tui.nix` there)
+/// rather than as an asset of a `pi-v<version>` release. The client and the AOT
+/// host are therefore two pins, and the wrapper is what pairs them: `rpi` has no
+/// host flag, so `PI_TUI_HOST` naming the pinned host's `bin/pi` and its
+/// `--mode rpc` is what makes a guest `rpi` start the host the pin describes
+/// instead of whatever `pi` its `PATH` resolves first.
+#[test]
+fn the_tui_client_is_the_prebuilt_its_release_publishes_and_names_the_pinned_host() {
+    const PI_TUI_NIX: &str = include_str!("../../../nix/pkgs/pi-tui.nix");
+    const UPDATE_PI_TUI_SCRIPT: &str = include_str!("../../../scripts/update-pi-tui.sh");
+
+    let pin = nix_top_level_attr_body(PINS_NIX, "piTuiRelease");
+    for required in [
+        "owner = \"zeroqn\";",
+        "repo = \"pi\";",
+        "tag = \"tui-v",
+        "version = \"",
+        "pi-tui-",
+    ] {
+        assert!(
+            pin.contains(required),
+            "the piTuiRelease pin should carry {required}"
+        );
+    }
+    // The client's manifest lists x86_64-linux alone, and the pin mirrors it so
+    // that a system without an entry refuses rather than installing a client the
+    // release does not ship.
+    assert!(
+        pin.contains("      x86_64-linux = {") && pin.contains("piTui = {"),
+        "the piTuiRelease pin should carry the client asset for x86_64-linux"
+    );
+    assert!(
+        !pin.contains("      aarch64-linux = {"),
+        "the piTuiRelease pin should list only the systems upstream publishes an asset for"
+    );
+
+    for required in [
+        "pins.piTuiRelease",
+        "piTui",
+        "autoPatchelfHook",
+        "makeWrapper",
+        "PI_TUI_HOST",
+        "--mode rpc",
+        "piCodingAgent",
+        "dontStrip = true",
+    ] {
+        assert!(
+            PI_TUI_NIX.contains(required),
+            "nix/pkgs/pi-tui.nix should mention {required}"
+        );
+    }
+    // cang's `pi` is the AOT host, so the release tarball's own `pi` front-door
+    // wrapper is not installed: `rpi` is the client's entry point and `pi` stays
+    // the host's.
+    for absent in ["$out/bin/pi", "unpacked/pi "] {
+        assert!(
+            !PI_TUI_NIX.contains(absent),
+            "nix/pkgs/pi-tui.nix should not install {absent}: `pi` is the AOT host"
+        );
+    }
+
+    // The flake packages the client from its pin, the image layer installs it,
+    // and a check asserts the pairing on the systems the client pin lists.
+    assert!(
+        FLAKE_NIX.contains("piTui = import ./nix/pkgs/pi-tui.nix {")
+            && FLAKE_NIX.contains("pi-tui = piTui;")
+            // The client's binary name is what downstream flakes install it by.
+            && FLAKE_NIX.contains("rpi = piTui;")
+            // ... and both names are documented for that use.
+            && README_ROOT.contains("cang.packages.${pkgs.system}.pi\n")
+            && README_ROOT.contains("cang.packages.${pkgs.system}.rpi\n")
+            && FLAKE_NIX.contains("piTui = packages.pi-tui;")
+            && FLAKE_NIX.contains("builtins.hasAttr system pins.piTuiRelease.systems"),
+        "the flake should package the pinned client and gate its check per system"
+    );
+    assert!(
+        LAYERS.contains("    piTui\n"),
+        "the agent layer should install the client beside the host"
+    );
+    assert!(
+        IMAGE_CHECKS_NIX.contains("PI_TUI_HOST=${piCodingAgent}/bin/pi --mode rpc"),
+        "the image check should assert the client's wrapper names the pinned host"
+    );
+
+    // The updater reads the client's own manifest, checks each download against
+    // the manifest's hash and GitHub's asset digest, and rewrites that pin alone.
+    for required in [
+        "piTuiRelease",
+        "manifest-tui.nix",
+        "digest",
+        "pi-tui-",
+        "replace piTuiRelease block",
+    ] {
+        assert!(
+            UPDATE_PI_TUI_SCRIPT.contains(required),
+            "scripts/update-pi-tui.sh should mention {required}"
         );
     }
 }

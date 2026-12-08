@@ -26,19 +26,45 @@ in
   piAotRelease = {
     owner = "zeroqn";
     repo = "pi";
-    tag = "pi-v1.6.1";
-    version = "1.6.1";
+    tag = "pi-v1.8.0";
+    version = "1.8.0";
     bunVersion = "1.4.6";
-    bunRevision = "1.4.6-canary.1+e13b16bc7";
+    bunRevision = "1.4.6-canary.1+f5e8f6286";
     systems = {
       x86_64-linux = {
         piAot = {
-          asset = "pi-aot-1.6.1-x86_64-linux.tar.gz";
-          hash = "sha256-D8OAl3ZzYzeYBVrT4R2tpLfVVd3tN3It3vioa9ww2x4=";
+          asset = "pi-aot-1.8.0-x86_64-linux.tar.gz";
+          hash = "sha256-4QZkkvQemVixCOjSvj3IHhmpG52YRkZw+7GvvA/odto=";
         };
         bunAot = {
-          asset = "bun-aot-canary-20261126-x86_64-linux.zip";
-          hash = "sha256-eKKdLzzTlEJEVGaa3PJPwHTj/etk6ytaoHdSD1WmzZA=";
+          asset = "bun-aot-canary-20261208-x86_64-linux.zip";
+          hash = "sha256-RpVVYFgZzGnCTw+oRHGwGWJGzUlnc/zNDH4xA1qNWK4=";
+        };
+      };
+    };
+  };
+
+  # The Rust terminal client for that host: `rpi`, published on its own
+  # `tui-v<version>` release stream of the same repository (its
+  # `tui/nix/manifest-tui.nix`) so a client release never waits for a pi one.
+  # `nix/pkgs/pi-tui.nix` installs the released client and wraps it with
+  # `PI_TUI_HOST` naming the AOT host above, so `rpi` starts that exact pi in
+  # `--mode rpc` - the client has no host flag and otherwise falls back to
+  # whatever `pi` its `PATH` finds. Refreshed by scripts/update-pi-tui.sh.
+  #
+  # The pin lists exactly the systems the client's manifest lists; a system
+  # without an entry makes `nix/pkgs/pi-tui.nix` refuse rather than install a
+  # client the release does not ship.
+  piTuiRelease = {
+    owner = "zeroqn";
+    repo = "pi";
+    tag = "tui-v0.1.0";
+    version = "0.1.0";
+    systems = {
+      x86_64-linux = {
+        piTui = {
+          asset = "pi-tui-0.1.0-x86_64-linux.tar.gz";
+          hash = "sha256-rV8cB7Yz8psXMOKwa1hurdS5l3KD6/lEDaOX2idCI4s=";
         };
       };
     };
