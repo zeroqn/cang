@@ -129,8 +129,8 @@ let
       # exports `ZSTD_SYS_USE_PKG_CONFIG`, which makes `zstd-sys` probe
       # pkg-config for a system zstd instead of compiling the one it vendors -
       # and this derivation takes no zstd input (the crate arrives through the
-      # libkrun workspace). The hook re-exports it in `preConfigure`, so the
-      # reset belongs in `preBuild`, after it.
+      # libkrun workspace). The hook export happens in `preConfigure`, so the
+      # reset belongs after it, in `postConfigure`.
       #
       # `unset`, not `=0`: `zstd-sys`'s build.rs switches on
       # `env::var_os("ZSTD_SYS_USE_PKG_CONFIG").is_some()` (build.rs:490), so a
@@ -139,7 +139,10 @@ let
       # in pkg-config mode the crate links a `libzstd.so` the asset neither
       # carries nor declares, while the static zstd keeps its `DT_NEEDED` set
       # to libvirglrenderer, libgcc_s, libc and ld-linux, as v0.30.2 shipped it.
-      preBuild = ''
+      #
+      # Not `preBuild`: the `cang-ci-sccache` variant overrides that one to set
+      # `SCCACHE_DIR`, and the release asset is built from it.
+      postConfigure = ''
         unset ZSTD_SYS_USE_PKG_CONFIG
       '';
 
@@ -233,6 +236,18 @@ let
 
       env = mimallocEnv;
       CARGO_BUILD_TARGET = muslTarget;
+
+      # The same two hook exports as the host package: `zstd-sys` is not built
+      # here (only `cang-guest-init` and `cang-guest-relay` are), but
+      # `CARGO_BUILD_JOBS` reaches the guest-init tests, which assert the
+      # count the *guest* shell derives and read a user's own value instead
+      # while the sandbox names one. See the host package's `postConfigure`.
+      postConfigure = ''
+        unset ZSTD_SYS_USE_PKG_CONFIG
+      '';
+      preCheck = ''
+        unset CARGO_BUILD_JOBS
+      '';
       # The workspace reverse share's guest half ships in the same store path as
       # the bootstrap, so `cang-guest-init` resolves it as a sibling
       # (`/nix/store/<hash>-cang/bin/cang-guest-relay`) and no store path has to
