@@ -125,6 +125,24 @@ let
       buildInputs = libkrunBuildInputs;
       env = libkrunEnv // mimallocEnv;
 
+      # nixpkgs' rust setup hook (`cargoUseSystemLibs`, a `preConfigureHook`)
+      # exports `ZSTD_SYS_USE_PKG_CONFIG`, which makes `zstd-sys` probe
+      # pkg-config for a system zstd instead of compiling the one it vendors -
+      # and this derivation takes no zstd input (the crate arrives through the
+      # libkrun workspace). The hook re-exports it in `preConfigure`, so the
+      # reset belongs in `preBuild`, after it.
+      #
+      # `unset`, not `=0`: `zstd-sys`'s build.rs switches on
+      # `env::var_os("ZSTD_SYS_USE_PKG_CONFIG").is_some()` (build.rs:490), so a
+      # "0" still takes the pkg-config path and only removing the variable
+      # leaves the vendored build. What that preserves is the released ELF:
+      # in pkg-config mode the crate links a `libzstd.so` the asset neither
+      # carries nor declares, while the static zstd keeps its `DT_NEEDED` set
+      # to libvirglrenderer, libgcc_s, libc and ld-linux, as v0.30.2 shipped it.
+      preBuild = ''
+        unset ZSTD_SYS_USE_PKG_CONFIG
+      '';
+
       # `cargoCheckHook` runs the test binaries, and cang links libkrun and
       # therefore `libvirglrenderer.so.1`, which a build shell does not put on
       # the loader path. Scoped to the check phase on purpose: a global
@@ -132,6 +150,13 @@ let
       # `fixupPhase` and strips the run paths the installed binary needs.
       preCheck = ''
         export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath libkrunBuildInputs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        # The rust setup hook exports `CARGO_BUILD_JOBS` for the build's own job
+        # count, and a cang-guest-init test asserts the export the *guest* shell
+        # derives - which exists only when the environment names no count, since
+        # a user's value wins. nixos-26.11's hook started exporting it, so the
+        # test read the sandbox's count instead of the guest's rule; keeping it
+        # out of the check environment restores what the test measures.
+        unset CARGO_BUILD_JOBS
       '';
 
       postInstall = ''
