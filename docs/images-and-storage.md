@@ -355,16 +355,42 @@ Because the balloon can only return what the guest has already freed, an idle
 guest that still holds a few hundred megabytes of page cache - the image's
 `/nix` store, files read over virtiofs - keeps that memory away from the host at
 exactly the moment the host starts swapping. The helper therefore watches the
-host's own pressure and asks the guest to release the cache. Two samples run at
+host's own pressure and asks the guest to release the cache. Samples run at
 1 Hz: `full avg10` from `/proc/pressure/memory`, whose `full` line counts only
-time that every runnable task was stalled, and the swap-out rate from
-`/proc/vmstat`. Either crossing its threshold sends a `ReclaimMemory` frame over
-the exec control channel; the guest writes `1` to `/proc/sys/vm/drop_caches` and
-answers with the growth in `MemFree` that the release produced, so the helper's
-log line reports what it bought:
+time that every runnable task was stalled; the swap-out rate from
+`/proc/vmstat`; and, when the launch got a worker cgroup, that cgroup's own
+`memory.pressure` so a busy neighbour on a shared host is not read as this
+guest's problem. `/proc/<worker>/smaps_rollup` - summed over the worker's
+process tree, because the guest's RAM mapping lives in the sandboxed child -
+adds two facts the host otherwise cannot attribute: how many of *this* guest's
+pages the host has swapped out, and how much of the guest is resident at all.
+
+A trigger alone does not release anything. Three rules keep the release
+proportionate, because a watcher that drops the guest's whole cache once a
+second is a page-cache treadmill that makes the pressure worse:
+
+1. **A deficit, not a feeling.** The amount to give back is `reserve -
+   MemAvailable`, where the reserve is 5% of host RAM floored at 512 MiB. A
+   stalling host with its reserve in hand releases nothing, and a second cang
+   task on the same host does nothing once the first one has helped.
+2. **cang's own cache first.** The rootfs and `/nix` lower images are read
+   through the host page cache and hold the same bytes the guest is caching.
+   The helper drops them with `posix_fadvise(POSIX_FADV_DONTNEED)` - no guest
+   cooperation, no guest risk, and the kernel will not invalidate dirty pages,
+   so a writable image's data is untouched - and only then asks the guest.
+3. **A rolling budget.** A structurally over-committed host keeps the deficit
+   forever. Once one launch has given back half its guest RAM inside a
+   ten-minute window it stops and logs a warning naming the cause, instead of
+   stripping the guest every release.
+
+The guest ring is unchanged: a `ReclaimMemory` frame over the exec control
+channel, `1` written to `/proc/sys/vm/drop_caches`, and a reply carrying the
+growth in `MemFree` that the release produced. The log line reports both sides -
+what the guest freed and what the host actually gained - so an over-release is
+visible rather than assumed:
 
 ```text
-host memory pressure: guest released its clean page cache trigger=swap-out freed_kib=412320
+host memory pressure: released guest and image page cache triggers=["swap-out"] deficit_before_kib=2097152 deficit_after_kib=0 image_files=3 image_freed_kib=1048576 guest_freed_kib=412320 host_available_delta_kib=2097196 worker_swap_delta_kib=-402944
 ```
 
 The guest kernel's free-page reporting then hands those pages back, which is the
@@ -372,11 +398,61 @@ same `madvise(MADV_DONTNEED)` path as above, so the VM worker's RSS drops while
 the guest keeps running. The guest pays for it by re-reading whatever it had
 cached: `drop_caches` never discards dirty pages, so a guest in the middle of a
 write keeps its data, and only the page cache goes, not the dentry and inode
-slabs. A release is rate-limited to one per 30 seconds, and the whole watcher is
-off with `CANG_MEMORY_RECLAIM=0`. `CANG_MEMORY_RECLAIM_PSI_FULL` (percent,
-default 1) and `CANG_MEMORY_RECLAIM_SWAP_OUT` (4 KiB pages per second, default
-64) move the thresholds - a threshold of `0` fires on the first sample, which is
-how the release path is verified on a host under no pressure.
+slabs. A release is rate-limited to one per 30 seconds plus a per-launch offset
+derived from the worker's pid, so several tasks on one host do not all release on
+the same second and then all stay quiet for a whole window.
+
+`CANG_MEMORY_RECLAIM=0` turns the watcher off and `CANG_MEMORY_RECLAIM_IMAGES=0`
+leaves cang's own page cache alone. `CANG_MEMORY_RECLAIM_PSI_FULL` (percent,
+default 1), `CANG_MEMORY_RECLAIM_SWAP_OUT` (4 KiB pages per second, default 64)
+and `CANG_MEMORY_RECLAIM_WORKER_SWAP` (KiB per second of this guest's own pages,
+default 1024) move the triggers - a threshold of `0` fires on the first sample,
+which is how the release path is exercised on a host under no pressure.
+`CANG_MEMORY_RECLAIM_RESERVE_MIB` overrides the reserve, and setting it above
+the host's `MemAvailable` is how an arm forces a deficit on a host with memory to
+spare.
+
+The guest's own `drop_caches` is deliberately all-or-nothing: a byte-counted
+reclaim needs the workload inside a guest cgroup (`memory.reclaim`), and
+nothing measures cang's guests as reclaim-bound yet. When a release over-shoots,
+`deficit_after_kib` and `guest_freed_kib` say so.
+
+### Guest RAM the host cannot swap blindly
+
+Guest RAM is one anonymous mapping, and KVM touches do not age the host's LRU, so
+the only guest page the host kernel ever sees a reference to is one that has
+already been swapped out and faulted back in. Host-side victim selection inside
+guest RAM is therefore blind, and every page it picks costs a major fault in a
+vCPU thread - the freeze, rather than the slowness, that guest memory pressure
+shows up as. The guest has a better answer already: its own zram.
+
+Where the host hands cang a delegated cgroup v2 subtree, the helper places the VM
+worker in a child of it and writes two limits:
+
+- `memory.swap.max` keeps the host's swap away from the worker. It is `0` when
+  the host's swap is disk-backed (`/proc/swaps` names a partition or a swapfile),
+  because a swapped guest page becomes a disk read in the faulting vCPU thread.
+  When every swap device is `zram`-backed it is half of guest RAM: the page stays
+  in host RAM, compressed, and faults back with a decompress.
+- `memory.high` sits one VMM headroom (256 MiB) above guest RAM, so a worker that
+  outgrows what it was given is throttled and made to reclaim against a boundary
+  instead of expanding until the host swaps everything. `memory.max` is never
+  written: a cgroup must not be able to kill the VM, only slow it down. A launch
+  with a virtio-gpu shared-memory window gets no `memory.high` at all, because
+  that window is up to 4 GiB of guest-mapped device memory charged to the same
+  cgroup.
+
+Placement needs a directory the user owns, whose own children can be given the
+memory controller, because cgroup v2 refuses to migrate a process out of a
+cgroup the writer cannot write. Two arrangements provide one: `systemd-run
+--user --scope -p Delegate=yes` plus `DelegateSubgroup=` on the scope, or a
+container whose cgroup namespace is rooted at a delegated subtree. Point
+`CANG_WORKER_CGROUP` at that directory - cang creates `cang-worker-<pid>` inside
+it, sets the limits and moves the worker - and it also becomes the pressure
+signal the watcher reads. A plain login session on a stock systemd host has no
+such directory (its scope is root-owned), so placement is refused, logged at
+debug level, and the launch is exactly what it was without it. The whole feature
+is an optimisation for the host's memory, never part of the boot contract.
 
 Guest RAM is fixed for the life of the microVM, so the guest also gets zram
 swap: `cang-guest-init` sets the device capacity in `/sys/block/zram0/disksize`,

@@ -41,6 +41,12 @@ impl VmWorkerGuard {
         Self { pid }
     }
 
+    /// The worker's pid, for placing it in a cgroup and sampling what the host
+    /// has swapped out of the guest it holds.
+    pub(crate) fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
     pub(crate) fn wait(&mut self) -> Result<i32> {
         let status = network::wait_pid(self.pid)?;
         self.pid = -1;

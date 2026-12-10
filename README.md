@@ -127,14 +127,23 @@ rootless Podman tooling for development.
   virtio-balloon has nothing to reclaim; a plain `--gpu=drm` run keeps
   anonymous guest RAM and the balloon's host memory reclaim.
 - The libkrun helper watches the host's own memory pressure (`full avg10` from
-  `/proc/pressure/memory` and the swap-out rate from `/proc/vmstat`) and, when
-  either crosses its threshold, asks the guest over the exec control channel to
-  release its clean page cache. The guest frees the pages and the balloon hands
-  them back to the host kernel, so an idle task in a VM no longer holds hundreds
-  of megabytes hostage while the host swaps. `CANG_MEMORY_RECLAIM=0` disables
-  the watcher; `CANG_MEMORY_RECLAIM_PSI_FULL` and
-  `CANG_MEMORY_RECLAIM_SWAP_OUT` move the thresholds. Details in
-  [Images and storage](docs/images-and-storage.md).
+  `/proc/pressure/memory`, the swap-out rate from `/proc/vmstat`, and this
+  guest's own swapped-out pages from `/proc/<worker>/smaps_rollup`) and, when a
+  trigger fires *and* the host is short of its reserve, drops cang's own page
+  cache of the attached images and then asks the guest over the exec control
+  channel to release its clean page cache. The guest frees the pages and the
+  balloon hands them back to the host kernel, so an idle task in a VM no longer
+  holds hundreds of megabytes hostage while the host swaps. The amount is
+  bounded by what the host is actually short of, one launch gives back at most
+  half its guest RAM per ten-minute window, and the log line reports both what
+  the guest freed and what the host gained. `CANG_MEMORY_RECLAIM=0` disables the
+  watcher, `CANG_MEMORY_RECLAIM_IMAGES=0` leaves cang's own page cache alone, and
+  `CANG_MEMORY_RECLAIM_PSI_FULL`, `CANG_MEMORY_RECLAIM_SWAP_OUT`,
+  `CANG_MEMORY_RECLAIM_WORKER_SWAP` and `CANG_MEMORY_RECLAIM_RESERVE_MIB` move
+  the thresholds and the reserve. Where the host delegates a cgroup v2 subtree
+  (`CANG_WORKER_CGROUP`), the VM worker is also placed in its own cgroup with the
+  host's swap kept away from guest RAM so the host cannot swap a guest page
+  blindly. Details in [Images and storage](docs/images-and-storage.md).
 - The guest keeps two of its vCPUs out of the workload's reach, so a build
   cannot take every core: `cargo`, `rustc` and whatever a `cang exec` command
   starts run on `0..N-3` while the interactive session keeps every vCPU

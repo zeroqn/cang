@@ -29,6 +29,7 @@ pub(crate) mod supervisor;
 pub(crate) mod task_control;
 mod terminal_env;
 mod waypipe_broker;
+mod worker_cgroup;
 mod workspace_relay;
 pub(crate) mod workspace_server;
 

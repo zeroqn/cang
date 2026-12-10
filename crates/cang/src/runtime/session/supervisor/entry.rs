@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::logging::{self, LogSettings};
 use crate::runtime::launch::config::{LaunchConfig, NetworkMode};
 use crate::runtime::seccomp::{self, SeccompMode};
-use crate::runtime::session::memory_reclaim::MemoryReclaimGuard;
+use crate::runtime::session::memory_reclaim::{MemoryReclaimGuard, ReclaimTargets};
 use crate::runtime::session::profile::CangHostProfiler;
 use crate::runtime::session::pulse_bridge::PulseBridge;
 use crate::runtime::session::rootfs::task::{UnsharedBtrfsRootfsCommands, cleanup_task_rootfs_dir};
@@ -22,6 +22,8 @@ use crate::runtime::session::supervisor::{
     LIBKRUN_ENTER_HELPER_ARG, LIBKRUN_VM_WORKER_ARG, RENDER_SERVER_BOOTSTRAP_ARG,
 };
 use crate::runtime::session::task_control;
+use crate::runtime::session::worker_cgroup;
+use crate::runtime::vm::gpu::GpuMode;
 use crate::runtime::vm::network::{NetworkManagerSession, PasstWorkerSession, status_exit_code};
 use crate::runtime::vm::prepared_root;
 
@@ -145,6 +147,19 @@ fn run_helper_profiled_inner(
             &config.seccomp,
         )
     })?;
+    // The worker holds the guest's RAM mapping, and the host has no signal about
+    // which page inside it is hot, so the host must not be the one choosing which
+    // guest pages to swap. A cgroup bounds the worker at guest RAM and keeps the
+    // host's swap away from it; the guest's own zram stays its escape valve.
+    // Placement needs a delegated cgroup, so on a host without one this is a
+    // no-op and the launch is exactly what it was.
+    let worker_cgroup = profiler.measure_result("helper_worker_cgroup_attach", || {
+        Ok::<_, anyhow::Error>(worker_cgroup::attach(
+            worker.pid(),
+            config.ram_mib,
+            config.gpu_mode != GpuMode::Off,
+        ))
+    })?;
     if let Some(managed) = &config.managed_session
         && let Some(writer) = ready_writer.take()
     {
@@ -166,13 +181,22 @@ fn run_helper_profiled_inner(
     // Guest RAM is fixed for the life of the VM, so the only way the host gets
     // memory back from an idle guest is the guest freeing it. Watch the host's
     // own pressure and ask over the exec channel; the freed pages return through
-    // the balloon's free-page reporting. This lives in the helper, which outlives
-    // the launcher for a detached task, so a task left for `cang attach` keeps
-    // releasing memory too.
+    // the balloon's free-page reporting. cang's own page cache of the images it
+    // attached goes first, because it is the same bytes the guest is caching and
+    // dropping it needs no guest cooperation at all. This lives in the helper,
+    // which outlives the launcher for a detached task, so a task left for
+    // `cang attach` keeps releasing memory too.
+    let attached_images: Vec<PathBuf> = config.disks.iter().map(|disk| disk.path.clone()).collect();
     let _memory_reclaim = profiler.measure_result("helper_memory_reclaim_start", || {
-        Ok::<_, anyhow::Error>(MemoryReclaimGuard::start(
-            config.exec.as_ref().map(|exec| exec.socket.as_path()),
-        ))
+        Ok::<_, anyhow::Error>(MemoryReclaimGuard::start(ReclaimTargets {
+            exec_socket: config.exec.as_ref().map(|exec| exec.socket.as_path()),
+            worker_pid: Some(worker.pid()),
+            images: &attached_images,
+            cgroup_pressure: worker_cgroup
+                .as_ref()
+                .map(worker_cgroup::WorkerCgroup::pressure_path),
+            guest_ram_bytes: u64::from(config.ram_mib) * 1024 * 1024,
+        }))
     })?;
     let (status, wait_duration) =
         profiler.measure_result_with_duration("helper_wait_vm_worker", || worker.wait())?;
