@@ -285,6 +285,18 @@ workspace to a filesystem that allocates per file without btrfs's 1 GiB chunk
 machinery (which the guest's `/nix` upper depends on, since it is seeded with btrfs
 subvolume snapshots).
 
+Two host-side levers were re-measured against the growth path on 2026-12-09 and do not
+move it either: a `FS_NOCOW` (+C) image file - 126 host extents against the default
+image's 1615, i.e. 12x less fragmented - ran the same never-unlink writes at
+19.9-55.5 MB/s against the default image's 18.6-77.8, so it bought nothing, and the
+block device's `max_sectors_kb` is already 4096 KiB, so request size is not the knob.
+What does change the growth path is the *writer's* I/O mode: the same 512 MB into fresh
+space, in the same boot on the same image, at `oflag=direct` ran at 155-259 MB/s against
+24-33 MB/s buffered, because btrfs's direct write path skips the delalloc and
+ordered-extent machinery the buffered writer waits on. cang cannot set that for a
+workload (and `tar` has no such knob), so it is a fact to know about a bulk import, not
+a switch.
+
 ## Guest memory and zram swap
 
 When `--mem` is omitted, cang now sizes the direct-libkrun VM to 80% of host
