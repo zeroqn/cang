@@ -215,6 +215,63 @@ fn flush_to_port(input: &mut File, to_port: &mut RelayBuffer) -> Result<()> {
     Ok(())
 }
 
+/// How long the client may keep guest output from moving before the relay says so.
+///
+/// A terminal that stopped draining and a guest that stopped producing look the
+/// same from every other read-out: the pump keeps writing, the relay's buffer
+/// fills, and the first visible symptom is a timeout somewhere else. One line in
+/// the worker's log names which of the two it is.
+const CLIENT_STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A client that has kept queued guest output from moving, as one report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClientStall {
+    waited: std::time::Duration,
+    pending: usize,
+    /// Which stall this is for the current client, so the log line shows whether
+    /// the terminal is failing repeatedly or once.
+    episodes: u64,
+}
+
+/// Watches the client-bound queue for progress, and reports each stall once.
+///
+/// "Progress" is the queue reaching zero: a short write still moves bytes, so
+/// only a queue that never empties counts. One report per episode, so a long
+/// stall cannot flood the log, and an episode ends when the client catches up.
+#[derive(Debug, Default)]
+struct ClientStallWatch {
+    since: Option<std::time::Instant>,
+    reported: bool,
+    episodes: u64,
+}
+
+impl ClientStallWatch {
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        pending: usize,
+        report_after: std::time::Duration,
+    ) -> Option<ClientStall> {
+        if pending == 0 {
+            self.since = None;
+            self.reported = false;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        let waited = now.saturating_duration_since(since);
+        if self.reported || waited < report_after {
+            return None;
+        }
+        self.reported = true;
+        self.episodes += 1;
+        Some(ClientStall {
+            waited,
+            pending,
+            episodes: self.episodes,
+        })
+    }
+}
+
 /// Encode a `Detach` into the port's inbound side.
 ///
 /// The relay owns client identity, so it also owns telling the pump that a
@@ -251,6 +308,7 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
     let mut to_port = RelayBuffer::default();
     let mut to_client = RelayBuffer::default();
     let mut scratch = vec![0u8; RELAY_READ_CHUNK];
+    let mut stall = ClientStallWatch::default();
     loop {
         let mut fds: Vec<libc::pollfd> = Vec::with_capacity(4);
         let listener_index = fds.len();
@@ -446,9 +504,15 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                     }
                 }
                 if gone {
+                    tracing::debug!("cang-pty-port-relay: client output closed");
                     to_client.clear();
                     to_port.clear();
+                    // A write-side error is a vanished client too. Without this,
+                    // the pump stays attached and the next client waits forever
+                    // for a greeting until a forced takeover injects a Detach.
+                    queue_pump_detach(&mut to_port);
                     client = None;
+                    flush_to_port(&mut input, &mut to_port)?;
                     continue;
                 }
             }
@@ -491,6 +555,21 @@ fn relay_forever(listener: UnixListener, mut input: File, mut output: File) -> R
                     }
                 }
             }
+        }
+
+        if let Some(stall) = stall.observe(
+            std::time::Instant::now(),
+            to_client.len(),
+            CLIENT_STALL_REPORT_AFTER,
+        ) {
+            tracing::warn!(
+                target: "cang-pty-port-relay",
+                "client is not draining: waited_ms={} pending_bytes={} limit_bytes={} episodes={}",
+                stall.waited.as_millis(),
+                stall.pending,
+                RELAY_BUFFER_LIMIT,
+                stall.episodes,
+            );
         }
     }
 }
@@ -751,6 +830,89 @@ mod tests {
         assert_eq!(read_exact_from(&mut guest_reads, 8), b"takeover");
         std::io::Write::write_all(&mut guest_writes, b"hello-2").expect("guest write");
         assert_eq!(read_exact_from(&mut second, 7), b"hello-2");
+
+        // The replaced client is told too, and by the transport rather than by a
+        // frame: the relay closes its socket, so `cang attach` reads EOF and returns
+        // instead of sitting on a stream that will never carry another frame. That
+        // was the hang the takeover left behind in the terminal that ran it.
+        let mut buf = [0u8; 16];
+        match std::io::Read::read(&mut first, &mut buf) {
+            Ok(0) => {}
+            other => panic!("a forced-out client must see EOF, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_client_that_stops_draining_is_reported_once_per_episode() {
+        let base = Instant::now();
+        let after = Duration::from_millis(500);
+        let mut watch = ClientStallWatch::default();
+
+        // Nothing queued is not a stall, and it resets the episode.
+        assert_eq!(watch.observe(base, 0, after), None);
+        // Queued output that keeps moving does not reach the threshold.
+        assert_eq!(
+            watch.observe(base, 4096, after),
+            None,
+            "the threshold has not elapsed"
+        );
+        assert_eq!(
+            watch.observe(base + Duration::from_millis(499), 4096, after),
+            None
+        );
+        assert_eq!(
+            watch.observe(base + Duration::from_millis(500), 4096, after),
+            Some(ClientStall {
+                waited: Duration::from_millis(500),
+                pending: 4096,
+                episodes: 1,
+            })
+        );
+        // One report per episode: a longer stall does not repeat it.
+        assert_eq!(
+            watch.observe(base + Duration::from_secs(5), 4096, after),
+            None,
+            "an already-reported stall must not flood the log"
+        );
+
+        // The client catching up ends the episode; a second one is reported again.
+        assert_eq!(watch.observe(base + Duration::from_secs(6), 0, after), None);
+        assert_eq!(
+            watch.observe(base + Duration::from_secs(7), 10, after),
+            None
+        );
+        assert_eq!(
+            watch.observe(base + Duration::from_millis(7500), 10, after),
+            Some(ClientStall {
+                waited: Duration::from_millis(500),
+                pending: 10,
+                episodes: 2,
+            })
+        );
+        assert_eq!(watch.episodes, 2, "each episode is counted once");
+    }
+
+    #[test]
+    fn a_client_whose_output_write_fails_is_reported_to_the_pump() {
+        use std::net::Shutdown;
+
+        let (_temp, socket, mut guest_reads, mut guest_writes) = relay_harness();
+        let client = connect_with_preamble(&socket, RELAY_PREAMBLE_ATTACH);
+        // Keep the write half open so this exercises the output error path rather
+        // than the ordinary POLLHUP/read-EOF path above.
+        client
+            .shutdown(Shutdown::Read)
+            .expect("shutdown client reads");
+        std::thread::sleep(Duration::from_millis(50));
+        guest_writes
+            .write_all(b"cannot be delivered")
+            .expect("guest output");
+
+        assert_eq!(
+            cang_attach_protocol::read_frame(&mut guest_reads).expect("detach frame"),
+            Some(cang_attach_protocol::Frame::Detach),
+            "an output-side disappearance must release the guest pump"
+        );
     }
 
     #[test]

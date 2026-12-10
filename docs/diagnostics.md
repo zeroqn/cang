@@ -156,6 +156,15 @@ keystroke lane decide whether that helped. A value cang does not recognise is
 not forwarded, so a typo leaves the default in place rather than selecting a
 third behaviour.
 
+## A client that stops draining
+
+The worker's console-port relay reports a client that stops draining:
+`client is not draining: waited_ms=... pending_bytes=... limit_bytes=...
+episodes=...`. It is logged once per episode (an episode ends when the client
+catches up), so a stalled terminal no longer looks like a frozen guest. The host
+attach profile already carries the other half of that picture
+(`outbound_pending_max_bytes`, `stdout_blocked_us`, `stdout_blocked_max_us`).
+
 ## PTY modes and terminal tracing
 
 For live-output compatibility diagnostics, pass `--pty=raw` when launching a

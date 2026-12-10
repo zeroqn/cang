@@ -63,6 +63,13 @@ relaunch them with the current version before using `cang exec`.
   as `Ctrl-\` would have. Use it when the client holding the session is gone but
   the guest never saw it leave, for example after a dropped SSH connection or a
   terminal closed under a still-running attach process.
+- A session that ends under a client still attached to it no longer leaves that
+  client frozen. The pump parks a `Hello` on the stream whenever it has no
+  session to serve, and a client that receives one mid-session answers by
+  re-sending `Attach` with its current terminal size, so the session resumes
+  where it was. Before this the client waited on an open stream that would never
+  carry another frame, and `cang attach --force` from a second terminal was the
+  only way out.
 - `cang -- <command>` behaves like a process launcher: the command's output is
   streamed to cang's stdout while it runs, and cang exits with the command's
   status. A command killed by a signal reports `128 + signal` (a SIGTERM-killed

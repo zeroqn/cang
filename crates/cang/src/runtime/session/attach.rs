@@ -486,7 +486,7 @@ fn attach_stream_after_hello(
         .spawn(move || proxy_stdin(stdin_sink, stdin_active, stdin_input_policy, stdin_detach))
         .expect("spawn stdin proxy");
 
-    let outcome = proxy_remote(stream, &input_policy, exit_observer, &detach);
+    let outcome = proxy_remote(stream, &input_policy, exit_observer, &detach, &writer);
     tracing::debug!("attach teardown: remote loop done");
     if let Some(raw) = raw.as_mut() {
         raw.restore_now();
@@ -610,6 +610,7 @@ fn stop_attach_inputs(
     active.store(false, Ordering::Release);
     let _ = stdin_thread.join();
     writer.report();
+    writer.interrupt_writer();
     drop(writer);
     let _ = writer_thread.join();
 }
@@ -851,6 +852,10 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 struct InputSink {
     control: mpsc::Sender<Frame>,
     data: mpsc::SyncSender<Frame>,
+    /// An owned duplicate keeps the descriptor alive until teardown, so shutdown
+    /// cannot race descriptor reuse after the writer exits. Hand-built lane tests
+    /// have no socket and use `None`.
+    cancel: Option<Arc<UnixStream>>,
     queued: Arc<AtomicUsize>,
     high_water: Arc<AtomicUsize>,
     blocked_micros: Arc<AtomicU64>,
@@ -860,6 +865,7 @@ impl InputSink {
     /// Start the writer on `stream`'s write half. The caller keeps the handle to
     /// join it once stdin stops feeding.
     fn spawn(stream: UnixStream) -> std::io::Result<(Self, thread::JoinHandle<()>)> {
+        let cancel = Arc::new(stream.try_clone()?);
         let (control_tx, control_rx) = mpsc::channel::<Frame>();
         let (data_tx, data_rx) = mpsc::sync_channel::<Frame>(INPUT_DATA_QUEUE_DEPTH);
         let queued = Arc::new(AtomicUsize::new(0));
@@ -886,6 +892,7 @@ impl InputSink {
             Self {
                 control: control_tx,
                 data: data_tx,
+                cancel: Some(cancel),
                 queued,
                 high_water,
                 blocked_micros,
@@ -896,6 +903,15 @@ impl InputSink {
 
     fn control(&self, frame: Frame) {
         let _ = self.control.send(frame);
+    }
+
+    /// Wake a writer already parked in `write(2)`. Dropping the channels only
+    /// helps a writer waiting for its next frame; it cannot interrupt the current
+    /// socket write.
+    fn interrupt_writer(&self) {
+        if let Some(stream) = &self.cancel {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// Offer a data frame without waiting for room, giving it back when the lane
@@ -1242,6 +1258,7 @@ fn proxy_remote(
     input_policy: &AttachInputPolicy,
     exit_observer: ExitObserver<'_>,
     detach: &AtomicBool,
+    writer: &InputSink,
 ) -> Result<AttachOutcome> {
     // The terminal is a thread's job, not the reader's: the reader keeps taking
     // frames (and stdin keeps flowing) while this side drains.
@@ -1255,6 +1272,7 @@ fn proxy_remote(
         input_policy,
         exit_observer,
         detach,
+        Some(writer),
     );
     let stats = sink.finish();
     profiler.merge_outbound(stats);
@@ -1316,6 +1334,7 @@ where
         input_policy,
         exit_observer,
         detach,
+        None,
     );
     let report = profiler.report_to(stderr);
     if let Err(err) = report {
@@ -1344,6 +1363,7 @@ where
         &AttachInputPolicy::default(),
         None,
         &NOT_DETACHED,
+        None,
     );
     let report = profiler.report_to(stderr);
     if let Err(err) = report {
@@ -1359,6 +1379,7 @@ fn proxy_remote_loop<S, W>(
     input_policy: &AttachInputPolicy,
     exit_observer: ExitObserver<'_>,
     detach: &AtomicBool,
+    writer: Option<&InputSink>,
 ) -> Result<AttachOutcome>
 where
     S: RemoteFrameSource,
@@ -1404,10 +1425,9 @@ where
                         }
                         TryRemoteFrame::Frame(frame) => {
                             batch.flush_to(stdout, profiler)?;
-                            if let Some(outcome) =
-                                handle_remote_control_frame(frame, exit_observer)?
-                            {
-                                return Ok(outcome);
+                            match handle_remote_control_frame(frame, exit_observer)? {
+                                Some(outcome) => return Ok(outcome),
+                                None => reattach_idle_pump(writer),
                             }
                             break;
                         }
@@ -1422,11 +1442,10 @@ where
                     }
                 }
             }
-            Some(frame) => {
-                if let Some(outcome) = handle_remote_control_frame(frame, exit_observer)? {
-                    return Ok(outcome);
-                }
-            }
+            Some(frame) => match handle_remote_control_frame(frame, exit_observer)? {
+                Some(outcome) => return Ok(outcome),
+                None => reattach_idle_pump(writer),
+            },
             None => return Ok(AttachOutcome::Detached),
         }
     }
@@ -1686,12 +1705,13 @@ fn handle_remote_control_frame(
         }
         Frame::Detach => AttachOutcome::Detached,
         // The pump greets a client only while it has no session to serve, and it
-        // greets a `Hello` per return to idle, so one can reach an attached
-        // client: the pump parks a fresh greeting the moment it sees this
-        // client's detach, and a client that read the parked greeting without
-        // attaching leaves an extra one behind. This session ends on its own
-        // detach, on `Exit`, or on the stream's EOF - never on a greeting. (It
-        // used to be an error here, so `ctrl-\ ctrl-\` failed the launch with
+        // parks a fresh `Hello` per return to idle - so one of those reaches a
+        // client that was still attached when the pump left its session. That is
+        // not a session end, but it is not nothing either: the caller re-attaches
+        // for it (`reattach_idle_pump`), because a client that stays attached to an
+        // idle pump waits for frames nothing will send. (It used to be ignored here,
+        // which is the silent freeze `cang attach --force` was the only escape from;
+        // before that it was an error, so `ctrl-\ ctrl-\` failed the launch with
         // `unexpected cang attach frame from guest: Hello { version: 1 }`.)
         Frame::Hello { version } => {
             trace_event_from_env(
@@ -1706,6 +1726,51 @@ fn handle_remote_control_frame(
         frame => bail!("unexpected cang attach frame from guest: {frame:?}"),
     };
     Ok(Some(outcome))
+}
+
+/// Say the session is still wanted, when the pump greets us mid-session.
+///
+/// A `Hello` on an attached stream means the pump has no session to serve: it
+/// parks one on every return to idle, and every way a session can end under this
+/// client - a detach queued for it by the relay, a takeover, the client being
+/// judged gone and replaced - leaves exactly this frame on the wire. Ignoring it
+/// is a freeze with no owner: the socket stays open, the pump sits idle, and
+/// nothing is ever sent again, so the only escape used to be a human running
+/// `cang attach --force` from a second terminal. Answering costs one control
+/// frame; the pump's idle handshake then serves this client again, and the
+/// repaint it performs on attach restores the screen.
+///
+/// The size goes first: a re-attached session starts from the PTY's own winsize,
+/// and would otherwise sit at whatever the first attach happened to set.
+fn reattach_idle_pump(writer: Option<&InputSink>) {
+    let Some(writer) = writer else {
+        // No input lane (a proxy with no terminal): the greeting keeps its old
+        // meaning, "not a session end", and nothing can be re-sent.
+        return;
+    };
+    if let Some(size) = terminal_size(libc::STDIN_FILENO) {
+        trace_event_from_env(
+            "host",
+            "resize",
+            &format!(
+                "direction=host-to-guest-reattach rows={} cols={}",
+                size.rows, size.cols
+            ),
+        );
+        let _ = write_to_guest(
+            writer,
+            Frame::Resize {
+                rows: size.rows,
+                cols: size.cols,
+            },
+        );
+    }
+    trace_event_from_env(
+        "host",
+        "reattach",
+        "direction=host-to-guest reason=pump-idle",
+    );
+    let _ = write_to_guest(writer, Frame::Attach);
 }
 
 fn proxy_remote_until_daemon_idle<W: Write>(
@@ -2543,12 +2608,78 @@ mod tests {
             &AttachInputPolicy::default(),
             Some(&observer),
             &NOT_DETACHED,
+            None,
         )
         .unwrap();
 
         assert_eq!(outcome, AttachOutcome::Exited(130));
         assert_eq!(observed.get(), Some(130));
         assert!(stdout.is_empty());
+    }
+
+    /// A greeting mid-session is the pump saying "I have no session for you".
+    ///
+    /// Ignoring it leaves the client attached to an idle pump: the socket stays
+    /// open and nothing is ever sent again, which is the freeze `cang attach
+    /// --force` was the only escape from. The client must answer with `Attach`
+    /// and keep serving whatever frames follow.
+    #[test]
+    fn a_mid_session_greeting_re_attaches_instead_of_ending_the_session() {
+        let (client, mut server) = UnixStream::pair().expect("pair");
+        // A re-attach that never comes must fail this test rather than park it.
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let (writer, _writer_thread) = InputSink::spawn(client).expect("input sink");
+
+        let mut remote = Vec::new();
+        write_frame(&mut remote, &Frame::Data(b"first".to_vec())).unwrap();
+        write_frame(
+            &mut remote,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        write_frame(&mut remote, &Frame::Data(b"second".to_vec())).unwrap();
+        let mut cursor = std::io::Cursor::new(remote);
+        let mut stdout = Vec::new();
+        let mut profiler = HostAttachProfiler::new(false);
+
+        let outcome = proxy_remote_loop(
+            &mut BlockingRemoteFrameReader::new(&mut cursor),
+            &mut stdout,
+            &mut profiler,
+            &AttachInputPolicy::default(),
+            None,
+            &NOT_DETACHED,
+            Some(&writer),
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            AttachOutcome::Detached,
+            "the stream's end is what ends the session"
+        );
+        assert_eq!(
+            stdout, b"firstsecond",
+            "frames after the greeting are still served"
+        );
+        // The re-attach itself: at most a `Resize` (only when this test's stdin is
+        // a terminal) and then exactly one `Attach`. A second greeting would be a
+        // second re-attach, and this stream has only one.
+        loop {
+            let frame = match read_frame(&mut server) {
+                Ok(frame) => frame,
+                Err(err) => panic!("no re-attach frame reached the guest: {err:#}"),
+            };
+            match frame {
+                Some(Frame::Resize { .. }) => continue,
+                Some(Frame::Attach) => break,
+                other => panic!("unexpected frame before the re-attach: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2990,6 +3121,59 @@ mod tests {
         assert!(stderr.contains("stdout_flush_count=1"));
         server_thread.join().unwrap();
     }
+
+    #[test]
+    fn attach_teardown_interrupts_a_blocked_socket_writer() {
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        // Keep the kernel buffers small so the writer reliably reaches a blocking
+        // write while the peer deliberately refuses to read.
+        for stream in [&client, &server] {
+            let size: libc::c_int = 4096;
+            let rc = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "set socket send buffer: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let (writer, writer_thread) = InputSink::spawn(client).expect("input sink");
+        let payload = vec![7u8; 64 * 1024];
+        while let Ok(()) = writer
+            .data_try(Frame::Data(payload.clone()))
+            .expect("offer input")
+        {}
+        std::thread::sleep(Duration::from_millis(50));
+
+        let active = Arc::new(AtomicBool::new(true));
+        let stdin_active = active.clone();
+        let stdin_thread = thread::spawn(move || {
+            while stdin_active.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = thread::spawn(move || {
+            stop_attach_inputs(&active, stdin_thread, writer, writer_thread);
+            let _ = done_tx.send(());
+        });
+        let stopped = done_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+        if !stopped {
+            // Clean up the intentionally blocked pre-fix writer before failing.
+            drop(server);
+        }
+        stopper.join().expect("teardown thread");
+        assert!(stopped, "teardown waited on the blocked socket writer");
+    }
 }
 
 #[cfg(test)]
@@ -3226,6 +3410,7 @@ mod outbound_tests {
         let sink = InputSink {
             control,
             data: data_tx,
+            cancel: None,
             queued: Arc::new(AtomicUsize::new(0)),
             high_water: Arc::new(AtomicUsize::new(0)),
             blocked_micros: Arc::new(AtomicU64::new(0)),
@@ -3266,6 +3451,7 @@ mod outbound_tests {
         let sink = InputSink {
             control,
             data: data_tx,
+            cancel: None,
             queued: Arc::new(AtomicUsize::new(0)),
             high_water: Arc::new(AtomicUsize::new(0)),
             blocked_micros: Arc::new(AtomicU64::new(0)),
