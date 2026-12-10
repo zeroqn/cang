@@ -273,12 +273,15 @@ pub(crate) fn run_task_control_command(
             &mut HostTaskSignaler,
             thread::sleep,
         ),
+        // `cang attach` is an interactive client: its own stdin reaching EOF
+        // means the terminal is gone, so the session is left running.
         TaskControlCommand::Attach { task_id, force } => {
             crate::runtime::session::attach::attach_to_task(
                 app_dir,
                 &task_id,
                 &ProcfsInspector,
                 force,
+                crate::runtime::session::attach::AttachInputPolicy::default(),
             )
         }
     }
@@ -1253,11 +1256,19 @@ mod tests {
             .unwrap();
         });
 
+        // The harness's stdin is at EOF, and the interactive default reads that
+        // as "the caller's terminal is gone, detach now" - which can win the race
+        // against the exit frame this test is about. The launcher policy keeps the
+        // session and hands the guest PTY the end-of-input byte, so the frames
+        // decide the outcome (`attach::tests::test_attach_policy`).
+        let input_policy = crate::runtime::session::attach::AttachInputPolicy::default()
+            .end_session_input_on_stdin_eof();
         let outcome = crate::runtime::session::attach::attach_to_task(
             dir.path(),
             "task-a",
             &StaticInspector::new(vec![ActiveTaskStatus::Running]),
             false,
+            input_policy,
         )
         .expect("attach through the relay socket");
         assert!(outcome.contains("0"), "unexpected outcome: {outcome}");

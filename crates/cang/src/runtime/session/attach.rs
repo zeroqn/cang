@@ -230,11 +230,18 @@ fn observe_exit(observer: ExitObserver<'_>, code: i32) -> Result<()> {
     Ok(())
 }
 
+/// Attach to a task through the socket its record names.
+///
+/// The policy is a parameter rather than a default inside because it decides what
+/// this client's own stdin reaching EOF means - detach, for an interactive
+/// terminal; end the guest's input, for a launcher - and that answer is the
+/// caller's, not this function's.
 pub(crate) fn attach_to_task(
     app_dir: &Path,
     task_selector: &str,
     inspector: &impl ProcessInspector,
     force: bool,
+    input_policy: AttachInputPolicy,
 ) -> Result<String> {
     let records = list_records(app_dir)?;
     let record = resolve_task_selector(&records, task_selector)?;
@@ -263,15 +270,19 @@ pub(crate) fn attach_to_task(
             record.task_id
         )
     })?;
-    let outcome = attach_to_socket(socket, force)?;
+    let outcome = attach_to_socket_with_policy(socket, force, input_policy)?;
     Ok(outcome.message())
 }
 
-pub(crate) fn attach_to_socket(socket_path: &Path, force: bool) -> Result<AttachOutcome> {
+fn attach_to_socket_with_policy(
+    socket_path: &Path,
+    force: bool,
+    input_policy: AttachInputPolicy,
+) -> Result<AttachOutcome> {
     let stream = connect_with_retry(socket_path, ConnectPolicy::reconnect())?;
     // Every session socket is the worker's relay now: the guest vsock attach port
     // it would have bypassed was retired with the transport.
-    attach_stream(stream, force, true)
+    attach_stream_with_policy(stream, force, true, input_policy)
 }
 
 #[cfg(test)]
@@ -394,10 +405,6 @@ fn attach_to_ready_socket_with_policy(
             socket_path.display()
         )
     })
-}
-
-fn attach_stream(stream: UnixStream, force: bool, relay: bool) -> Result<AttachOutcome> {
-    attach_stream_with_policy(stream, force, relay, AttachInputPolicy::default())
 }
 
 fn attach_stream_with_policy(
@@ -2558,7 +2565,8 @@ mod tests {
             write_frame(&mut client, &Frame::Busy).unwrap();
         });
 
-        let err = attach_to_socket(&socket, false).expect_err("busy session must refuse attach");
+        let err = attach_to_socket_with_policy(&socket, false, AttachInputPolicy::default())
+            .expect_err("busy session must refuse attach");
 
         assert!(
             format!("{err:#}").contains("already has an attached client"),
@@ -2579,7 +2587,8 @@ mod tests {
             assert_eq!(read_frame(&mut client).unwrap(), Some(Frame::ForceAttach));
         });
 
-        let err = attach_to_socket(&socket, true).expect_err("refused takeover must fail");
+        let err = attach_to_socket_with_policy(&socket, true, AttachInputPolicy::default())
+            .expect_err("refused takeover must fail");
 
         assert!(
             format!("{err:#}").contains("did not release its attached client"),
