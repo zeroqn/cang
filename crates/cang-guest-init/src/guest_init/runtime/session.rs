@@ -60,6 +60,7 @@ const MIN_TERMINAL_STATE_ROWS: u16 = 2;
 /// scroll, which a full-screen repaint does once per line of every frame.
 const TERMINAL_SCROLLBACK_ROWS: usize = 0;
 const PTY_RAW_PASSTHROUGH_ENV: &str = "CANG_PTY_RAW_PASSTHROUGH";
+const SCREEN_MODEL_ENV: &str = "CANG_GUEST_SCREEN_MODEL";
 const LAUNCHER_TERMINFO_ENV: &str = "CANG_LAUNCHER_TERMINFO";
 const GUEST_DEBUG_ENV: &str = "CANG_GUEST_DEBUG";
 const ENTER_ALTERNATE_SCREEN: &[u8] = b"\x1b[?1049h";
@@ -95,10 +96,14 @@ pub(in crate::guest_init) fn run(
     let modes = SessionModes {
         pty_forwarding: PtyForwardingMode::from_process_env(),
         launcher_terminfo: LauncherTerminfo::from_process_env(),
+        // Read before the flags are unset: the arm has to survive into the status
+        // file a host can read, and clearing happens before the payload's fork.
+        screen_model: ScreenModelMode::from_process_env(),
     };
     attach_profile::clear_process_env();
     PtyForwardingMode::clear_process_env();
     LauncherTerminfo::clear_process_env();
+    ScreenModelMode::clear_process_env();
     // The console port is the session terminal's only transport: the host worker
     // owns the listener and the readiness gate, so the guest serves the payload
     // over the port straight away.
@@ -116,13 +121,14 @@ pub(in crate::guest_init) fn run(
     )
 }
 
-/// The two guest-side presentation modes a managed session runs under: how PTY
-/// output is normalized, and whether the PTY carries a terminal session or a
-/// launcher command's data.
+/// The guest-side modes a managed session runs under: how PTY output is
+/// normalized, whether the PTY carries a terminal session or a launcher command's
+/// data, and which thread parses the screen model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionModes {
     pty_forwarding: PtyForwardingMode,
     launcher_terminfo: LauncherTerminfo,
+    screen_model: ScreenModelMode,
 }
 
 /// How the payload's PTY is configured, which depends on what started cang.
@@ -186,6 +192,56 @@ impl PtyForwardingMode {
     }
 }
 
+/// Which thread parses the session's screen model.
+///
+/// The model already exists on a worker (`screen.rs`); this decides whether a
+/// boot uses it. Unset keeps the compiled default, so the variable only ever
+/// selects an arm of the A/B that decides `SCREEN_MODEL_THREAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenModelMode {
+    Inline,
+    Threaded,
+}
+
+impl ScreenModelMode {
+    fn from_process_env() -> Self {
+        Self::from_env_value(std::env::var(SCREEN_MODEL_ENV).ok().as_deref()).unwrap_or_default()
+    }
+
+    /// `None` for an absent or unrecognised value: an unknown arm must not
+    /// silently change where the parse runs.
+    fn from_env_value(value: Option<&str>) -> Option<Self> {
+        match value?.trim().to_ascii_lowercase().as_str() {
+            "inline" => Some(Self::Inline),
+            "thread" => Some(Self::Threaded),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inline => "inline",
+            Self::Threaded => "thread",
+        }
+    }
+
+    fn clear_process_env() {
+        // SAFETY: guest-init consumes this diagnostic flag during single-threaded
+        // managed-session setup before forking the user shell.
+        unsafe { std::env::remove_var(SCREEN_MODEL_ENV) };
+    }
+}
+
+impl Default for ScreenModelMode {
+    fn default() -> Self {
+        if session_screen::SCREEN_MODEL_THREAD {
+            Self::Threaded
+        } else {
+            Self::Inline
+        }
+    }
+}
+
 fn pty_raw_passthrough_env_value_enabled(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -216,12 +272,20 @@ struct TerminalState {
 }
 
 impl TerminalState {
+    /// The compiled default: inline unless the build selected the worker.
     fn new(size: PtySize) -> Self {
+        Self::with_screen_model(size, ScreenModelMode::default())
+    }
+
+    fn with_screen_model(size: PtySize, mode: ScreenModelMode) -> Self {
         let rows = size.rows.max(MIN_TERMINAL_STATE_ROWS);
-        let screen = if session_screen::SCREEN_MODEL_THREAD {
-            ScreenModel::spawned(rows, size.cols, TERMINAL_SCROLLBACK_ROWS)
-        } else {
-            ScreenModel::inline(rows, size.cols, TERMINAL_SCROLLBACK_ROWS)
+        let screen = match mode {
+            ScreenModelMode::Threaded => {
+                ScreenModel::spawned(rows, size.cols, TERMINAL_SCROLLBACK_ROWS)
+            }
+            ScreenModelMode::Inline => {
+                ScreenModel::inline(rows, size.cols, TERMINAL_SCROLLBACK_ROWS)
+            }
         };
         Self {
             screen,
@@ -597,16 +661,23 @@ fn run_console_port_session(
         "console-port-open",
         &format!("port={port_name} direction=guest-to-host"),
     );
+    // Named here because the arm is otherwise only observable in the profile at
+    // session end: a host reading this file can say which arm booted.
     let status_header = format!(
-        "state=ready\nport={port_name}\ndevice={}\n",
+        "state=ready\nport={port_name}\ndevice={}\nscreen_model={}\n",
         port.device_path()
             .map(|device| device.display().to_string())
-            .unwrap_or_else(|| "<unnamed>".to_owned())
+            .unwrap_or_else(|| "<unnamed>".to_owned()),
+        modes.screen_model.as_str()
     );
     if let Some(device) = port.device_path() {
         write_pty_port_status(
             "ready",
-            &format!("port={port_name}\ndevice={}\n", device.display()),
+            &format!(
+                "port={port_name}\ndevice={}\nscreen_model={}\n",
+                device.display(),
+                modes.screen_model.as_str()
+            ),
         );
     }
     // Publishes beside the `state=ready` line above: the launch's readiness gate
@@ -616,7 +687,7 @@ fn run_console_port_session(
     apply_launcher_terminfo(pty.master.as_raw_fd(), modes.launcher_terminfo)?;
     let effective_size = apply_initial_winsize(pty.master.as_raw_fd(), None)?;
     let child = spawn_pty_child(&pty, command, identity, permissions, drop_to_identity)?;
-    let mut terminal_state = TerminalState::new(effective_size);
+    let mut terminal_state = TerminalState::with_screen_model(effective_size, modes.screen_model);
     queue_greeting(&mut port)?;
     match serve_attached_client_over_port(
         &pty.master,
@@ -2246,6 +2317,51 @@ mod tests {
 
         assert_eq!(live_data, "─│\n".as_bytes());
         assert!(terminal_state.screen_contents().contains("─│"));
+    }
+
+    #[test]
+    fn screen_model_mode_reads_only_the_two_arms() {
+        assert_eq!(
+            ScreenModelMode::from_env_value(Some("thread")),
+            Some(ScreenModelMode::Threaded)
+        );
+        assert_eq!(
+            ScreenModelMode::from_env_value(Some(" INLINE ")),
+            Some(ScreenModelMode::Inline)
+        );
+        // Absent or unrecognised: the compiled default, never a third behaviour.
+        for value in [None, Some(""), Some("0"), Some("threaded"), Some("worker")] {
+            assert_eq!(ScreenModelMode::from_env_value(value), None, "{value:?}");
+        }
+        assert_eq!(
+            ScreenModelMode::default(),
+            if session_screen::SCREEN_MODEL_THREAD {
+                ScreenModelMode::Threaded
+            } else {
+                ScreenModelMode::Inline
+            }
+        );
+    }
+
+    #[test]
+    fn the_threaded_arm_puts_the_parse_on_its_own_worker() {
+        let mut inline = TerminalState::with_screen_model(
+            PtySize { rows: 4, cols: 20 },
+            ScreenModelMode::Inline,
+        );
+        let mut threaded = TerminalState::with_screen_model(
+            PtySize { rows: 4, cols: 20 },
+            ScreenModelMode::Threaded,
+        );
+        assert!(!inline.screen.is_threaded());
+        assert!(threaded.screen.is_threaded());
+
+        // Both record the same bytes; the worker answers a snapshot with them.
+        for state in [&mut inline, &mut threaded] {
+            state.record_normalized_output(b"hello");
+        }
+        assert!(inline.screen_contents().ends_with("hello"));
+        assert!(threaded.screen_contents().ends_with("hello"));
     }
 
     #[test]

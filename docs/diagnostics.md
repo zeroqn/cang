@@ -145,6 +145,17 @@ rounds stopped by the 256 KiB coalesce bound. Attaching to an already-running ma
 profiles the host attach path immediately, but guest-side attach metrics are
 available only if that task was originally launched with `CANG_ATTACH_PROFILE=1`.
 
+## Screen-model thread arm
+
+`CANG_GUEST_SCREEN_MODEL=inline|thread` selects which thread parses the
+session's screen model. Unset keeps the guest's compiled default (`inline`),
+so a launch that does not ask for an arm behaves exactly as before. This is how
+to run an A/B of the two arms from one image: `thread` moves the `vt100` parse
+to a dedicated worker, and the guest profile's `parser_*` fields plus the
+keystroke lane decide whether that helped. A value cang does not recognise is
+not forwarded, so a typo leaves the default in place rather than selecting a
+third behaviour.
+
 ## PTY modes and terminal tracing
 
 For live-output compatibility diagnostics, pass `--pty=raw` when launching a
@@ -243,6 +254,14 @@ interval. A live pump's file therefore keeps changing; a pump that has stopped
 forwarding keeps writing with `frames` frozen and `age_ms` growing; a pump that is
 gone stops writing altogether. That difference is the point: a wedged session's
 status file says whether the guest was still there.
+
+A `pump=idle` line on a session you are still attached to is the state this file
+was built to catch: the pump has no session to serve, so it parks a `Hello` and
+sends nothing else. The CLI answers that greeting with a fresh `Attach` (and its
+terminal size), so this recovers by itself now; if the terminal stays frozen with
+`pump=idle`, the greeting never reached it - the relay's timing log
+(`CANG_PTY_TIMING_LOG`) shows `to-client` lines stopping - and `cang attach
+--force` from another terminal takes the port over.
 
 `state=failed` with `reason=panic` means a pump thread died; `thread=`,
 `message=` and `location=` name which one - the pump loop, the PTY reader or the

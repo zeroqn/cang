@@ -23,6 +23,7 @@ pub(in crate::runtime) mod pty_console_port;
 mod pty_raw_passthrough;
 mod pulse_bridge;
 pub(crate) mod rootfs;
+mod screen_model;
 mod scx;
 pub(crate) mod supervisor;
 pub(crate) mod task_control;
@@ -792,6 +793,13 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                 env.extend(terminal_env::host_terminal_env_pairs());
                                 if let Some(pair) =
                                     attach_profile::guest_env_pair_from_process_env()
+                                {
+                                    env.push(pair);
+                                }
+                                // The arm the guest's screen model runs in: the
+                                // pump's own thread or its worker, so one image
+                                // can serve both halves of that A/B.
+                                if let Some(pair) = screen_model::guest_env_pair_from_process_env()
                                 {
                                     env.push(pair);
                                 }

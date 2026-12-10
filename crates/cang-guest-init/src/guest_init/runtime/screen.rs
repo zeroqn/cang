@@ -272,6 +272,13 @@ impl ScreenModel {
         self.stats.clone()
     }
 
+    /// Which arm this instance runs: the session reads it to prove an arm choice
+    /// reached the model rather than only the environment.
+    #[cfg(test)]
+    pub(in crate::guest_init::runtime) fn is_threaded(&self) -> bool {
+        self.inline.is_none()
+    }
+
     #[cfg(test)]
     pub(in crate::guest_init::runtime) fn size(&self) -> (u16, u16) {
         self.size
