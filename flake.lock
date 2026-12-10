@@ -22,11 +22,11 @@
     "libkrun-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1795957635,
-        "narHash": "sha256-zi7bWG/7KYhLeEp8LHjGL5PhTGGjFrocAzwZg5LhWHI=",
+        "lastModified": 1796876732,
+        "narHash": "sha256-x4yJUaVZYh5FKGZv10VKRZOgHfGCwqNrDr8B2xCu49g=",
         "owner": "zeroqn",
         "repo": "libkrun",
-        "rev": "8bb3eb6147ccdfc18354f231157accd541a51861",
+        "rev": "6fddbcae8374783c549f844207ca2ff5a001cc28",
         "type": "github"
       },
       "original": {
