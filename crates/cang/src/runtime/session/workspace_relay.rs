@@ -29,6 +29,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,12 @@ const READY_TIMEOUT: Duration = Duration::from_secs(90);
 /// mounts, so this is a few hundred milliseconds of thread start-up, not a boot.
 const DEVICE_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_POLL: Duration = Duration::from_millis(20);
+/// How often the watcher re-checks a pump that has already reported its mount.
+///
+/// The pump answers `EIO` while it lives, so its *death* is the only thing that
+/// changes the mount's meaning, and that is one `waitid` per poll: a workspace
+/// server runs for hours and this must stay invisible.
+const LIVENESS_POLL: Duration = Duration::from_millis(500);
 /// How long the pump gets to unmount itself after `SIGTERM`.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -122,6 +129,13 @@ pub(crate) struct WorkspaceRelayGuard {
     outcome: Arc<Mutex<RelayMountOutcome>>,
     /// Named line printed once by the watcher (`true` = already printed).
     reported: Arc<Mutex<bool>>,
+    /// Why the pump stopped serving the mount, once the watcher saw it go: the
+    /// mount is then dead even though it is still mounted, and this is the only
+    /// account of it the launch gets.
+    mount_lost: Arc<Mutex<Option<String>>>,
+    /// Set by [`WorkspaceRelayGuard::teardown`] before it signals the pump, so a
+    /// pump that leaves *because cang is leaving* is not reported as a loss.
+    tearing_down: Arc<AtomicBool>,
     /// What [`WorkspaceRelayGuard::shutdown`] found, once it has run.
     teardown: Option<RelayTeardown>,
 }
@@ -194,14 +208,26 @@ impl WorkspaceRelayGuard {
         }
         let outcome = Arc::new(Mutex::new(RelayMountOutcome::Unobserved));
         let reported = Arc::new(Mutex::new(false));
+        let mount_lost = Arc::new(Mutex::new(None));
+        let tearing_down = Arc::new(AtomicBool::new(false));
         {
             let outcome = Arc::clone(&outcome);
             let reported = Arc::clone(&reported);
+            let mount_lost = Arc::clone(&mount_lost);
+            let tearing_down = Arc::clone(&tearing_down);
             let mountpoint = mountpoint.to_path_buf();
             std::thread::Builder::new()
                 .name("cang-workspace-relay-watch".to_owned())
                 .spawn(move || {
-                    watch(&state_file, pid, &mountpoint, &outcome, &reported);
+                    watch(
+                        &state_file,
+                        pid,
+                        &mountpoint,
+                        &outcome,
+                        &reported,
+                        &mount_lost,
+                        &tearing_down,
+                    );
                 })
                 .context("failed to start the workspace relay watcher")?;
         }
@@ -212,8 +238,25 @@ impl WorkspaceRelayGuard {
             fusermount: fusermount_program(),
             outcome,
             reported,
+            mount_lost,
+            tearing_down,
             teardown: None,
         })
+    }
+
+    /// Why the pump stopped serving the mount, if the watcher saw it go.
+    ///
+    /// A pump that exits after reporting its mount leaves the mount in place with
+    /// its FUSE connection closed, so the directory answers `Transport endpoint is
+    /// not connected` to every host access. Nothing else in the launch would say
+    /// so - the mount still looks mounted to `/proc/self/mountinfo` - which is why
+    /// the watcher keeps a thread on it and why the workspace server stops on this
+    /// report instead of serving a VM nobody can see.
+    pub(crate) fn mount_lost(&self) -> Option<String> {
+        self.mount_lost
+            .lock()
+            .ok()
+            .and_then(|reason| reason.clone())
     }
 
     /// The outcome slot itself, for a caller that lets another thread own the
@@ -354,7 +397,12 @@ impl WorkspaceRelayGuard {
         if let Some(teardown) = &self.teardown {
             return teardown.clone();
         }
-        // The pump unmounts on SIGTERM, and that is the only unmount path.
+        // Before the signal: the watcher reads this to tell a pump that left
+        // *because cang is leaving* from one that died on its own, and only the
+        // second is a lost host view.
+        self.tearing_down.store(true, Ordering::SeqCst);
+        // The pump unmounts the mount it owns on `SIGTERM`; what it could not
+        // remove is repeated below, by cang.
         unsafe { libc::kill(self.pid, libc::SIGTERM) };
         if !wait_for_exit(&mut self.child, TEARDOWN_TIMEOUT) {
             eprintln!(
@@ -423,6 +471,8 @@ fn watch(
     mountpoint: &Path,
     outcome: &Arc<Mutex<RelayMountOutcome>>,
     reported: &Arc<Mutex<bool>>,
+    mount_lost: &Arc<Mutex<Option<String>>>,
+    tearing_down: &Arc<AtomicBool>,
 ) {
     let started = Instant::now();
     loop {
@@ -451,6 +501,13 @@ fn watch(
                         mountpoint.display()
                     );
                 }
+                if !ready {
+                    return;
+                }
+                // Reported `ready` is not the end of the watch: the pump is now
+                // the only thing serving this mount, so its death is the one
+                // event left to name.
+                watch_liveness(pid, mountpoint, mount_lost, tearing_down);
                 return;
             }
         }
@@ -474,6 +531,50 @@ fn watch(
     }
 }
 
+/// Watch a pump that has already reported its mount.
+///
+/// The mount's own state cannot report this: a pump that exits leaves the
+/// superblock mounted, so `/proc/self/mountinfo` still lists it while every
+/// access answers `Transport endpoint is not connected`. cang is blocked in the
+/// supervisor by now, which makes this thread the only place the loss can be
+/// said out loud - once, before the launch's own output moves on.
+fn watch_liveness(
+    pid: i32,
+    mountpoint: &Path,
+    mount_lost: &Arc<Mutex<Option<String>>>,
+    tearing_down: &Arc<AtomicBool>,
+) {
+    loop {
+        if process_is_gone(pid) {
+            if tearing_down.load(Ordering::SeqCst) {
+                // cang is exiting and took the pump with it, which is the
+                // documented end of the mount.
+                return;
+            }
+            let reason = if is_mountpoint(mountpoint) {
+                format!(
+                    "the workspace relay pump (pid {pid}) exited while its mount at '{}' was \
+                     still mounted, so the host view there is dead: every access now fails \
+                     'Transport endpoint is not connected' until the mount is unmounted",
+                    mountpoint.display()
+                )
+            } else {
+                format!(
+                    "the workspace relay pump (pid {pid}) exited and its mount at '{}' is gone; \
+                     the host has no view of the guest workspace for the rest of this launch",
+                    mountpoint.display()
+                )
+            };
+            eprintln!("cang: {reason}");
+            if let Ok(mut slot) = mount_lost.lock() {
+                *slot = Some(reason);
+            }
+            return;
+        }
+        std::thread::sleep(LIVENESS_POLL);
+    }
+}
+
 fn read_state(path: &Path) -> Option<String> {
     let mut text = String::new();
     std::fs::File::open(path)
@@ -484,7 +585,35 @@ fn read_state(path: &Path) -> Option<String> {
     if line.is_empty() { None } else { Some(line) }
 }
 
+/// Has the pump exited, without consuming its exit status?
+///
+/// `kill(pid, 0)` cannot answer this: cang is the pump's parent, so a pump that
+/// exited is a zombie until somebody reaps it and `kill` keeps succeeding - a
+/// dead pump would then look alive for the whole launch, which is exactly the
+/// state [`watch_liveness`] exists to notice. `waitid` with `WNOWAIT` reports the
+/// exit and leaves the status for the guard's own `try_wait` to collect.
 fn process_is_gone(pid: i32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `waitid` only writes the info struct the pointer names, and the pid
+    // is this module's own child.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // `si_pid == 0` is "nothing to report yet": still running.
+        return unsafe { info.si_pid() != 0 };
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ECHILD) {
+        // Nothing left to wait for: the child was reaped by the guard's own
+        // teardown, so it is gone either way.
+        return true;
+    }
     unsafe { libc::kill(pid, 0) != 0 }
 }
 
@@ -702,6 +831,113 @@ while true; do sleep 1; done"#,
         assert!(
             matches!(outcome, RelayMountOutcome::Ready { .. }),
             "the watcher must see the pump's ready line, got {outcome:?}"
+        );
+    }
+
+    /// A pump that dies *after* reporting its mount leaves the mount behind dead,
+    /// so the watcher has to say so: the launch is otherwise blocked in the
+    /// supervisor while every host access to the directory fails
+    /// `Transport endpoint is not connected`, with nothing on stderr to explain it.
+    #[test]
+    fn a_pump_that_dies_after_its_mount_is_reported_as_a_lost_host_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let task = dir.path().join("task");
+        std::fs::create_dir(&task).expect("task dir");
+        let mountpoint = dir.path().join("workspace");
+        std::fs::create_dir(&mountpoint).expect("mountpoint");
+        let socket = dir.path().join("relay.sock");
+        // Reports the mount, waits long enough for the watcher to read `ready`,
+        // then leaves the way a pump that failed mid-launch leaves.
+        let pump = fake_pump(
+            dir.path(),
+            r#"state=""
+sock=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--state-file" ]; then state="$2"; fi
+  if [ "$1" = "--socket" ]; then sock="$2"; fi
+  shift
+done
+: > "$sock"
+echo "ready /somewhere" > "$state"
+sleep 1
+exit 0"#,
+        );
+
+        let mut guard = WorkspaceRelayGuard::start(
+            OsString::from(pump.to_str().expect("utf8")),
+            &task,
+            &mountpoint,
+            &socket,
+            "cang-workspace-relay",
+            false,
+            LogLevel::Off,
+        )
+        .expect("guard");
+        let _ = guard.child.try_wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut lost = guard.mount_lost();
+        while Instant::now() < deadline {
+            lost = guard.mount_lost();
+            if lost.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let reason = lost.expect("a pump that dies after its mount must be reported");
+        assert!(
+            reason.contains("exited"),
+            "the report must name the pump's exit: {reason}"
+        );
+    }
+
+    /// The other half: a pump that leaves *because cang is leaving* is the
+    /// documented end of the mount, not a lost host view.
+    #[test]
+    fn a_pump_that_leaves_on_teardown_is_not_a_lost_host_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let task = dir.path().join("task");
+        std::fs::create_dir(&task).expect("task dir");
+        let mountpoint = dir.path().join("workspace");
+        std::fs::create_dir(&mountpoint).expect("mountpoint");
+        let socket = dir.path().join("relay.sock");
+        let pump = fake_pump(
+            dir.path(),
+            r#"state=""
+sock=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--state-file" ]; then state="$2"; fi
+  if [ "$1" = "--socket" ]; then sock="$2"; fi
+  shift
+done
+: > "$sock"
+echo "ready /somewhere" > "$state"
+while true; do sleep 1; done"#,
+        );
+
+        let mut guard = WorkspaceRelayGuard::start(
+            OsString::from(pump.to_str().expect("utf8")),
+            &task,
+            &mountpoint,
+            &socket,
+            "cang-workspace-relay",
+            false,
+            LogLevel::Off,
+        )
+        .expect("guard");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if matches!(guard.outcome(), RelayMountOutcome::Ready { .. }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        guard.shutdown().expect("the fake mount was never mounted");
+        // Longer than one liveness poll, so a report would have landed by now.
+        std::thread::sleep(LIVENESS_POLL * 3);
+        assert_eq!(
+            guard.mount_lost(),
+            None,
+            "cang's own teardown is not a lost host view"
         );
     }
 

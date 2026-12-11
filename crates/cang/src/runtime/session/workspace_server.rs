@@ -517,7 +517,8 @@ pub(crate) struct ShutdownReport {
     pub(crate) mount_failure: Option<String>,
     /// The VM could not be stopped (or its process could not be found).
     pub(crate) vm_failure: Option<String>,
-    /// The server never got a usable host view, so it is stopping itself.
+    /// The server never got a usable host view, or lost it, so it is stopping
+    /// itself.
     pub(crate) readiness_failure: Option<String>,
 }
 
@@ -826,14 +827,24 @@ fn monitor(
     // 2. Either a stop request (signal, `cang workspace stop`) tears the server
     //    down in order, or the VM ended on its own and the supervisor's own
     //    teardown below takes the mount with it.
-    loop {
+    //
+    //    A pump that dies is the third way out, and the server has to take it:
+    //    the mount it left behind is still mounted and dead, so the server would
+    //    otherwise keep a VM whose host view nobody can use for the rest of its
+    //    life - and report itself as running while doing it.
+    let lost = loop {
         if signals.wait(POLL) {
-            break;
+            break None;
         }
         if finished.load(Ordering::SeqCst) {
             return None;
         }
-    }
+        if let Some(reason) = ops.guard.mount_lost() {
+            break Some(format!(
+                "the cang workspace server lost its host view: {reason}"
+            ));
+        }
+    };
     // Named, and before the VM is signalled: the log of a server stopping has to
     // read in the order the guarantee is made in.
     eprintln!(
@@ -841,7 +852,7 @@ fn monitor(
          then stopping the VM",
         mountpoint.display()
     );
-    Some(teardown_in_order(&mut ops, readiness_failure))
+    Some(teardown_in_order(&mut ops, readiness_failure.or(lost)))
 }
 
 /// `cang workspace stop <disk>`: ask the recorded server to shut down and wait

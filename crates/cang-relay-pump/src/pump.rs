@@ -11,8 +11,19 @@
 //! answers **every** subsequent request `-EIO` immediately: the mount stays, no
 //! request is queued or replayed, and a fault on an already-mapped page gets
 //! `SIGBUS` ~20 ms after the `-EIO` reply (note 63, ticket 23 decision 4(a)).
-//! The pump itself keeps running until cang's exit sends `SIGTERM` - which is
-//! the only thing that unmounts.
+//! The pump itself keeps running until the mount is taken away: `SIGTERM` from
+//! cang's exit unmounts it, and so does every other way out, because a pump that
+//! leaves with its mount still in the namespace leaves a mount whose FUSE
+//! connection is closed - every host access to that directory then fails
+//! `Transport endpoint is not connected`, which is not a state a reader can tell
+//! from a workspace that was deleted.
+//!
+//! `/dev/fuse` refuses frames of its own accord too: `write(2)` answers `ENOENT`
+//! for a reply whose `unique` no longer names an outstanding request
+//! (`fs/fuse/dev.c`, `fuse_dev_do_write`), because the host task that asked was
+//! interrupted or killed and the kernel withdrew the request. That is a dropped
+//! reply, not a mount death, and [`deliver`] treats it exactly as a refused
+//! notification is treated.
 //!
 //! # Notifications
 //!
@@ -511,7 +522,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
         ));
 
         if outcome.dead {
-            write_fd_all(fuse_fd, &error_reply(unique, libc::EIO))?;
+            deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
             stats.record(
                 opcode,
                 unique,
@@ -551,7 +562,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 "relay-pump: write to guest failed: {err} -> EIO mode"
             ));
             outcome.dead = true;
-            write_fd_all(fuse_fd, &error_reply(unique, libc::EIO))?;
+            deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
             stats.record(
                 opcode,
                 unique,
@@ -568,7 +579,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             Ok(None) => {
                 log("relay-pump: guest transport closed -> EIO mode, mount kept");
                 outcome.dead = true;
-                write_fd_all(fuse_fd, &error_reply(unique, libc::EIO))?;
+                deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
                 stats.record(
                     opcode,
                     unique,
@@ -584,7 +595,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                     "relay-pump: reading the guest's reply failed: {err}"
                 ));
                 outcome.dead = true;
-                write_fd_all(fuse_fd, &error_reply(unique, libc::EIO))?;
+                deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
                 stats.record(
                     opcode,
                     unique,
@@ -603,7 +614,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 describe_init(&reply[..reply_len])
             ));
         }
-        write_fd_all(fuse_fd, &reply[..reply_len])?;
+        deliver(fuse_fd, &reply[..reply_len], log.as_ref())?;
         stats.record(
             opcode,
             unique,
@@ -653,8 +664,10 @@ fn read_request(fuse_fd: RawFd, buffer: &mut [u8]) -> std::io::Result<FuseRead> 
                 continue;
             }
             // `ENODEV` is the kernel saying the FUSE connection is gone
-            // (the mount was unmounted); nothing is left to serve.
-            Some(libc::ENODEV) => return Ok(FuseRead::Closed),
+            // (the mount was unmounted), and `ECONNABORTED` the same for a
+            // connection that was aborted rather than closed: nothing is left
+            // to serve in either case, and neither is a fault of the pump's.
+            Some(libc::ENODEV) | Some(libc::ECONNABORTED) => return Ok(FuseRead::Closed),
             _ => return Err(err),
         }
     }
@@ -705,6 +718,51 @@ fn write_fd_all(fd: RawFd, bytes: &[u8]) -> std::io::Result<()> {
         written += put as usize;
     }
     Ok(())
+}
+
+/// Deliver one frame to `/dev/fuse`, treating the kernel's refusal of a frame
+/// whose request is gone as the normal answer.
+///
+/// `write(2)` on `/dev/fuse` answers `ENOENT` for a reply whose `unique` no
+/// longer names an outstanding request (`fs/fuse/dev.c`, `fuse_dev_do_write`):
+/// the host task that asked was interrupted or killed, the kernel withdrew its
+/// request, and the reply has nowhere to go. Dropping it is the only thing the
+/// pump can do with it - and it must not be a mount death, which is what an
+/// unconditional `?` on the write made it: the pump exited through
+/// `relay-pump`'s error path with the mount still in the namespace, so every
+/// later host access read `Transport endpoint is not connected`.
+///
+/// Only a device that is gone for good (`ENODEV`, `EBADF`, `EPIPE`) ends the
+/// run, and that error goes to the caller.
+fn deliver(
+    fuse_fd: RawFd,
+    bytes: &[u8],
+    log: &(dyn Fn(&str) + Send + Sync),
+) -> std::io::Result<()> {
+    match write_fd_all(fuse_fd, bytes) {
+        Ok(()) => Ok(()),
+        Err(err) if is_withdrawn_request(&err) => {
+            log(&format!(
+                "relay-pump: reply not delivered ({err}) - the kernel withdrew the request, \
+                 dropped"
+            ));
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Is this failed `write(2)` to `/dev/fuse` a frame whose request is gone?
+///
+/// `ENOENT` is the kernel's answer in `fuse_dev_do_write` when the reply's
+/// `unique` no longer names an outstanding request: the host task that asked was
+/// interrupted or killed and the kernel withdrew its request. Everything else -
+/// a device that is gone (`ENODEV`, `EBADF`, `EPIPE`), a connection that was
+/// aborted (`ECONNABORTED`), an interrupted syscall (`EINTR`, which
+/// [`write_fd_all`] already retries) - is not that, and the caller keeps its
+/// error.
+fn is_withdrawn_request(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENOENT)
 }
 
 /// Read one message from the transport while **no request is in flight**.
@@ -1296,5 +1354,63 @@ mod tests {
             "a refused notification is skipped, not a mount death"
         );
         drop(guest_side);
+    }
+
+    /// A refused *reply* is one frame lost, never the mount.
+    ///
+    /// `ENOENT` from `write(2)` is the kernel saying the request the reply
+    /// answers was withdrawn (`fs/fuse/dev.c`, `fuse_dev_do_write`): the host task
+    /// that asked was interrupted or killed. That happens on any Ctrl-C through
+    /// the mount, so treating it as fatal - which an unconditional `?` on the
+    /// write did - ends the pump with its mount still in the namespace, and the
+    /// directory then answers `Transport endpoint is not connected` to every host
+    /// access for the rest of the launch.
+    ///
+    /// The errno is a property of the FUSE device and cannot be produced by a
+    /// write to any other descriptor a unit test can hold, so the classification
+    /// is what is pinned here; the pipe harness above covers the loop's handling
+    /// of a write that really is fatal.
+    #[test]
+    fn only_a_withdrawn_request_is_dropped_and_a_dead_device_is_not() {
+        let withdrawn = std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert!(
+            is_withdrawn_request(&withdrawn),
+            "ENOENT is the kernel withdrawing the request, not a mount death"
+        );
+        for errno in [
+            libc::ENODEV,
+            libc::EBADF,
+            libc::EPIPE,
+            libc::ECONNABORTED,
+            libc::EINTR,
+            libc::EIO,
+        ] {
+            let err = std::io::Error::from_raw_os_error(errno);
+            assert!(
+                !is_withdrawn_request(&err),
+                "{err} must keep ending the run: it is not a refused frame"
+            );
+        }
+        // A descriptor that is gone really is fatal - the same shape the pipe
+        // harness uses for a refused notification does not make the relay
+        // immortal.
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed");
+        let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&logged);
+        let log: RelayLog = Arc::new(move |line: &str| {
+            if let Ok(mut lines) = sink.lock() {
+                lines.push(line.to_owned());
+            }
+        });
+        let err = deliver(fds[0], b"frame", log.as_ref()).expect_err("EBADF must be reported");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF), "{err}");
+        assert!(
+            logged.lock().expect("log lock").is_empty(),
+            "a dead device is not a dropped frame, so nothing is logged as one"
+        );
+        let _ = unsafe { libc::close(fds[0]) };
+        let _ = unsafe { libc::close(fds[1]) };
     }
 }

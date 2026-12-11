@@ -169,52 +169,70 @@ fn main() -> Result<()> {
         // lands after the pump has already drained the pipe makes `poll` report a
         // readable transport with nothing behind it, and the pump then waits for a
         // frame the guest is not sending), not as a user-facing switch.
-        if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
+        let relayed = if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
             pump::relay_serial_control(fuse_fd, &mut transport, &mut stats, log)
-                .context("workspace relay stopped")?
         } else {
             pump::relay(fuse_fd, &mut transport, &mut stats, log)
-                .context("workspace relay stopped")?
-        }
+        };
+        // Kept, not `?`ed: the unmount below belongs to every way out of the
+        // relay, and an early return here used to skip it.
+        relayed.context("workspace relay stopped")
     };
     stats.flush();
     let _ = transport.flush();
     drop(transport);
 
-    if outcome.stopped {
-        // The only unmount path: cang is exiting and the mount was its.
-        match fusermount::unmount(&fusermount_program, &args.mountpoint) {
-            Ok(()) => {
-                report(&args.state_file, "unmounted");
-                if diagnostics {
-                    eprintln!(
-                        "relay-pump: unmounted '{}' after {} requests",
-                        args.mountpoint.display(),
-                        outcome.requests
-                    );
-                }
-            }
-            Err(err) => {
-                report(&args.state_file, &format!("error unmount {err:#}"));
+    let requests = outcome
+        .as_ref()
+        .map(|outcome| outcome.requests)
+        .unwrap_or(0);
+    // `/dev/fuse` going away means the mount is already gone (it was removed
+    // elsewhere): there is nothing to unmount, and saying so is the whole report.
+    if matches!(&outcome, Ok(outcome) if outcome.fuse_closed && !outcome.stopped) {
+        report(&args.state_file, "closed");
+        eprintln!(
+            "relay-pump: /dev/fuse closed after {requests} requests (the mount was removed elsewhere)"
+        );
+        if fuse_fd >= 0 {
+            let _ = unsafe { libc::close(fuse_fd) };
+        }
+        return Ok(());
+    }
+    // The unmount is not conditional on how the relay ended. A pump that returns
+    // - with an error, or on cang's `SIGTERM` - while its mount is still in the
+    // namespace leaves a mount whose FUSE connection is closed, and every host
+    // access to that directory then fails `Transport endpoint is not connected`
+    // for the rest of the launch: the host believes it is looking at a deleted
+    // workspace. The mount belongs to this process, so leaving is taking it away.
+    match fusermount::unmount(&fusermount_program, &args.mountpoint) {
+        Ok(()) => {
+            report(&args.state_file, "unmounted");
+            if diagnostics {
                 eprintln!(
-                    "relay-pump: could not unmount '{}' (a host process still holds it): {err:#}",
+                    "relay-pump: unmounted '{}' after {requests} requests",
                     args.mountpoint.display()
                 );
-                let _ = unsafe { libc::close(fuse_fd) };
+            }
+        }
+        Err(err) => {
+            report(&args.state_file, &format!("error unmount {err:#}"));
+            eprintln!(
+                "relay-pump: could not unmount '{}' (a host process still holds it): {err:#}",
+                args.mountpoint.display()
+            );
+            let _ = unsafe { libc::close(fuse_fd) };
+            // A mount nobody could remove is the exit cang's own teardown
+            // repeats as a lazy detach; on the relay's own error the reason it
+            // stopped is still the thing to report.
+            if outcome.is_ok() {
                 std::process::exit(1);
             }
         }
-    } else if outcome.fuse_closed {
-        report(&args.state_file, "closed");
-        eprintln!(
-            "relay-pump: /dev/fuse closed after {} requests (the mount was removed elsewhere)",
-            outcome.requests
-        );
     }
     if fuse_fd >= 0 {
         let _ = unsafe { libc::close(fuse_fd) };
     }
-    Ok(())
+    outcome.map(|_| ())
 }
 
 /// Whether the pump's progress lines were asked for: `CANG_RELAY_PUMP_DEBUG`

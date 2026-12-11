@@ -352,7 +352,16 @@ What it promises, and what it does not:
 - while the guest is gone, requests are answered `-EIO` rather than hanging.
   That is the pump noticing the guest stopped serving - the guest exit path, not
   a fault - and it names the transition only in its debug output
-  (`--log-level debug`, or `CANG_RELAY_PUMP_DEBUG=1`; `docs/diagnostics.md`).
+  (`--log-level debug`, or `CANG_RELAY_PUMP_DEBUG=1`; `docs/diagnostics.md`);
+- the two sides of the mount are independent. The guest's `/workspace` is its own
+  btrfs mount inside the VM; the host's directory is a FUSE mount the pump serves
+  in a host process. A pump that is killed outright (a `kill -9`, the OOM killer)
+  is the one state with no graceful answer: the mount stays with its connection
+  gone, so every access answers `Transport endpoint is not connected` and cang
+  says so on one line when it happens. Nothing can be served again for that
+  launch - the mount cannot be revived, and the guest's relay goes with its
+  transport - so the way back is `fusermount3 -u -z <dir>` and a new launch. The
+  tree itself is on the image (or on the host), never only in the view.
 
 The mount does not arbitrate a concurrent host write and guest write to one
 file: it is for a launch whose tree the host reads, not one it writes at the same
@@ -494,6 +503,21 @@ serve` of the same directory is refused the same way. Cang never stops the
 server for you: turning "start a build" into "kill the session someone is
 editing in" is not a decision it makes. Two `--workspace-disk` launches still
 share one image between them, as they always did.
+
+**A host view that dies.** The mount has two independent halves: the guest's
+`/workspace` is a btrfs mount inside the VM, and the host's directory is a FUSE
+mount served by the pump on the host. Losing the host's view costs the guest
+nothing - the guest relay only exports the tree - but it is not repairable in
+place: the pump is the backend of one virtio-console device, libkrun dials that
+backend once when the VM is built, and the guest relay exits with its transport.
+So a pump that dies leaves a mount whose every access answers `Transport endpoint
+is not connected` until it is cleared, and the server cannot grow a new one. The
+pump unmounts when it exits now, and a pump that stops after reporting its mount
+is reported on one line, which also stops the server: a VM whose tree nobody can
+see is not a server. To recover by hand, `fusermount3 -u -z <dir>` (a shell trapped
+in the old mount must `cd` out by an absolute path, because `cd ..` does not
+escape it), then `cang workspace stop PATH` and `cang workspace serve PATH`.
+Nothing in the image is lost: the tree lives on the btrfs image, not in the VM.
 
 **Ordering, enforced.** On `^C`/`SIGTERM`/`SIGHUP` the guest is first asked to
 flush `/workspace` to its disk (`sync -f /workspace` in the guest, over the exec
