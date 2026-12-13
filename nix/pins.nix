@@ -320,19 +320,19 @@ in
     # release payloads. Each system entry carries the release's two assets: the
     # `cang` ELF and `relayPumpAsset`/`relayPumpHash`, the workspace relay's host
     # half (`cang-relay-pump-*`). The updater pins them together or not at all.
-    tag = "v0.30.4";
+    tag = "v0.30.5";
     systems = {
       x86_64-linux = {
-        asset = "cang-v0.30.4-x86_64-unknown-linux-gnu";
+        asset = "cang-v0.30.5-x86_64-unknown-linux-gnu";
         # The bytes CI published for the source this pin sits on: `just release
         # <version>` reads the hash from the main push's own release run, whose
         # alpha asset is the same file the tag publishes. Never pin a locally
         # normalized asset - which patchelf normalized it decides the byte
         # stream, and v0.15.1 shipped a pin for the wrong one. See the cang
         # release scheme in docs/maintenance.md.
-        hash = "sha256-ZZF5MLwLAjzrPtJUivXXyJcdUpbc97KLBZ83SgK4jAM=";
-        relayPumpAsset = "cang-relay-pump-v0.30.4-x86_64-unknown-linux-gnu";
-        relayPumpHash = "sha256-v+mZ9jqNGnphk02gmRsHw6EketjvNr87f++iPNDJ4+A=";
+        hash = "sha256-kl/SzxpEondHAj5tK9o6jKtkffiDLhAgo6iA+1yEGZU=";
+        relayPumpAsset = "cang-relay-pump-v0.30.5-x86_64-unknown-linux-gnu";
+        relayPumpHash = "sha256-NFbUh0kJrQaz9WnBCfEeOaGYUKtH5Gj/0TeEiMv92ko=";
       };
     };
   };
