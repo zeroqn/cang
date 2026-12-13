@@ -26,15 +26,15 @@ in
   piAotRelease = {
     owner = "zeroqn";
     repo = "pi";
-    tag = "pi-v1.8.0";
-    version = "1.8.0";
+    tag = "pi-v1.10.0";
+    version = "1.10.0";
     bunVersion = "1.4.6";
     bunRevision = "1.4.6-canary.1+f5e8f6286";
     systems = {
       x86_64-linux = {
         piAot = {
-          asset = "pi-aot-1.8.0-x86_64-linux.tar.gz";
-          hash = "sha256-4QZkkvQemVixCOjSvj3IHhmpG52YRkZw+7GvvA/odto=";
+          asset = "pi-aot-1.10.0-x86_64-linux.tar.gz";
+          hash = "sha256-g9/Yyj3CXA7fqYDOq0gAHOOA5Yh85IXx+SDpUytSHL8=";
         };
         bunAot = {
           asset = "bun-aot-canary-20261208-x86_64-linux.zip";
