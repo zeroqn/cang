@@ -26,7 +26,7 @@ in
   piAotRelease = {
     owner = "zeroqn";
     repo = "pi";
-    tag = "pi-v1.10.0";
+    tag = "pi-v1.10.0-r1";
     version = "1.10.0";
     bunVersion = "1.4.6";
     bunRevision = "1.4.6-canary.1+f5e8f6286";
@@ -34,7 +34,7 @@ in
       x86_64-linux = {
         piAot = {
           asset = "pi-aot-1.10.0-x86_64-linux.tar.gz";
-          hash = "sha256-g9/Yyj3CXA7fqYDOq0gAHOOA5Yh85IXx+SDpUytSHL8=";
+          hash = "sha256-EGskZN82ehfCjsK1nJIEANamBq/my4c/7c8ekBrPVqw=";
         };
         bunAot = {
           asset = "bun-aot-canary-20261208-x86_64-linux.zip";
