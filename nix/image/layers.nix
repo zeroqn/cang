@@ -509,6 +509,7 @@ let
     pkgs.jq
     pkgs.less
     pkgs.lsof
+    pkgs.ncdu
     pkgs.nix
     nixStoreDbCheck
     nixStoreRepair
