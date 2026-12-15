@@ -111,7 +111,7 @@ are per-system assets of one `pi-v<version>` release of
 `tui/nix/manifest.nix`, so cang takes them as one pinned pair
 (`piAotRelease` in `nix/pins.nix`) rather than building pi from source. The pin
 lists exactly the systems that manifest lists - x86_64-linux alone for
-`pi-v1.10.0-r1`, which publishes no aarch64 asset - and a system without an entry
+`pi-v1.10.0-r2`, which publishes no aarch64 asset - and a system without an entry
 makes `pi`/`bun` refuse to build instead of pairing artifacts the release does
 not ship:
 
@@ -888,7 +888,7 @@ takes the per-system entries of that repository's `tui/nix/manifest-tui.nix` and
 checks each download against the manifest's hash and the digest GitHub reports:
 
 ```bash
-nix develop --command ./scripts/update-pi-tui.sh --tag tui-v0.1.0
+nix develop --command ./scripts/update-pi-tui.sh --tag tui-v0.1.1
 ```
 
 The client's wrapper names the pinned host (`PI_TUI_HOST`), so a client bump does
