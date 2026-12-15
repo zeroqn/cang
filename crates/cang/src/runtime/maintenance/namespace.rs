@@ -8,11 +8,12 @@
 //! subordinate ID ranges mapped too, because the rootfs snapshot the guest boots from
 //! is owned by IDs from those ranges.
 //!
-//! Two things are wrapped: the VM step, and the workspace disk's mutating
+//! Two things are wrapped: the VM step, and the workspace disk's host-side
 //! operations (`persistent_disks::workspace`, which re-execs
 //! `internal workspace-disk-op`), because the directory a workspace image lives in
 //! has to be owned by the id this namespace maps - otherwise the image is as
-//! deletable as any file in the caller's home.
+//! deletable as any file in the caller's home. Validation is wrapped for the same
+//! id map: outside the namespace a cang-owned directory reads as a subordinate id.
 //!
 //! The rootfs materialization in front of a VM is *not* wrapped: it is a rootless
 //! Buildah snapshot, which sets up a namespace of its own and cannot run inside

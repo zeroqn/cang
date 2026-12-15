@@ -11,10 +11,7 @@
 use anyhow::{Context, Result};
 
 use crate::cli::{DiskMaintenanceOptions, NixCommand, NixGcOptions};
-use crate::runtime::launch::components::persistent_disks::{
-    raw_btrfs::HostRawImageCommandRunner,
-    workspace::{self, WorkspaceDisk},
-};
+use crate::runtime::launch::components::persistent_disks::workspace::{self, WorkspaceDisk};
 
 use super::disk_resize::{self, HostMaintenanceVmRunner, MaintenanceVmRunner};
 
@@ -49,7 +46,7 @@ fn collect(
         layout.root_dir(),
         &crate::runtime::session::task_control::ProcfsInspector,
     )?;
-    let target = collect_target(&options, &layout)?;
+    let target = collect_target(&options)?;
 
     disk_resize::run_maintenance_guest(
         TASK_PREFIX,
@@ -103,9 +100,13 @@ impl CollectTarget {
 ///
 /// A workspace image is *validated*, never created or grown: `gc` on a path with no
 /// image is a typo, and mkfs-ing it would be the worst possible response.
-fn collect_target(
+fn collect_target(options: &NixGcOptions) -> Result<CollectTarget> {
+    collect_target_with(options, workspace::validate_existing)
+}
+
+fn collect_target_with(
     options: &NixGcOptions,
-    _layout: &crate::state::StateLayout,
+    validate: impl FnOnce(&std::path::Path) -> Result<WorkspaceDisk>,
 ) -> Result<CollectTarget> {
     let Some(path) = options.workspace_disk.as_deref() else {
         anyhow::bail!(
@@ -119,8 +120,7 @@ fn collect_target(
             .context("failed to resolve the current directory for --workspace-disk")?
             .join(path)
     };
-    let disk: WorkspaceDisk =
-        workspace::validate_existing_with_runner(&path, &HostRawImageCommandRunner)?;
+    let disk: WorkspaceDisk = validate(&path)?;
     Ok(CollectTarget {
         path: disk.path.clone(),
         attachment: workspace::attachment(&disk),
@@ -261,9 +261,7 @@ mod tests {
     /// flag instead of looking for a disk that no launch creates.
     #[test]
     fn a_run_without_a_workspace_disk_refuses_by_name() {
-        let layout = disk_resize::current_state_layout().expect("state layout");
-
-        let err = collect_target(&options(false, false), &layout).expect_err("must refuse");
+        let err = collect_target(&options(false, false)).expect_err("must refuse");
 
         assert!(
             format!("{err:#}").contains("cang nix gc needs --workspace-disk PATH"),
@@ -305,14 +303,46 @@ mod tests {
             ..options(false, true)
         };
 
-        let layout = disk_resize::current_state_layout().expect("state layout");
-        let err = collect_target(&options, &layout).expect_err("a missing image must be refused");
+        let err = collect_target_with(&options, |path| {
+            cang_workspace_disk::workspace::validate_existing_with_runner(
+                path,
+                &crate::runtime::launch::components::persistent_disks::raw_btrfs::HostRawImageCommandRunner,
+            )
+        })
+        .expect_err("a missing image must be refused");
 
         assert!(
             format!("{err:#}").contains("cang nix gc does not create one"),
             "{err:#}"
         );
         assert!(!path.exists(), "gc must not create the image");
+    }
+
+    /// gc attaches the image inside the directory the launch named, never the
+    /// directory itself.
+    #[test]
+    fn gc_attaches_the_image_inside_the_named_directory() {
+        let options = NixGcOptions {
+            workspace_disk: Some(std::path::PathBuf::from("/data/work")),
+            ..options(false, true)
+        };
+        let target = collect_target_with(&options, |path| {
+            Ok(WorkspaceDisk {
+                unit: path.to_path_buf(),
+                path: cang_workspace_disk::workspace::image_path(path),
+                size_bytes: 1024,
+                status: workspace::WorkspaceDiskStatus::Reused,
+                backing: workspace::Backing::Image,
+            })
+        })
+        .expect("validated target");
+
+        assert_eq!(
+            target.path,
+            std::path::Path::new("/data/work/workspace.raw")
+        );
+        assert_eq!(target.attachment.path, target.path);
+        assert_eq!(target.attachment.id, workspace::ID);
     }
 
     #[test]

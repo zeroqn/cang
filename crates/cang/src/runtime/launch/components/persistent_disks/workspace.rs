@@ -16,15 +16,15 @@
 //! * the host implementation of the command seam (`mkfs.btrfs`, `blkid`), which is
 //!   `persistent_disks::raw_btrfs`'s half.
 //!
-//! The child is `<cang> internal workspace-disk-op <prepare|grow> ...`, the same
-//! `internal` pattern the maintenance VM uses; it prints one result line the parent
-//! parses, so neither side depends on the other being able to `stat` the image.
+//! The child is `<cang> internal workspace-disk-op <prepare|grow|validate> ...`, the
+//! same `internal` pattern the maintenance VM uses; it prints one result line the
+//! parent parses, so neither side depends on the other being able to `stat` the
+//! image.
 
 pub(crate) use cang_workspace_disk::workspace::{
     AUTO_GROW_FREE_PERCENT, AUTO_GROW_HOST_HEADROOM_FACTOR, AutoGrowDecision, Backing, ID, LABEL,
     WorkspaceDisk, WorkspaceDiskStatus, WorkspaceRequest, block_device_size_for_cli,
     canonical_disk_path, env_pairs, grow_existing_at_least_with_runner, plan_auto_grow, size_for,
-    validate_existing_with_runner,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -43,6 +43,7 @@ use super::raw_btrfs::HostRawImageCommandRunner;
 pub(crate) const INTERNAL_ARG: &str = "workspace-disk-op";
 const OP_PREPARE: &str = "prepare";
 const OP_GROW: &str = "grow";
+const OP_VALIDATE: &str = "validate";
 /// What the child prints for the parent to read back: one line, last wins.
 const RESULT_PREFIX: &str = "workspace-disk ";
 
@@ -93,6 +94,21 @@ pub(crate) fn grow(path: &Path, target_size_bytes: u64) -> Result<WorkspaceDisk>
             path.as_os_str().to_owned(),
             target_size_bytes.to_string().into(),
         ],
+    )
+}
+
+/// Validate an existing workspace disk, in the namespace that owns it.
+pub(crate) fn validate_existing(path: &Path) -> Result<WorkspaceDisk> {
+    if is_block_device(path) {
+        return cang_workspace_disk::workspace::validate_existing_with_runner(
+            path,
+            &HostRawImageCommandRunner,
+        );
+    }
+    run_op(
+        path,
+        "validate",
+        vec![OP_VALIDATE.into(), path.as_os_str().to_owned()],
     )
 }
 
@@ -365,8 +381,8 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
         .next()
         .ok_or_else(|| {
             anyhow!(
-                "expected internal {INTERNAL_ARG} <{OP_PREPARE}|{OP_GROW}> <path> [size-bytes] \
-                 [--format], got 0 argument(s)"
+                "expected internal {INTERNAL_ARG} <{OP_PREPARE}|{OP_GROW}|{OP_VALIDATE}> \
+                 <path> [size-bytes] [--format], got 0 argument(s)"
             )
         })?
         .to_string_lossy()
@@ -415,8 +431,24 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
                 .context("the workspace disk grow target is not a size in bytes")?;
             grow_existing_at_least_with_runner(&path, target, &HostRawImageCommandRunner)?
         }
+        OP_VALIDATE => {
+            if !rest.is_empty() {
+                bail!(
+                    "expected internal {INTERNAL_ARG} {OP_VALIDATE} <path>, got {} argument(s) \
+                     after the path",
+                    rest.len()
+                );
+            }
+            cang_workspace_disk::workspace::validate_existing_with_runner(
+                &path,
+                &HostRawImageCommandRunner,
+            )?
+        }
         other => {
-            bail!("unknown {INTERNAL_ARG} operation '{other}'; expected {OP_PREPARE} or {OP_GROW}")
+            bail!(
+                "unknown {INTERNAL_ARG} operation '{other}'; expected {OP_PREPARE}, {OP_GROW} or \
+                 {OP_VALIDATE}"
+            )
         }
     };
 
@@ -512,6 +544,11 @@ mod tests {
         // prepends to what is asserted here.
         let args = op_args(vec![OP_PREPARE.into(), "/data/work".into()]);
         assert_eq!(args, ["internal", INTERNAL_ARG, OP_PREPARE, "/data/work"]);
+        let validate = op_args(vec![OP_VALIDATE.into(), "/data/work".into()]);
+        assert_eq!(
+            validate,
+            ["internal", INTERNAL_ARG, OP_VALIDATE, "/data/work"]
+        );
     }
 
     #[test]
