@@ -422,8 +422,7 @@ mod tests {
     use super::*;
     use crate::logging::LogLevel;
     use crate::runtime::launch::config::{
-        BindMount, CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DIRGE_CONFIG_TAG,
-        DIRGE_CONFIG_TARGET, DIRGE_DATA_TAG, DIRGE_DATA_TARGET, DIRGE_HOME_TAG, DIRGE_HOME_TARGET,
+        BindMount, CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET,
         GuestInitOverrideMount, LaunchSpec, NetworkMode, PI_TAG, PI_TARGET, WORKSPACE_TAG,
         WORKSPACE_TARGET,
     };
@@ -523,17 +522,6 @@ mod tests {
                 CORTEXKIT_TAG,
                 CORTEXKIT_TARGET,
             ),
-            BindMount::directory(
-                root.join("home/.config/dirge"),
-                DIRGE_CONFIG_TAG,
-                DIRGE_CONFIG_TARGET,
-            ),
-            BindMount::directory(
-                root.join("home/.local/share/dirge"),
-                DIRGE_DATA_TAG,
-                DIRGE_DATA_TARGET,
-            ),
-            BindMount::directory(root.join("home/.dirge"), DIRGE_HOME_TAG, DIRGE_HOME_TARGET),
             BindMount::directory(root.join("state/cargo"), CARGO_TAG, CARGO_TARGET),
         ]
     }
@@ -598,9 +586,6 @@ mod tests {
             "workspace-src",
             "home/.pi",
             "home/.local/share/cortexkit",
-            "home/.config/dirge",
-            "home/.local/share/dirge",
-            "home/.dirge",
             "state/cargo",
         ] {
             fs::create_dir_all(dir.path().join(path)).expect("source dir");
@@ -637,7 +622,7 @@ mod tests {
                 root.join("home/dev/.pi").display().to_string()
             )
         );
-        assert_eq!(calls[16], Call::RuntimeEtc(root.display().to_string()));
+        assert_eq!(calls[10], Call::RuntimeEtc(root.display().to_string()));
     }
 
     #[test]
@@ -648,9 +633,6 @@ mod tests {
             "workspace-src",
             "home/.pi",
             "home/.local/share/cortexkit",
-            "home/.config/dirge",
-            "home/.local/share/dirge",
-            "home/.dirge",
             "state/cargo",
         ] {
             fs::create_dir_all(dir.path().join(path)).expect("source dir");
@@ -678,7 +660,7 @@ mod tests {
         let calls = commands.calls.borrow();
         let root = state.join(PREPARED_ROOT_DIR);
         assert_eq!(
-            calls[16],
+            calls[10],
             Call::CreateFile(
                 root.join("nix/store/hash-cang/bin/cang-guest-init")
                     .display()
@@ -686,7 +668,7 @@ mod tests {
             )
         );
         assert_eq!(
-            calls[17],
+            calls[11],
             Call::Bind(
                 override_path.display().to_string(),
                 root.join("nix/store/hash-cang/bin/cang-guest-init")
@@ -695,14 +677,14 @@ mod tests {
             )
         );
         assert_eq!(
-            calls[18],
+            calls[12],
             Call::ReadOnly(
                 root.join("nix/store/hash-cang/bin/cang-guest-init")
                     .display()
                     .to_string()
             )
         );
-        assert_eq!(calls[19], Call::RuntimeEtc(root.display().to_string()));
+        assert_eq!(calls[13], Call::RuntimeEtc(root.display().to_string()));
     }
 
     /// A mount whose target is inside the rendezvous share is grafted at the share's
@@ -718,9 +700,6 @@ mod tests {
             "workspace-src",
             "home/.pi",
             "home/.local/share/cortexkit",
-            "home/.config/dirge",
-            "home/.local/share/dirge",
-            "home/.dirge",
             "state/cargo",
             "state/nix-overlay",
         ] {
@@ -789,9 +768,6 @@ mod tests {
             "workspace-src",
             "home/.pi",
             "home/.local/share/cortexkit",
-            "home/.config/dirge",
-            "home/.local/share/dirge",
-            "home/.dirge",
             "state/cargo",
             "host-read-only-dir",
         ] {

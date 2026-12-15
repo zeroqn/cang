@@ -1,8 +1,7 @@
 use crate::logging::LogLevel;
 use crate::runtime::launch::config::{
-    BindMount, CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DIRGE_CONFIG_TAG,
-    DIRGE_CONFIG_TARGET, DIRGE_DATA_TAG, DIRGE_DATA_TARGET, DIRGE_HOME_TAG, DIRGE_HOME_TARGET,
-    DiskAttachment, LaunchConfig, LaunchSpec, ManagedSessionConfig, NetworkMode, PI_TAG, PI_TARGET,
+    BindMount, CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DiskAttachment,
+    LaunchConfig, LaunchSpec, ManagedSessionConfig, NetworkMode, PI_TAG, PI_TARGET,
     PulseBridgeConfig, ROOT_IMAGE_DISK_ID, WORKSPACE_DISK_ID, WORKSPACE_TAG, WORKSPACE_TARGET,
     WaypipeConfig,
 };
@@ -716,17 +715,6 @@ fn test_mounts() -> Vec<BindMount> {
             CORTEXKIT_TAG,
             CORTEXKIT_TARGET,
         ),
-        BindMount::directory(
-            "/home/host/.config/dirge",
-            DIRGE_CONFIG_TAG,
-            DIRGE_CONFIG_TARGET,
-        ),
-        BindMount::directory(
-            "/home/host/.local/share/dirge",
-            DIRGE_DATA_TAG,
-            DIRGE_DATA_TARGET,
-        ),
-        BindMount::directory("/home/host/.dirge", DIRGE_HOME_TAG, DIRGE_HOME_TARGET),
         BindMount::directory("/state/project/cargo", CARGO_TAG, CARGO_TARGET),
     ]
 }

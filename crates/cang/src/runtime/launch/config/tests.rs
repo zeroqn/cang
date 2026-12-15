@@ -16,17 +16,6 @@ fn test_mounts() -> Vec<BindMount> {
             CORTEXKIT_TAG,
             CORTEXKIT_TARGET,
         ),
-        BindMount::directory(
-            "/home/host/.config/dirge",
-            DIRGE_CONFIG_TAG,
-            DIRGE_CONFIG_TARGET,
-        ),
-        BindMount::directory(
-            "/home/host/.local/share/dirge",
-            DIRGE_DATA_TAG,
-            DIRGE_DATA_TARGET,
-        ),
-        BindMount::directory("/home/host/.dirge", DIRGE_HOME_TAG, DIRGE_HOME_TARGET),
         BindMount::directory("/state/project/cargo", CARGO_TAG, CARGO_TARGET),
     ]
 }
@@ -96,7 +85,7 @@ fn launch_config_defaults_to_guest_init_enter_fish_shell() {
     assert_eq!(config.mounts[0].source, Path::new("/workspace-src"));
     assert_eq!(config.mounts[0].tag, "cang-workspace");
     assert_eq!(config.mounts[0].target, "/workspace");
-    assert_eq!(config.mounts.len(), 7);
+    assert_eq!(config.mounts.len(), 4);
     assert_eq!(config.ram_mib, 4096);
     assert_eq!(config.vcpus, 2);
     assert_eq!(config.log_level, LogLevel::Debug);

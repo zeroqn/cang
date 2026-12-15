@@ -12,7 +12,6 @@ use crate::state::StateLayout;
 
 mod cargo;
 mod cortexkit;
-mod dirge;
 mod pi;
 mod workspace;
 mod zvec_grep;
@@ -36,7 +35,6 @@ pub(crate) fn prepare_dev_mounts(
         zvec_grep::prepare(home_dir)?,
         cortexkit::prepare(home_dir)?,
     ]);
-    mounts.extend(dirge::prepare(home_dir)?);
     // Even a workspace-disk launch keeps this mount: at boot it is the registry
     // the guest seeds the tree's cargo home from, and only then does the guest
     // bind the tree's own `cargo/` over it.
@@ -60,9 +58,8 @@ mod tests {
 
     use super::*;
     use crate::runtime::launch::config::{
-        CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DIRGE_CONFIG_TAG,
-        DIRGE_CONFIG_TARGET, DIRGE_DATA_TAG, DIRGE_DATA_TARGET, DIRGE_HOME_TAG, DIRGE_HOME_TARGET,
-        PI_TAG, PI_TARGET, WORKSPACE_TAG, WORKSPACE_TARGET, ZVEC_GREP_TAG, ZVEC_GREP_TARGET,
+        CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, PI_TAG, PI_TARGET, WORKSPACE_TAG,
+        WORKSPACE_TARGET, ZVEC_GREP_TAG, ZVEC_GREP_TARGET,
     };
     use crate::state;
 
@@ -83,7 +80,7 @@ mod tests {
         let mounts = prepare_dev_mounts(&workspace, &home, &state_layout, true)
             .expect("mounts should prepare");
 
-        assert_eq!(mounts.len(), 8);
+        assert_eq!(mounts.len(), 5);
         assert_mount(&mounts[0], &workspace, WORKSPACE_TAG, WORKSPACE_TARGET);
         assert_mount(&mounts[1], &home.join(".pi"), PI_TAG, PI_TARGET);
         assert_mount(
@@ -100,24 +97,6 @@ mod tests {
         );
         assert_mount(
             &mounts[4],
-            &home.join(".config/dirge"),
-            DIRGE_CONFIG_TAG,
-            DIRGE_CONFIG_TARGET,
-        );
-        assert_mount(
-            &mounts[5],
-            &home.join(".local/share/dirge"),
-            DIRGE_DATA_TAG,
-            DIRGE_DATA_TARGET,
-        );
-        assert_mount(
-            &mounts[6],
-            &home.join(".dirge"),
-            DIRGE_HOME_TAG,
-            DIRGE_HOME_TARGET,
-        );
-        assert_mount(
-            &mounts[7],
             &state_layout.root_dir().join("cargo"),
             CARGO_TAG,
             CARGO_TARGET,
@@ -125,9 +104,6 @@ mod tests {
         assert!(home.join(".pi").is_dir());
         assert!(home.join(".zvec-grep").is_dir());
         assert!(home.join(".local/share/cortexkit").is_dir());
-        assert!(home.join(".config/dirge").is_dir());
-        assert!(home.join(".local/share/dirge").is_dir());
-        assert!(home.join(".dirge").is_dir());
         assert!(state_layout.root_dir().join("cargo").is_dir());
     }
 

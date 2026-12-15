@@ -1006,7 +1006,7 @@ mod tests {
                 .find(|mount| mount.target == target)
                 .expect("mount should exist")
         };
-        assert_eq!(plan.bind_mounts.len(), 8);
+        assert_eq!(plan.bind_mounts.len(), 5);
         assert_eq!(mount("/workspace").source, workspace);
         assert_eq!(mount("/home/dev/.pi").source, home.join(".pi"));
         assert_eq!(
@@ -1018,24 +1018,15 @@ mod tests {
             home.join(".local/share/cortexkit")
         );
         assert_eq!(
-            mount("/home/dev/.config/dirge").source,
-            home.join(".config/dirge")
-        );
-        assert_eq!(
-            mount("/home/dev/.local/share/dirge").source,
-            home.join(".local/share/dirge")
-        );
-        assert_eq!(mount("/home/dev/.dirge").source, home.join(".dirge"));
-        assert_eq!(
             mount("/home/dev/.cargo").source,
             plan.state_layout.root_dir().join("cargo")
         );
         assert!(home.join(".pi").is_dir());
         assert!(home.join(".zvec-grep").is_dir());
         assert!(home.join(".local/share/cortexkit").is_dir());
-        assert!(home.join(".config/dirge").is_dir());
-        assert!(home.join(".local/share/dirge").is_dir());
-        assert!(home.join(".dirge").is_dir());
+        assert!(!home.join(".config/dirge").exists());
+        assert!(!home.join(".local/share/dirge").exists());
+        assert!(!home.join(".dirge").exists());
         assert!(plan.state_layout.root_dir().join("cargo").is_dir());
         assert!(!plan.state_layout.root_dir().join("containers").exists());
         assert!(
@@ -1384,7 +1375,7 @@ mod tests {
             .find(|mount| mount.target == "/guest/dir")
             .expect("dir volume mount");
         assert_eq!(dir_mount.source, source_dir);
-        assert_eq!(dir_mount.tag, "cang-user-volume-8");
+        assert_eq!(dir_mount.tag, "cang-user-volume-5");
         assert_eq!(dir_mount.source_kind, BindMountSourceKind::Directory);
         assert!(!dir_mount.read_only);
 
@@ -1394,7 +1385,7 @@ mod tests {
             .find(|mount| mount.target == "/guest/file")
             .expect("file volume mount");
         assert_eq!(file_mount.source, source_file);
-        assert_eq!(file_mount.tag, "cang-user-volume-9");
+        assert_eq!(file_mount.tag, "cang-user-volume-6");
         assert_eq!(file_mount.source_kind, BindMountSourceKind::File);
         assert!(file_mount.read_only);
     }
@@ -1416,14 +1407,8 @@ mod tests {
             "/workspace",
             "/workspace/",
             "/workspace/.",
-            "/home/dev/.config/dirge",
-            "/home/dev/.config/dirge/./",
-            "/home/dev/.local/share/dirge",
-            "/home/dev/.local/share/dirge/./",
             "/home/dev/.local/share/cortexkit",
             "/home/dev/.local/share/cortexkit/./",
-            "/home/dev/.dirge",
-            "/home/dev/.dirge/./",
         ] {
             let mut options = runtime_options();
             options.volumes = vec![VolumeSpec {
