@@ -31,6 +31,7 @@ const SYSTEMS_NIX: &str = include_str!("../../../nix/lib/systems.nix");
 const CLANG_WILD_WRAPPER_NIX: &str = include_str!("../../../nix/lib/clang-wild-wrapper.nix");
 const FLAKE_LOCK: &str = include_str!("../../../flake.lock");
 const CANG_PREBUILT_NIX: &str = include_str!("../../../nix/pkgs/cang-prebuilt.nix");
+const NIXOS_MODULE_NIX: &str = include_str!("../../../nix/nixos-module.nix");
 const SERVICE_DISCOVERY_MD: &str = include_str!("../../../docs/service-discovery.md");
 const NETWORKING_MD: &str = include_str!("../../../docs/networking.md");
 const DIAGNOSTICS_MD: &str = include_str!("../../../docs/diagnostics.md");
@@ -148,6 +149,24 @@ fn flake_exposes_container_lib_seccomp_policy_package() {
         "containerLibPolicySeccompJson",
     ] {
         assert!(FLAKE_NIX.contains(required), "missing {required}");
+    }
+}
+
+#[test]
+fn flake_exposes_nixos_module_for_fuse_helper() {
+    assert!(
+        FLAKE_NIX.contains("nixosModules.default = import ./nix/nixos-module.nix;"),
+        "flake.nix should expose the NixOS module"
+    );
+    assert!(
+        NIXOS_MODULE_NIX.contains("programs.fuse.enable = true;"),
+        "the NixOS module should enable programs.fuse for fusermount3"
+    );
+    for required in ["cang.nixosModules.default", "programs.fuse.enable = true"] {
+        assert!(
+            README_ROOT.contains(required),
+            "README.md missing {required}"
+        );
     }
 }
 

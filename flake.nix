@@ -124,6 +124,12 @@
         virglrenderer = virglrendererCang prev;
       };
 
+      # NixOS 26.11 made `programs.fuse` opt-in, and that module is what creates
+      # the setuid `/run/wrappers/bin/fusermount3` the workspace reverse share
+      # mounts through. A package cannot carry a setuid wrapper, so downstream
+      # NixOS hosts import this module with the cang package.
+      nixosModules.default = import ./nix/nixos-module.nix;
+
       packages = systems.forAllSystems (
         {
           pkgs,

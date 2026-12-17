@@ -79,12 +79,12 @@ in
     owner = "zeroqn";
     repo = "cang";
     tag = "alpha";
-    version = "26.1.8";
-    revision = "mesa-26.1.8";
+    version = "26.3.2";
+    revision = "mesa-26.3.2";
     systems = {
       x86_64-linux = {
-        asset = "mesa-26.1.8-x86_64-linux.tar.gz";
-        hash = "sha256-e/r1gokyHX4elEz01yINKwpnt6Ua4QzlfDteBSpPf+E=";
+        asset = "mesa-26.3.2-x86_64-linux.tar.gz";
+        hash = "sha256-Hu3Hs5EJxqFLmWtF5O+iIBuj3vKPG8S9l/kx3e1fzfk=";
       };
     };
   };
@@ -129,12 +129,7 @@ in
     # Until then `nix/lib/virglrenderer-cang.nix` falls back to the source build -
     # and its `prebuiltIsCurrent` guard refuses a stale asset even if one is
     # listed.
-    systems = {
-      x86_64-linux = {
-        asset = "virglrenderer-1.3.0-50282235-pde664d85-x86_64-linux.tar.gz";
-        hash = "sha256-CPzNozp9ObYI2X/NYaExNCHL4XuFy844wwF1Bu/fIbo=";
-      };
-    };
+    systems = { };
   };
 
   # The prebuilt waypipe the guest image ships. It is zeroqn/headless's published

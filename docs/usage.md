@@ -272,6 +272,10 @@ cd /tmp/serve-here
 ./result/bin/cang work                # the disk inside the launch directory
 ```
 
+The mount uses the host's setuid `fusermount3` helper. On NixOS 26.11 and later,
+enable `programs.fuse.enable = true` or import `cang.nixosModules.default`; a
+cang package dependency cannot install the setuid wrapper.
+
 Both spellings mount the same tree at the same place. The second hides `work`'s
 own pathname - the directory and the image in it - for as long as the launch
 lives, and cang can carry that because the VM has the image open before the mount

@@ -38,11 +38,7 @@ let
     zstd
     elfutils
     lm_sensors
-    # The pinned prebuilt Mesa 26.1.8 links `libdisplay-info.so.3`; stable
-    # nixpkgs 26.11 ships 0.4.0 (`libdisplay-info.so.4`). Keep both so a
-    # refreshed prebuilt built against either soname resolves.
     libdisplay-info
-    libdisplay-info_0_3
     libpng
     libunwind
     libva-minimal

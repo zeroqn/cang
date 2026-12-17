@@ -67,7 +67,10 @@ rootless Podman tooling for development.
   `.#cang` helper dir. It is a cang binary, so a release publishes it as its own
   neutral asset (`cang-relay-pump-<arch>-unknown-linux-gnu`) and
   `.#cang-prebuilt` fetches it next to the `cang` ELF instead of compiling it
-  from this tree.
+  from this tree. The mount also needs the setuid `fusermount3` helper. On NixOS
+  26.11 and later `programs.fuse` is opt-in, so enable
+  `programs.fuse.enable = true` or import `cang.nixosModules.default`; a store
+  package dependency cannot provide the setuid wrapper.
 - Optional `cang --pulse=tcp:IP:PORT` audio requires a host Pulse-compatible
   TCP listener, typically provided by `pipewire-pulse`. Cang exports the
   endpoint to guest PulseAudio-compatible clients but does not configure or
@@ -892,6 +895,7 @@ are documented in [docs/maintenance.md](docs/maintenance.md).
     nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
+        cang.nixosModules.default
         ({ pkgs, ... }: {
           environment.systemPackages = [
             cang.packages.${pkgs.system}.cang-prebuilt
@@ -902,6 +906,11 @@ are documented in [docs/maintenance.md](docs/maintenance.md).
   };
 }
 ```
+
+`cang.nixosModules.default` enables `programs.fuse`, which installs the setuid
+`/run/wrappers/bin/fusermount3` helper that NixOS 26.11 no longer enables by
+default. A package dependency cannot replace it: Nix store binaries cannot be
+setuid.
 
 For a source-build fallback, use:
 
