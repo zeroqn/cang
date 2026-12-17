@@ -709,6 +709,18 @@ nix build .#libkrunfw
 
 #### Released so far
 
+- `v0.31.0` (`ae4a2898`) - GPU support works on Mesa 26.3.2: radeonsi now
+  zeroes `enc->si` so a VCN encoder session cannot follow stale memory after a
+  hardware decode (Mesa issue #16824 / MR !46500), virglrenderer maps the
+  renumbered chroma enum at the wire boundary, and the render server skips a
+  duplicate allocator preload and allows `statfs` for RADV's physical-device
+  initialization. The Mesa 26.3.2 prebuilt is rebuilt with those patches, the
+  virglrenderer prebuilt pin moves to the chroma-patched build, the stable image
+  input moves to nixpkgs 26.11 with the fuse module exposed, and the pinned monty
+  worker switches to static musl. cang asset sha256
+  `9baa7b7cb81efe1b3a80f201752ac016a841f3cb7cf92b0d7057616ca2fe50c1`,
+  relay-pump sha256
+  `c0d0fdaf791e1853e7ee73109a43ac87e7c9e946a68c2facf96f501648f4ce09`.
 - `v0.24.1` (`8c7a912a`) - a hotfix for the host's reverse share into
   `/workspace`: `mkdir` and `ln -s` through the mount answered "Operation not
   permitted" while `touch`, writes into existing files, and the relay crate's
