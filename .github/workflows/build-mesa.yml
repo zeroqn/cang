@@ -100,6 +100,7 @@ jobs:
         env:
           MESA_VERSION: ${{ steps.mesa-version.outputs.mesa_version }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
 
@@ -139,6 +140,13 @@ jobs:
           fi
           if [ -n "${locked_rev}" ] && [ -n "${work_rev}" ] && [ "${locked_rev}" != "${work_rev}" ]; then
             echo "nixpkgs input moved (${locked_rev} -> ${work_rev}); rebuilding for the new libva/Mesa stack"
+            changed=true
+          fi
+          if [ "${EVENT_NAME}" = "push" ]; then
+            # The push path filter above limits this workflow to Mesa build
+            # inputs. A patch-set change keeps the Mesa version but changes the
+            # binary, so every such push has to rebuild and republish.
+            echo "Mesa build inputs changed on push; rebuilding"
             changed=true
           fi
           if [ "${FORCE_REBUILD}" = "true" ]; then

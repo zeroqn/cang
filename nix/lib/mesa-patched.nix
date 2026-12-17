@@ -35,5 +35,10 @@ mesa.overrideAttrs (old: {
     # so a VA client can build a B-frame GOP - the host half is
     # virglrenderer-encode-caps.patch
     ../pkgs/patches/mesa-virgl-encode-caps.patch
+    # host-side: zero the VCN encoder session buffer on allocation; VCN 4
+    # firmware revision 55 follows stale session data left in reused memory
+    # and hangs the video engine after a decode/encode session in one process
+    # (Mesa issue 16824)
+    ../pkgs/patches/mesa-vcn-clear-encoder-session-buffer.patch
   ];
 })

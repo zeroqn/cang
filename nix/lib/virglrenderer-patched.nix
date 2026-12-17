@@ -62,6 +62,7 @@ virglrenderer.overrideAttrs (old: {
 
   patches = [
     ../pkgs/patches/virglrenderer-enum-26.patch
+    ../pkgs/patches/virglrenderer-chroma-enum-263.patch
     ../pkgs/patches/virglrenderer-gbm-layout-linear-modifier.patch
     ../pkgs/patches/virglrenderer-encode-raw-headers.patch
     ../pkgs/patches/virglrenderer-encode-upload-fence.patch

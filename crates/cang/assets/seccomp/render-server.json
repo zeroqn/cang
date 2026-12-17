@@ -103,6 +103,7 @@
       {"syscall": "signalfd4"},
       {"syscall": "socket"},
       {"syscall": "socketpair"},
+      {"syscall": "statfs"},
       {"syscall": "statx"},
       {"syscall": "sysinfo"},
       {"syscall": "tgkill"},

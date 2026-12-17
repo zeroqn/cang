@@ -369,6 +369,8 @@ pub(crate) fn run_render_server_bootstrap(args: Vec<OsString>) -> Result<()> {
     let parent_fd = parse_required_fd_env(RENDER_SERVER_PARENT_FD_ENV)?;
     let ready_fd = parse_optional_fd_env(READY_FD_ENV)?;
     close_render_server_inherited_fds(Some(parent_fd), ready_fd);
+    // Read the host's global preload files before Landlock hides /etc.
+    let mimalloc_lib = render_server_preload()?;
 
     // Landlock is defense in depth here; if the running kernel lacks support we
     // still enforce the seccomp allowlist below.
@@ -382,7 +384,6 @@ pub(crate) fn run_render_server_bootstrap(args: Vec<OsString>) -> Result<()> {
     let policy_path = render_server_policy_path()?;
     let seccomp = compile_enforce_policy(&policy_path)?;
     apply_compiled_enforce_policy(&seccomp)?;
-    let mimalloc_lib = optional_preload_path(RENDER_SERVER_MIMALLOC_LIB_ENV)?;
     exec_render_server(child_fd, mimalloc_lib.as_deref())?;
     Ok(())
 }
@@ -426,6 +427,53 @@ fn close_render_server_inherited_fds(parent_fd: Option<RawFd>, ready_fd: Option<
             libc::close(fd);
         }
     }
+}
+
+/// The host preload files a Nix-linked process reads; `/etc/ld-nix.so.preload`
+/// is NixOS's `environment.memoryAllocator` provider file.
+const HOST_PRELOAD_FILES: [&str; 2] = ["/etc/ld-nix.so.preload", "/etc/ld.so.preload"];
+
+/// Resolve the render-server mimalloc preload, skipping cang's own copy when
+/// the launcher already runs under a host preloaded allocator.
+///
+/// NixOS's `environment.memoryAllocator.provider = "mimalloc"` writes the
+/// allocator path into `/etc/ld-nix.so.preload`, so the bootstrap and render
+/// server both load that library. Adding cang's pinned mimalloc on top loads a
+/// second allocator with the same symbols and the render server segfaults
+/// before it can exec, which surfaces as a broken venus proxy pipe.
+fn render_server_preload() -> Result<Option<PathBuf>> {
+    let configured = optional_preload_path(RENDER_SERVER_MIMALLOC_LIB_ENV)?;
+    if host_allocator_preload_active() {
+        tracing::debug!(
+            configured = ?configured,
+            "host already preloads an allocator; skipping the render-server mimalloc preload"
+        );
+        return Ok(None);
+    }
+    Ok(configured)
+}
+
+fn host_allocator_preload_active() -> bool {
+    if std::env::var_os(LD_PRELOAD_ENV)
+        .is_some_and(|value| preload_text_names_allocator(&value.to_string_lossy()))
+    {
+        return true;
+    }
+    HOST_PRELOAD_FILES.iter().any(|path| {
+        std::fs::read_to_string(path).is_ok_and(|text| preload_text_names_allocator(&text))
+    })
+}
+
+fn preload_text_names_allocator(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || c == ':'))
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let name = entry.rsplit('/').next().unwrap_or(entry);
+            name.contains("malloc") || name.contains("scudo")
+        })
 }
 
 /// `LD_PRELOAD` with `lib` first: the render server gets mimalloc, and any
@@ -632,6 +680,26 @@ mod tests {
     }
 
     #[test]
+    fn preload_text_detects_host_allocator_libraries() {
+        assert!(preload_text_names_allocator(
+            "/nix/store/x-malloc-provider-mimalloc/lib/libmimalloc.so\n"
+        ));
+        assert!(preload_text_names_allocator(
+            "/nix/store/x/libmimalloc.so:/nix/store/y/libother.so"
+        ));
+        assert!(preload_text_names_allocator(
+            "/nix/store/x-libscudo/lib/libscudo.so"
+        ));
+        assert!(preload_text_names_allocator(
+            "/nix/store/x-hardened-malloc/lib/libhardened_malloc.so"
+        ));
+        assert!(!preload_text_names_allocator(
+            "\n# a comment about malloc\n"
+        ));
+        assert!(!preload_text_names_allocator("/nix/store/x/libother.so"));
+    }
+
+    #[test]
     fn disarmed_render_server_guard_leaves_the_runner_alive_on_drop() {
         // A detached managed session returns from run_helper_process while the
         // VM worker (which inherits its own copy of the socketpair) is still
@@ -683,6 +751,8 @@ mod tests {
         // advance ("expired ring alive status"). See
         // docs/wayfinder/guest-vaapi-video/tickets/07-*.
         // Regression guard for the chromium --gpu=drm venus smoke baseline.
+        // Mesa 26.3.2's RADV also calls statfs during physical-device init, so a
+        // policy without it kills the vkr-ring worker with SIGSYS (SIGCORE).
         let policy_path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/seccomp/render-server.json");
         let allowed =
@@ -694,6 +764,7 @@ mod tests {
             "rename",
             "sched_setscheduler",
             "setpriority",
+            "statfs",
         ] {
             assert!(
                 allowed.contains(syscall),

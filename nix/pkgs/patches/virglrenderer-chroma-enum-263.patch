@@ -1,0 +1,62 @@
+Align the guest codec-creation chroma enum with Mesa 26.3.2
+
+Mesa 26.3.2 renumbered enum pipe_video_chroma_format on the guest side to
+NONE=0, 400=1, 420=2, 422=3, 440=4, 444=5. virglrenderer vendors the
+pre-26.3 layout (400=0, 420=1, 422=2, 444=3, 440=4, NONE=5) and
+vrend_video_create_codec takes the wire value as a bare enum, so a 26.3.2
+guest's 4:2:0 codec is read as 4:2:2; the host VA driver then rejects the
+YUV422 RT format and codec creation fails, leaving every coded buffer empty.
+
+Translate the wire value to the vendored enum at the decode boundary.
+
+--- a/src/vrend/vrend_video.c
++++ b/src/vrend/vrend_video.c
+@@ -370,6 +370,21 @@
+     return virgl_video_fill_caps(caps);
+ }
+ 
++static enum pipe_video_chroma_format
++chroma_format_from_wire(uint32_t wire)
++{
++    /* Mesa 26.3.2 guest enum values, mapped onto this tree's vendored enum. */
++    switch (wire) {
++    case 0: return PIPE_VIDEO_CHROMA_FORMAT_NONE;
++    case 1: return PIPE_VIDEO_CHROMA_FORMAT_400;
++    case 2: return PIPE_VIDEO_CHROMA_FORMAT_420;
++    case 3: return PIPE_VIDEO_CHROMA_FORMAT_422;
++    case 4: return PIPE_VIDEO_CHROMA_FORMAT_440;
++    case 5: return PIPE_VIDEO_CHROMA_FORMAT_444;
++    default: return PIPE_VIDEO_CHROMA_FORMAT_NONE;
++    }
++}
++
+ int vrend_video_create_codec(struct vrend_video_context *ctx,
+                              uint32_t handle,
+                              uint32_t profile,
+@@ -383,6 +398,7 @@
+ {
+     struct vrend_video_codec *cdc = get_video_codec(ctx, handle);
+     struct virgl_video_create_codec_args args;
++    enum pipe_video_chroma_format chroma;
+ 
+     if (cdc)
+         return 0;
+@@ -395,7 +411,8 @@
+         entrypoint > PIPE_VIDEO_ENTRYPOINT_ENCODE)
+         return -1;
+ 
+-    if (chroma_format >= PIPE_VIDEO_CHROMA_FORMAT_NONE)
++    chroma = chroma_format_from_wire(chroma_format);
++    if (chroma >= PIPE_VIDEO_CHROMA_FORMAT_NONE)
+         return -1;
+ 
+     if (!width || !height)
+@@ -407,7 +424,7 @@
+ 
+     args.profile = profile;
+     args.entrypoint = entrypoint;
+-    args.chroma_format = chroma_format;
++    args.chroma_format = chroma;
+     args.level = level;
+     args.width = width;
+     args.height = height;

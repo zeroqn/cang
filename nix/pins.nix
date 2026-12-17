@@ -84,7 +84,7 @@ in
     systems = {
       x86_64-linux = {
         asset = "mesa-26.3.2-x86_64-linux.tar.gz";
-        hash = "sha256-Hu3Hs5EJxqFLmWtF5O+iIBuj3vKPG8S9l/kx3e1fzfk=";
+        hash = "sha256-ZLzsLM0ulTwjCqldqPoJNzwKycgfJJok3LW/KFE2oFc=";
       };
     };
   };
@@ -130,10 +130,8 @@ in
     # and its `prebuiltIsCurrent` guard refuses a stale asset even if one is
     # listed.
     systems = {
-      x86_64-linux = {
-        asset = "virglrenderer-1.3.0-50282235-pde664d85-x86_64-linux.tar.gz";
-        hash = "sha256-axJwUKaRwOYYD/MfToIKDd/owkixtx+JbolR/DocGCM=";
-      };
+      # The prebuilt asset predates `virglrenderer-chroma-enum-263.patch`; build
+      # from source until the asset is republished with the Mesa 26.3.2 wire fix.
     };
   };
 

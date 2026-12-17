@@ -1720,6 +1720,7 @@ fn mesa_fix_is_shipped_for_the_guest_image_and_for_hosts() {
         "mesa-virgl-encode-raw-headers.patch",
         "mesa-virgl-rbsp-bounds.patch",
         "mesa-headless-virtio-modifiers.patch",
+        "mesa-vcn-clear-encoder-session-buffer.patch",
     ] {
         assert!(
             MESA_PATCHED_NIX.contains(patch),
@@ -1749,7 +1750,7 @@ fn mesa_fix_is_shipped_for_the_guest_image_and_for_hosts() {
         );
     }
     // The host-facing attribute was renamed from `mesa-rbsp-bounds`, a name that
-    // described one of its four patches; the retired spelling should not come back.
+    // described one of its patches; the retired spelling should not come back.
     assert!(
         !FLAKE_NIX.contains("mesa-rbsp-bounds"),
         "flake.nix should not expose the retired `mesa-rbsp-bounds` attribute"
@@ -1765,7 +1766,12 @@ fn mesa_fix_is_shipped_for_the_guest_image_and_for_hosts() {
         "nix/pins.nix should carry the prebuilt mesa pin"
     );
     const BUILD_MESA_WORKFLOW: &str = include_str!("../../../.github/workflows/build-mesa.yml");
-    for required in ["mesa-release-build", "mesaPrebuiltRelease", "force_rebuild"] {
+    for required in [
+        "mesa-release-build",
+        "mesaPrebuiltRelease",
+        "force_rebuild",
+        "Mesa build inputs changed on push",
+    ] {
         assert!(
             BUILD_MESA_WORKFLOW.contains(required),
             "the mesa workflow should mention {required}"
@@ -1796,6 +1802,7 @@ fn virglrenderer_fix_is_shipped_for_the_cang_build_and_for_hosts() {
 
     for patch in [
         "virglrenderer-enum-26.patch",
+        "virglrenderer-chroma-enum-263.patch",
         "virglrenderer-gbm-layout-linear-modifier.patch",
         "virglrenderer-encode-raw-headers.patch",
         "virglrenderer-encode-upload-fence.patch",

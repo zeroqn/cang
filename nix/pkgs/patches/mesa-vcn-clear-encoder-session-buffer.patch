@@ -1,0 +1,28 @@
+From: cang <cang@localhost>
+Subject: [PATCH] radeonsi/mm: clear the VCN encoder session buffer
+
+VCN 4 firmware revision 55 reads the encoder session buffer at the start
+of a session.  When the buffer still holds data from a previous video
+session - as it can when the allocation reuses memory freed by the
+decoder in the same process - the firmware follows the stale reference
+frame addresses and hangs the video engine (vcn_unified_0 timeout).  The
+next encode then returns zero feedback and fails.
+
+Zero the buffer when it is allocated, which is what a fresh kernel
+buffer would have given.  Older firmware is not affected.
+
+See Mesa issue 16824 and MR !46500.
+---
+diff --git a/src/gallium/drivers/radeonsi/mm/radeon_vcn_enc.c b/src/gallium/drivers/radeonsi/mm/radeon_vcn_enc.c
+--- a/src/gallium/drivers/radeonsi/mm/radeon_vcn_enc.c
++++ b/src/gallium/drivers/radeonsi/mm/radeon_vcn_enc.c
+@@ -1699,7 +1699,8 @@ static void radeon_enc_begin_frame(struct pipe_video_codec *encoder,
+ 
+    if (!enc->si) {
+       enc->si = si_vid_create_buffer(enc->screen, PIPE_USAGE_DEFAULT,
+-                                     PIPE_RESOURCE_FLAG_UNMAPPABLE, 128 * 1024);
++                                     PIPE_RESOURCE_FLAG_UNMAPPABLE | SI_RESOURCE_FLAG_CLEAR,
++                                     128 * 1024);
+       if (!enc->si) {
+          RADEON_ENC_ERR("Can't create session buffer.\n");
+          goto error;
