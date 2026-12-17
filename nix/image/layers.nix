@@ -265,7 +265,7 @@ let
 
   # `RUST_SRC_PATH` for the guest's rust-analyzer: the pinned toolchain's own
   # `rust-src` component, not nixpkgs' `rustPlatform.rustLibSrc`, which unpacks
-  # the source tarball of nixpkgs' 1.95 rustc and would disagree with the
+  # the source tarball of nixpkgs' 1.99.1 rustc and would disagree with the
   # compiler the image ships.
   rustSourceImage = pkgs.runCommand "cang-rust-source-image" { } ''
     mkdir -p "$out/share"
@@ -414,10 +414,56 @@ let
   # installs on NixOS) so the wrapper script provides LD_LIBRARY_PATH /
   # XDG_DATA_DIRS itself; use the dedicated layer so Chromium updates stay
   # cache-stable (only this layer's archive changes, not tooling/rust/base).
+  # Chromium's allocator shim does not interpose the C23 sized-deallocation
+  # symbols glibc 2.43 added (`free_sized`, `free_aligned_sized`), while
+  # libraries built against glibc 2.43+ call them. Without this shim those
+  # calls fall through to whichever allocator is preloaded, mixing allocators
+  # with Chromium's own malloc/free. Preload it ahead of the task allocator;
+  # it forwards both calls to `free`, which resolves to Chromium's shim.
+  chromiumAllocCompat = pkgs.stdenv.mkDerivation {
+    pname = "cang-chromium-alloc-compat";
+    version = "1";
+    src = ../pkgs/chromium-alloc-compat.c;
+    dontUnpack = true;
+    buildPhase = ''
+      runHook preBuild
+      $CC -shared -fPIC -O2 -Wall -Wextra \
+        -Wl,-soname,libcang-chromium-alloc-compat.so \
+        -o libcang-chromium-alloc-compat.so $src
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 libcang-chromium-alloc-compat.so \
+        $out/lib/libcang-chromium-alloc-compat.so
+      runHook postInstall
+    '';
+    meta = {
+      description = "Preload shim for glibc 2.43 sized-deallocation symbols under Chromium";
+      inherit (pkgs.ungoogled-chromium.meta) license platforms;
+      sourceProvenance = [ pkgs.lib.sourceTypes.fromSource ];
+    };
+  };
+  chromium = pkgs.ungoogled-chromium.overrideAttrs (old: {
+    buildCommand = old.buildCommand + ''
+      mv "$out/bin/chromium" "$out/bin/chromium-real"
+      cat > "$out/bin/chromium" <<'EOF'
+      #!${pkgs.bash}/bin/bash
+      compat=${chromiumAllocCompat}/lib/libcang-chromium-alloc-compat.so
+      if [ -n "$LD_PRELOAD" ]; then
+        export LD_PRELOAD="$compat:$LD_PRELOAD"
+      else
+        export LD_PRELOAD="$compat"
+      fi
+      exec "''${0%/*}/chromium-real" "$@"
+      EOF
+      chmod +x "$out/bin/chromium"
+    '';
+  });
   browserImageLayer = pkgs.buildEnv {
     name = "cang-browser-layer";
     paths = [
-      pkgs.ungoogled-chromium
+      chromium
       cangChromium
     ];
     pathsToLink = [ "/" ];
@@ -835,6 +881,8 @@ in
     nixBuilderGroupId
     nixBuilderGroupMembers
     nixBuilderPasswdEntries
+    chromium
+    chromiumAllocCompat
     ;
 
   montyPackage = montyPrebuilt;

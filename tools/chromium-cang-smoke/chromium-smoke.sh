@@ -301,10 +301,14 @@ host_shot() { # host_shot <target-png>   capture the compositor output
     done ) >/dev/null 2>&1 || true
 }
 
-start_watcher() { # start_watcher <early-png> <late-png>
+start_watcher() { # start_watcher <early-png> <late-png> [wait-seconds]
   # The guest dwells on the presenting run for its own window (see
-  # run-guest.sh PRESENT_DWELL), so the two captures sit inside it.
-  ( sleep "$present_wait"; host_shot "$1"; sleep 30; host_shot "$2" ) &
+  # run-guest.sh PRESENT_DWELL), so the two captures sit inside it. The control
+  # run has no presenting window and no dwell, so its captures use the short
+  # default window rather than the presenting run's --present-wait: a long wait
+  # would start both captures after the control VM already exited.
+  local wait_seconds="${3:-$present_wait}"
+  ( sleep "$wait_seconds"; host_shot "$1"; sleep 30; host_shot "$2" ) &
   watcher_pid=$!
 }
 
@@ -423,7 +427,7 @@ if [ "$waypipe_mode" -eq 1 ]; then
   # NOT contain the pattern, otherwise a green frame check proves nothing.
   echo "control run: same guest work without --waypipe"
   vm_args=("${cang_args[@]}")
-  start_watcher "$workspace/evidence/control-frame-early.png" "$workspace/evidence/control-frame-late.png"
+  start_watcher "$workspace/evidence/control-frame-early.png" "$workspace/evidence/control-frame-late.png" 30
   if run_vm control cang-control.console; then control_rc=0; else control_rc=$?; fi
   wait "$watcher_pid" 2>/dev/null || true
   cp "$out_dir/logs/waypipe-client.log" "$workspace/evidence/control-waypipe-client.log" 2>/dev/null || true

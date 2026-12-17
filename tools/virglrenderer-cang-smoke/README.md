@@ -13,7 +13,7 @@ Three things are scored, so a failure says which one broke:
 | 1 | Chromium renders on venus (ANGLE on Vulkan, never SwiftShader) and its frame reaches a host compositor over cang's `--waypipe` path |
 | 2a | VA-API **decode**: a software-encoded H.264 clip decodes through `/dev/dri/renderD128` in a `--gpu=drm` guest |
 | 2b | VA-API **encode**: a hardware-encoded stream is a real bitstream (a software decoder reads it back frame-exactly) and a hardware encode -> hardware decode round trip is correct |
-| both | every `libvirglrenderer.so.1` mapped during the run resolves into `.#virglrenderer`, and the render-server helper cang execs comes from it |
+| both | every `libvirglrenderer.so.1` mapped by this smoke's own VM processes resolves into `.#virglrenderer`, and the render-server helper cang execs comes from it |
 
 Arm 1 is `tools/chromium-cang-smoke --waypipe`, delegated to unchanged: its
 frozen design, scoring and fresh-evidence rules are reused rather than
@@ -114,7 +114,7 @@ source, and every step is bounded by `timeout` in the guest:
 | `vaapi-psnr-decode` | `evidence/vaapi-psnr-decode.txt` | hardware decode vs source over the whole clip: `y >= 30`, `u/v >= 25` |
 | `vaapi-psnr-encode` | `evidence/vaapi-psnr-encode.txt` | software decode of the hardware stream vs source |
 | `vaapi-psnr-roundtrip` | `evidence/vaapi-psnr-roundtrip.txt` | hardware encode -> hardware decode vs source |
-| `virglrenderer-loaded` | `<out>/logs/vaapi-attribution.txt` | every sampled `libvirglrenderer.so.1` mapping is under `.#virglrenderer` |
+| `virglrenderer-loaded` | `<out>/logs/vaapi-attribution.txt` | every sampled `libvirglrenderer.so.1` mapping of this smoke's own VM processes is under `.#virglrenderer` |
 
 **Both defects this arm was built for are fixed and scored here.** The decode copy
 used to take the picture out of the DMA-BUF the decoded surface exports, which cost
@@ -167,8 +167,9 @@ those two and records the `hwdownload` result as unscored `INFO` in
 starts working (or starts failing differently), the `INFO` line changes.
 
 **Attribution is sampled, not assumed.** While arm 2's VM is up, every
-`/proc/<pid>/maps` containing `libvirglrenderer` is sampled every 2s into
-`logs/vaapi-attribution.txt` (pid, comm, library path). The check fails if the
+`/proc/<pid>/maps` containing `libvirglrenderer` in the smoke's own descendant
+processes is sampled every 2s into `logs/vaapi-attribution.txt` (pid, comm,
+library path). The check fails if the
 sample is empty or if any sampled path is outside `.#virglrenderer` - so a cang
 linked against an unpatched virglrenderer fails even when the encode and decode
 happen to succeed.

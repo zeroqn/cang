@@ -38,7 +38,7 @@ let
   # `LD_LIBRARY_PATH` is searched ahead of a binary's own `DT_RUNPATH`, so the
   # one `libstdc++.so.6` here is a ceiling for the whole process tree: it has to
   # be the newest C++ runtime the image's consumers need (`zg`'s ONNX Runtime
-  # wants `GLIBCXX_3.4.35/36`, which the 26.05 input's gcc stops short of), while
+  # wants `GLIBCXX_3.4.35/36`), while
   # libstdc++'s backward-compatible ABI still serves an addon built against an
   # older one. The three sonames are exactly what those consumers lack:
   # `libstdc++.so.6`, and the ONNX Runtime ABI shim under both of its names -

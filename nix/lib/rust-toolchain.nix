@@ -1,7 +1,7 @@
 # The Rust toolchain cang is built with, in one place.
 #
-# It is fenix's current stable release, not the nixpkgs the flake pins (26.05,
-# whose `rustc` is 1.95): one toolchain serves `nix build .#cang`, the dev shell
+# It is fenix's current stable release, not the nixpkgs the flake pins (26.11,
+# whose `rustc` is 1.99.1): one toolchain serves `nix build .#cang`, the dev shell
 # (and therefore CI, which runs `nix develop --command cargo ...`) and the guest
 # image's rust layer, so the same compiler is used wherever cang is built.
 #

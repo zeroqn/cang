@@ -359,6 +359,14 @@ mkdir -p "$vaapi_ws/evidence"
 # Attribution: sample every libvirglrenderer.so.1 mapping while the VM is up.
 attribution="$out_dir/logs/vaapi-attribution.txt"
 : > "$attribution"
+process_in_this_run() { # process_in_this_run <pid>
+  local p="$1"
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+    [ "$p" = "$$" ] && return 0
+    p="$(awk '/^PPid:/ { print $2 }' "/proc/$p/status" 2>/dev/null || true)"
+  done
+  return 1
+}
 sample_attribution() {
   local deadline
   deadline=$(( $(date +%s) + timeout_seconds + 30 ))
@@ -369,6 +377,9 @@ sample_attribution() {
       grep -q 'libvirglrenderer' "$maps" 2>/dev/null || continue
       pid="${maps#/proc/}"
       pid="${pid%/maps}"
+      # Only this smoke's own VM processes prove what its launch loaded; an
+      # unrelated cang VM on the host belongs to another launch.
+      process_in_this_run "$pid" || continue
       comm="$(cat "/proc/$pid/comm" 2>/dev/null || echo '?')"
       grep -o '[^ ]*/libvirglrenderer\.so[^ ]*' "$maps" 2>/dev/null | sort -u | while IFS= read -r lib; do
         printf '%s\t%s\t%s\n' "$pid" "$comm" "$lib"

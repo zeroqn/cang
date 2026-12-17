@@ -100,7 +100,7 @@ so the model, device and index timeout reach it as the staged file
 | `zg-index-ready` | `evidence/zg-status.txt` | 100% coverage with `local/qwen3-embedding-0.6b` |
 | `zg-query-hits` | `evidence/zg-query.txt` | the file whose unique identifiers formed the query appears in the top 3 hits |
 | `zg-throughput` | `evidence/zg-index.log` | the corpus embeds at no less than `--min-tokens-per-second` (default 100) |
-| `virglrenderer-loaded` | `<out>/logs/attribution.txt` | every sampled `libvirglrenderer.so.1` mapping is under `.#virglrenderer` |
+| `virglrenderer-loaded` | `<out>/logs/attribution.txt` | every sampled `libvirglrenderer.so.1` mapping of this smoke's own VM processes is under `.#virglrenderer` |
 
 **Why both the device line and the throughput floor.** The device lines catch the
 fallback the moment it happens; the floor catches a run that took the GPU path and

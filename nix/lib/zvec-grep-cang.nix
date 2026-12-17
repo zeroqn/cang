@@ -7,7 +7,8 @@
 # `pkgs` must be a nixpkgs whose rustc satisfies the workspace's
 # `rust-version = "1.98"` and whose ONNX Runtime is recent enough for the API
 # version `ort` compiles against (21 as of the pinned revision); the flake passes
-# nixpkgs-unstable (the 26.05 input has rustc 1.95). See nix/pkgs/zvec-grep.nix.
+# nixpkgs-unstable (stable 26.11 carries rustc 1.99.1 and onnxruntime 1.27.1 as
+# well, so either satisfies the floor today). See nix/pkgs/zvec-grep.nix.
 { pkgs, pins }:
 
 let

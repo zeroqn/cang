@@ -2,7 +2,7 @@
   pkgs,
   rustToolchain,
   # nixpkgs-unstable's cargo-deny: the advisory database and lock-file parsing
-  # move with the Rust ecosystem, and 26.05's is behind.
+  # move with the Rust ecosystem, and stable 26.11's (0.21.0) is behind it.
   cargoDeny,
   # nixpkgs-unstable's `wild-unwrapped`, the Rust linker the image also links
   # with (the wrapped `wild` costs about a second per link).
@@ -25,7 +25,7 @@ pkgs.mkShell {
   #
   # rustc, cargo, rustfmt and clippy are the pinned fenix toolchain
   # (`nix/lib/rust-toolchain.nix`) - the same one `nix build .#cang` and the
-  # guest image use - and not nixpkgs' 1.95. The `shellHook` below puts it first
+  # guest image use - and not nixpkgs' 1.99.1. The `shellHook` below puts it first
   # on PATH and refuses a shell where anything else answers for it.
   nativeBuildInputs = [
     pkgs.rustPlatform.bindgenHook

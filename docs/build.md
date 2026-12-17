@@ -3,8 +3,8 @@
 ## Rust toolchain and linker
 
 One toolchain builds everything. `nix/lib/rust-toolchain.nix` derives it from the
-`fenix` flake input - fenix's current stable release (1.99.1 at the time of
-writing, against the `nixpkgs` input's 1.95) - and hands out three things:
+`fenix` flake input - fenix's current stable release, independent of the
+`nixpkgs` input's rustc (1.99.1 on 26.11) - and hands out three things:
 
 - `rustPlatform` (`pkgs.makeRustPlatform` over the toolchain), which
   `nix/pkgs/cang-rust.nix` builds `.#cang`, `.#cang-ci-sccache` and `.#cang-dev`
@@ -181,9 +181,9 @@ goes to the input instead of the checkout:
   it against the pinned `zvecRustLib` C API release asset and Nixpkgs' ONNX
   Runtime and `nix/lib/zvec-grep-cang.nix` prefers cang's published prebuilt of
   that derivation when one is pinned for the system. Built with
-  nixpkgs-unstable, because the workspace's `rust-version = "1.98"` and `ort`'s
-  1.27 ONNX Runtime API are newer than the 26.05 input's rustc 1.95 /
-  onnxruntime 1.24; it is the only package that comes from unstable.
+  nixpkgs-unstable, which tracks the Rust and ONNX Runtime versions zg's
+  workspace is released with (`rust-version = "1.98"`, ONNX Runtime 1.27 API);
+  it is the only package that comes from unstable.
 - `.#zvec-grep-release-build`: the source build of the same derivation, which
   `.github/workflows/build-zg.yml` builds, tars and publishes as the per-system
   release assets that `.#zvec-grep` then consumes as a prebuilt.

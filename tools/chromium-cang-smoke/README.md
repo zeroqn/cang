@@ -425,7 +425,7 @@ it, so the screenshot names the hardware renderer by itself; and the same work
 | `--weston <path>` | `$WESTON_BIN`, else PATH | compositor binary (`nix build nixpkgs#weston`) |
 | `--waypipe-bin <path>` | `$WAYPIPE_BIN`, else PATH | waypipe binary; the image ships this same build as the guest server (`nix build .#waypipe-bin`) |
 | `--weston-renderer <gl\|pixman>` | `gl` | compositor renderer; `pixman` is an explicit opt-in (software compositing, so transport evidence only) |
-| `--present-wait <secs>` | 30 | first compositor screenshot after launch; a second follows 30s later |
+| `--present-wait <secs>` | 30 | first compositor screenshot after the presenting run launches; a second follows 30s later. The control run always captures at 30s and +30s, because it has no presenting window and exits quickly |
 | `--python <path>` | `$PYTHON`, else PATH | reads the screenshot pixels (stdlib zlib; `nix develop` provides python3) |
 
 **Stages.** (1) preflight: the existing btrfs/free-space checks plus weston,
@@ -436,7 +436,7 @@ client: `waypipe -d -n --socket <out>/waypipe/waypipe.sock client` pointed at th
 compositor socket, also waited for with a liveness check; (4) run A: `cang ...
 --waypipe=<socket>` with the guest in `waypipe` mode while the host captures the
 compositor twice; (5) run B: the identical guest work with no `--waypipe`
-(control), captured the same way; (6) teardown: an EXIT trap kills both helpers.
+(control), captured at 30s and +30s; (6) teardown: an EXIT trap kills both helpers.
 
 **Evidence and predicates** — all under `<out>/workspace/evidence/`, all required
 to be fresh (non-empty and mtime >= run start):

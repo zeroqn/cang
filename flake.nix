@@ -21,12 +21,12 @@
   };
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
 
-    # The Rust toolchain: fenix's current stable (nixpkgs 26.05's rustc is
-    # 1.95). `nix/lib/rust-toolchain.nix` turns it into the `rustPlatform` the
+    # The Rust toolchain: fenix's current stable (nixpkgs 26.11's rustc is
+    # 1.99.1). `nix/lib/rust-toolchain.nix` turns it into the `rustPlatform` the
     # cang packages build with, the dev shell's `rustc`/`cargo` and the guest
     # image's rust layer.
     #
@@ -143,9 +143,9 @@
           # consumers want but not what CI can build the asset from.
           rawPkgs = import nixpkgs { inherit system; };
           # zg's Rust workspace pins `rust-version = "1.98"` and a 1.27 ONNX
-          # Runtime API the 26.05 input does not carry (its rustc is 1.95 and its
-          # onnxruntime 1.24). Only zg builds against unstable, so the image stays
-          # on 26.05; see nix/pkgs/zvec-grep.nix.
+          # Runtime API. It builds against nixpkgs-unstable, which tracks that
+          # combination; only zg comes from unstable, so the image stays on the
+          # stable input. See nix/pkgs/zvec-grep.nix.
           zgPkgs = import nixpkgs-unstable { inherit system; };
           # The ONNX Runtime ABI shim the pi wrapper exposes as
           # `libonnxruntime.so.1`/`libonnxrtabi24.so.1`: the vendored
@@ -157,7 +157,8 @@
           # and the image already carries): the 1.27.1 library is what the
           # `@VERS_1.27.1` caller's `OrtApi` needs, and it loads in a guest,
           # measured - the preloaded-malloc failure of 1.27.1 that the earlier
-          # 26.05-input attempt hit belongs to this *#host* shell, not the guest.
+          # earlier stable-input attempt hit belongs to this *#host* shell, not
+          # the guest.
           # See nix/pkgs/onnxruntime-shim.nix.
           onnxruntimeShim = import ./nix/pkgs/onnxruntime-shim.nix {
             pkgs = zgPkgs;
@@ -168,7 +169,7 @@
           # ahead of each binary's own run path. It therefore has to be the
           # newest C++ runtime any consumer in the image needs, and that is
           # nixpkgs-unstable's gcc: `zg` links an ONNX Runtime built against
-          # `GLIBCXX_3.4.35/36`, while the 26.05 input's gcc-15 stops at 3.4.34.
+          # `GLIBCXX_3.4.35/36`.
           # The image's `pi`: the AOT host from that same release, wrapped with
           # the native addon runtime directory and the ONNX Runtime shim
           # (nix/pkgs/pi-aot.nix). Built with the unstable set because the shim
@@ -634,7 +635,7 @@
               inherit pkgs rustToolchain;
               # `cargo deny` follows the advisory database and its own lock-file
               # parser, so the lint gate uses nixpkgs-unstable's cargo-deny
-              # instead of the 26.05 input's (0.19.6 -> 0.20.2). The Rust linker
+              # instead of the 26.11 input's (0.21.0 -> 0.22.3). The Rust linker
               # is the image's `wild-unwrapped`, from the same input.
               cargoDeny = unstablePkgs.cargo-deny;
               wild = unstablePkgs.wild-unwrapped;

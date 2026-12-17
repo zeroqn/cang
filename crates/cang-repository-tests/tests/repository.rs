@@ -2084,8 +2084,8 @@ fn zg_is_built_from_the_zvec_grep_rust_workspace_with_a_prebuilt_asset_path() {
             "flake.nix should expose {required}"
         );
     }
-    // zg is the only package built against nixpkgs-unstable: the 26.05 input's
-    // rustc 1.95 and ONNX Runtime 1.24 are too old for the workspace.
+    // zg is the only package built against nixpkgs-unstable, which tracks the
+    // Rust and ONNX Runtime versions its workspace targets.
     assert!(
         FLAKE_NIX.contains("zgPkgs = import nixpkgs-unstable { inherit system; };"),
         "flake.nix should build zg against nixpkgs-unstable"
@@ -2832,7 +2832,7 @@ fn one_pinned_fenix_rust_toolchain_serves_builds_the_devshell_and_the_image() {
     }
 
     // The guest image installs the same toolchain and points RUST_SRC_PATH at
-    // its rust-src, rather than at nixpkgs' 1.95.
+    // its rust-src, rather than at nixpkgs' 1.99.1.
     for required in [
         "rustToolchain.toolchain",
         "rustToolchain.rustSrc",

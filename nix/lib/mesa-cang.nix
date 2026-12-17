@@ -38,7 +38,11 @@ let
     zstd
     elfutils
     lm_sensors
+    # The pinned prebuilt Mesa 26.1.8 links `libdisplay-info.so.3`; stable
+    # nixpkgs 26.11 ships 0.4.0 (`libdisplay-info.so.4`). Keep both so a
+    # refreshed prebuilt built against either soname resolves.
     libdisplay-info
+    libdisplay-info_0_3
     libpng
     libunwind
     libva-minimal
@@ -54,7 +58,12 @@ if builtins.hasAttr system systems then
       vulkanLoader = pkgs.vulkan-loader;
       releaseAsset = asset // {
         inherit system;
-        inherit (release) owner repo tag version;
+        inherit (release)
+          owner
+          repo
+          tag
+          version
+          ;
         revision = release.revision or null;
         url = "https://github.com/${release.owner}/${release.repo}/releases/download/${release.tag}/${asset.asset}";
       };
@@ -65,7 +74,12 @@ if builtins.hasAttr system systems then
     # source build so a prebuilt swap does not break them.
     passthru = (prebuilt.passthru or { }) // {
       inherit (source) driverLink;
-      inherit (source) opencl spirv2dxil cross_tools debug;
+      inherit (source)
+        opencl
+        spirv2dxil
+        cross_tools
+        debug
+        ;
     };
   }
 else

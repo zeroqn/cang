@@ -225,6 +225,8 @@ let
     grep -F 'browserImageLayer' ${layersSourceFile}
     grep -F 'pkgs.ungoogled-chromium' ${layersSourceFile}
     test -x ${pkgs.ungoogled-chromium}/bin/chromium
+    test -f ${layers.chromiumAllocCompat}/lib/libcang-chromium-alloc-compat.so
+    grep -F 'cang-chromium-alloc-compat.so' ${layers.chromium}/bin/chromium
     # The guest-side launcher (tools/cang-chromium) ships in the browser layer
     # and has to be runnable: it is the only place the guest GPU environment and
     # the ANGLE/VA-API flags are assembled for a user.
@@ -619,7 +621,7 @@ let
           *) exit 1 ;;
         esac
 
-        # The guest's Rust is the pinned fenix toolchain, not nixpkgs' 1.95:
+        # The guest's Rust is the pinned fenix toolchain, not nixpkgs' 1.99.1:
         # the layer the image installs has to carry that toolchain's rustc and
         # the compat wrapper the guest resolves `rustc` through has to exec it,
         # so a `cargo build` inside a cang guest runs the compiler cang itself
