@@ -3,8 +3,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pins_file="$repo_root/nix/pins.nix"
-npm_package="@pydantic/monty-linux-x64-gnu"
-asset_base="monty-linux-x64-gnu"
+npm_package="@pydantic/monty-linux-x64-musl"
+asset_base="monty-linux-x64-musl"
 version=""
 
 usage() {
@@ -12,7 +12,7 @@ usage() {
 Usage: update-monty-prebuilt.sh [--version <x.y.z>]
 
 Refresh the pinned monty prebuilt worker metadata in nix/pins.nix from the
-published @pydantic/monty-linux-x64-gnu npm tarball.
+published @pydantic/monty-linux-x64-musl npm tarball.
 
 Keep the version in sync with the @pydantic/monty JS client the RLM extension
 installs: client and worker reject each other over a protocol-version mismatch.

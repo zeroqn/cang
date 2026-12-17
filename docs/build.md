@@ -195,13 +195,14 @@ goes to the input instead of the checkout:
   glibc and libstdc++. The cang image includes this package as `bd` in the
   agent layer.
 - `.#monty-prebuilt` (`x86_64-linux`): install the pinned published
-  `@pydantic/monty-linux-x64-gnu` npm tarball's `monty` worker (the sandboxed
-  Python interpreter the RLM extension spawns), patched with Nix to use the
-  image's glibc and libstdc++. The image includes this package as `monty` in
-  the agent layer and exports `MONTY_BIN` pointing at it, so the extension uses
-  the store worker instead of the platform package it may find in
-  `node_modules`. Pin the version in lockstep with the `@pydantic/monty` JS
-  client: client and worker reject each other over a protocol-version mismatch.
+  `@pydantic/monty-linux-x64-musl` npm tarball's `monty` worker (the sandboxed
+  Python interpreter the RLM extension spawns), a static-PIE musl binary that
+  needs no interpreter or store library patching. The image includes this
+  package as `monty` in the agent layer and exports `MONTY_BIN` pointing at it,
+  so the extension uses the store worker instead of the platform package it may
+  find in `node_modules`. Pin the version in lockstep with the `@pydantic/monty`
+  JS client: client and worker reject each other over a protocol-version
+  mismatch.
 - `.#libkrunfw`: install the pinned `zeroqn/libkrunfw` release asset for the
   current system.
 - libkrun itself has no package output any more. `.#cang` compiles libkrun's

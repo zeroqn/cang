@@ -263,7 +263,7 @@ in
     };
   };
 
-  # Pinned to the published `@pydantic/monty-linux-x64-gnu` npm tarball. The pin
+  # Pinned to the published `@pydantic/monty-linux-x64-musl` npm tarball. The pin
   # records the *protocol window*, not a version equality: `crates/monty-proto/
   # src/lib.rs` at the tag declares `PROTOCOL_VERSION = 9` and
   # `MIN_SUPPORTED_PROTOCOL_VERSION = 7`, so this worker serves clients 7
@@ -276,8 +276,8 @@ in
     version = "1.7.0";
     systems = {
       x86_64-linux = {
-        asset = "monty-linux-x64-gnu-1.7.0.tgz";
-        hash = "sha256-n+SqEkMgLA0PKhP6YgBrVNgvgxUn6wGcL+YizyulObo=";
+        asset = "monty-linux-x64-musl-1.7.0.tgz";
+        hash = "sha256-/E5u/q0DldMuImvN6qjeh2+GFFu//8ZIyLz0nwJQ7/c=";
       };
     };
   };

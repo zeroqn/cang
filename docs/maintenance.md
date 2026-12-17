@@ -57,7 +57,7 @@ per-system asset hashes; release asset names embed the tag without its leading
 nix develop --command ./scripts/update-beads-prebuilt.sh
 ```
 
-Refresh pinned `@pydantic/monty-linux-x64-gnu` worker metadata (version, tarball
+Refresh pinned `@pydantic/monty-linux-x64-musl` worker metadata (version, tarball
 asset name, and SRI hash) in `nix/pins.nix` from the npm registry:
 
 ```bash
