@@ -119,7 +119,7 @@ in
     owner = "zeroqn";
     repo = "cang";
     tag = "alpha";
-    version = "1.3.0-50282235-pde664d85";
+    version = "1.3.0-50282235-pbc5816b3";
     revision = "502822354d59757c4b0e0d2c2d6b61ff1a1abd63";
     # Empty on purpose: the asset for this revision does not exist yet. The push
     # that moves `virglrendererSource.rev` is what makes
@@ -132,6 +132,10 @@ in
     systems = {
       # The prebuilt asset predates `virglrenderer-chroma-enum-263.patch`; build
       # from source until the asset is republished with the Mesa 26.3.2 wire fix.
+      x86_64-linux = {
+        asset = "virglrenderer-1.3.0-50282235-pbc5816b3-x86_64-linux.tar.gz";
+        hash = "sha256-AX6y40J0tPDqd26e18ufXMMr48C3UqF/r5ZChe3+HJ8=";
+      };
     };
   };
 
