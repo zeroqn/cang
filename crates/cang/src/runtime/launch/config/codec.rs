@@ -13,7 +13,7 @@ use crate::runtime::vm::gpu::GpuMode;
 use super::components::{guest_init, mounts};
 use super::guest_env::guest_config_json;
 use super::model::{
-    BindMount, BindMountSourceKind, CANG_KRUN_CONFIG_PATH, DiskAttachment, ExecConfig,
+    BalloonMode, BindMount, BindMountSourceKind, CANG_KRUN_CONFIG_PATH, DiskAttachment, ExecConfig,
     GuestInitOverrideMount, HostNixOverlay, LaunchConfig, ManagedSessionConfig, NetworkMode,
     PulseBridgeConfig, WaypipeConfig, WorkspaceRelayConfig,
 };
@@ -276,6 +276,9 @@ impl LaunchConfig {
                 &managed.guest_kernel_console_log.display().to_string(),
             );
         }
+        if self.balloon == BalloonMode::Auto {
+            push_field(&mut out, "balloon", self.balloon.as_config_value());
+        }
         push_field(&mut out, "seccomp.mode", self.seccomp.as_config_value());
         push_field(&mut out, "landlock.mode", self.landlock.as_config_value());
         if let Some(path) = self.seccomp.audit_trace_path() {
@@ -448,6 +451,7 @@ impl LaunchConfig {
                     | "managed_session.attach_socket_gid"
                     | "managed_session.cleanup_task_rootfs_on_exit"
                     | "managed_session.guest_kernel_console_log"
+                    | "balloon"
                     | "seccomp.mode"
                     | "landlock.mode"
                     | "seccomp.audit_trace_path"
@@ -503,6 +507,11 @@ impl LaunchConfig {
                 })?),
                 None => None,
             };
+        let balloon = match fields.get("balloon") {
+            Some(value) => BalloonMode::parse(value)
+                .map_err(|err| anyhow!("cang launch config balloon is invalid: {err}"))?,
+            None => BalloonMode::Off,
+        };
         let new_perms = fields
             .get("permissions")
             .map_or(
@@ -578,6 +587,7 @@ impl LaunchConfig {
             exec,
             managed_session,
             workspace_relay,
+            balloon,
             seccomp,
             landlock,
         })

@@ -2,11 +2,14 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::logging::{self, LogSettings};
 use crate::runtime::launch::config::{LaunchConfig, NetworkMode};
 use crate::runtime::seccomp::{self, SeccompMode};
+use crate::runtime::session::balloon::runtime::{self as balloon_runtime, AutoTarget};
+use crate::runtime::session::balloon::{BalloonMode, BalloonState, BalloonStatus};
 use crate::runtime::session::memory_reclaim::{MemoryReclaimGuard, ReclaimTargets};
 use crate::runtime::session::profile::CangHostProfiler;
 use crate::runtime::session::pulse_bridge::PulseBridge;
@@ -118,6 +121,35 @@ fn run_helper_profiled_inner(
         "profile_task_state_dir",
         task_state_dir.display().to_string(),
     );
+    let auto_requested = config.balloon.is_auto();
+    let launch_id = format!(
+        "{}-{}",
+        task_state_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cang"),
+        std::process::id()
+    );
+    let launch_numeric = launch_id.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let host_uid = std::env::var(balloon_runtime::HOST_UID_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .or_else(|| identity::required_guest_config_u32(&config, "CANG_HOST_UID").ok())
+        .unwrap_or_else(|| unsafe { libc::geteuid() });
+    let mut balloon_coord_fd: Option<OwnedFd> = None;
+    if auto_requested && !balloon_runtime::global_reclaim_disabled() {
+        let coord_raw = std::env::var(balloon_runtime::COORD_FD_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        if let Some(raw) = coord_raw {
+            match balloon_runtime::adopt_coord_fd(raw, host_uid) {
+                Ok(fd) => balloon_coord_fd = Some(fd),
+                Err(err) => tracing::warn!("balloon coordination descriptor refused: {err:#}"),
+            }
+        }
+    }
     tracing::debug!(
         mode = config.network_mode.as_config_value(),
         "cang internal: network manager starting"
@@ -139,14 +171,108 @@ fn run_helper_profiled_inner(
         .map(|bridge| PulseBridge::start(bridge.socket.clone(), bridge.host_port))
         .transpose()
         .context("failed to start cang host Pulse bridge")?;
+    let mut balloon_fallback: Option<crate::runtime::session::balloon::FallbackReason> = None;
+    let mut balloon_active = auto_requested;
+    if auto_requested {
+        if balloon_runtime::global_reclaim_disabled() {
+            balloon_active = false;
+            balloon_fallback = Some(crate::runtime::session::balloon::FallbackReason::GlobalOptOut);
+        } else if config.gpu_mode != GpuMode::Off || config.workspace_relay.is_some() {
+            balloon_active = false;
+            balloon_fallback =
+                Some(crate::runtime::session::balloon::FallbackReason::UnsupportedRam);
+        } else if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096
+        {
+            balloon_active = false;
+            balloon_fallback =
+                Some(crate::runtime::session::balloon::FallbackReason::UnsupportedDevice);
+        } else if config.exec.is_none() {
+            balloon_active = false;
+            balloon_fallback =
+                Some(crate::runtime::session::balloon::FallbackReason::MissingGuestProtection);
+        }
+    }
+    if auto_requested {
+        let private = match std::fs::symlink_metadata(task_state_dir) {
+            Ok(meta) if meta.file_type().is_dir() => std::fs::set_permissions(
+                task_state_dir,
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .map_err(anyhow::Error::from),
+            Ok(_) => Err(anyhow::anyhow!("task state path is not a directory")),
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = private {
+            tracing::warn!("balloon task status directory refused: {err:#}");
+            if balloon_active {
+                balloon_active = false;
+                balloon_fallback =
+                    Some(crate::runtime::session::balloon::FallbackReason::UnavailableCoordination);
+            }
+        }
+    }
+    if auto_requested && balloon_active && balloon_coord_fd.is_none() {
+        balloon_active = false;
+        balloon_fallback =
+            Some(crate::runtime::session::balloon::FallbackReason::UnavailableCoordination);
+    }
+    let mut balloon_helper_end: Option<OwnedFd> = None;
+    let mut balloon_worker_end: Option<i32> = None;
+    if balloon_active {
+        let mut fds = [0i32; 2];
+        // SAFETY: fds points at two writable integers.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        if rc == 0 {
+            let helper_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let flags = unsafe { libc::fcntl(helper_end.as_raw_fd(), libc::F_GETFD) };
+            if flags >= 0 {
+                unsafe {
+                    libc::fcntl(
+                        helper_end.as_raw_fd(),
+                        libc::F_SETFD,
+                        flags | libc::FD_CLOEXEC,
+                    );
+                }
+            }
+            balloon_helper_end = Some(helper_end);
+            balloon_worker_end = Some(fds[1]);
+        } else {
+            tracing::warn!(
+                "balloon control socketpair failed: {}",
+                std::io::Error::last_os_error()
+            );
+            balloon_active = false;
+            balloon_fallback =
+                Some(crate::runtime::session::balloon::FallbackReason::UnsupportedDevice);
+        }
+    }
     let mut worker = profiler.measure_result("helper_vm_worker_start", || {
         vm_child::start_vm_worker(
             config_path,
             network_session.holder_pid(),
             passt_fd,
             &config.seccomp,
+            balloon_worker_end,
+            balloon_active.then_some(launch_id.as_str()),
         )
     })?;
+    if let Some(fd) = balloon_worker_end {
+        // SAFETY: the worker inherited its copy; close the helper's copy.
+        unsafe { libc::close(fd) };
+    }
+    if auto_requested && !balloon_active {
+        let status = BalloonStatus::new(&launch_id, BalloonMode::Auto)
+            .with_state(BalloonState::Fallback)
+            .with_reason(balloon_fallback);
+        if let Err(err) = crate::runtime::session::balloon::write_status_for_uid(
+            task_state_dir,
+            &status,
+            host_uid,
+        ) {
+            tracing::debug!("balloon fallback status could not be written: {err:#}");
+        }
+    }
     // The worker holds the guest's RAM mapping, and the host has no signal about
     // which page inside it is hot, so the host must not be the one choosing which
     // guest pages to swap. A cgroup bounds the worker at guest RAM and keeps the
@@ -187,6 +313,26 @@ fn run_helper_profiled_inner(
     // which outlives the launcher for a detached task, so a task left for
     // `cang attach` keeps releasing memory too.
     let attached_images: Vec<PathBuf> = config.disks.iter().map(|disk| disk.path.clone()).collect();
+    let balloon_target = if balloon_active {
+        Some(AutoTarget {
+            helper_fd: balloon_helper_end
+                .take()
+                .expect("balloon helper socket exists"),
+            exec_socket: config
+                .exec
+                .as_ref()
+                .expect("balloon requires exec socket")
+                .socket
+                .clone(),
+            task_dir: task_state_dir.to_path_buf(),
+            host_uid,
+            coord_fd: balloon_coord_fd.take(),
+            launch_id: launch_id.clone(),
+            launch_numeric,
+        })
+    } else {
+        None
+    };
     let _memory_reclaim = profiler.measure_result("helper_memory_reclaim_start", || {
         Ok::<_, anyhow::Error>(MemoryReclaimGuard::start(ReclaimTargets {
             exec_socket: config.exec.as_ref().map(|exec| exec.socket.as_path()),
@@ -196,6 +342,7 @@ fn run_helper_profiled_inner(
                 .as_ref()
                 .map(worker_cgroup::WorkerCgroup::pressure_path),
             guest_ram_bytes: u64::from(config.ram_mib) * 1024 * 1024,
+            balloon: balloon_target,
         }))
     })?;
     let (status, wait_duration) =
@@ -567,6 +714,7 @@ mod tests {
             }),
             seccomp: Default::default(),
             landlock: Default::default(),
+            balloon: crate::runtime::session::balloon::BalloonMode::Off,
         }
     }
 }

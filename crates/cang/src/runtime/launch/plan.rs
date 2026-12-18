@@ -13,8 +13,8 @@ use crate::runtime::landlock::LandlockMode;
 use crate::runtime::launch::components::mounts;
 use crate::runtime::launch::components::persistent_disks::workspace;
 use crate::runtime::launch::config::{
-    AllocatorMode, BindMount, BindMountSourceKind, GuestPermissions, NIX_TARGET, NetworkMode,
-    PulseServer, WORKSPACE_TARGET, canonical_mount_target,
+    AllocatorMode, BalloonMode, BindMount, BindMountSourceKind, GuestPermissions, NIX_TARGET,
+    NetworkMode, PulseServer, WORKSPACE_TARGET, canonical_mount_target,
 };
 use crate::runtime::seccomp::{self, AuditMode, SeccompMode};
 use crate::runtime::vm::gpu::GpuMode;
@@ -68,6 +68,8 @@ pub(crate) struct LaunchPlan {
     /// Whether this launch asks the guest for a sched_ext scheduler (`--scx`).
     /// The guest starts one by default; only `--scx=off` changes its environment.
     pub(crate) scx_enabled: bool,
+    /// `--balloon`: opt-in automatic balloon inflation for this launch.
+    pub(crate) balloon: BalloonMode,
     /// `--registry`: what this launch may do about the service registry.
     pub(crate) registry: crate::runtime::registry::RegistryMode,
     pub(crate) waypipe: bool,
@@ -202,6 +204,7 @@ impl LaunchPlan {
             negative_entry_millis: options.negative_entry_millis,
             wayland: options.wayland,
             scx_enabled: options.scx_enabled,
+            balloon: options.balloon,
             registry: crate::runtime::registry::RegistryMode::parse(options.registry.as_deref())?,
             waypipe,
             waypipe_socket,
@@ -558,7 +561,9 @@ mod tests {
     use crate::cli::{ContainerStoreBackend, RuntimeOptions, VolumeSpec};
     use crate::logging::{LogLevel, LogSettings};
     use crate::runtime::landlock::LandlockMode;
-    use crate::runtime::launch::config::{AllocatorMode, BindMountSourceKind, NetworkMode};
+    use crate::runtime::launch::config::{
+        AllocatorMode, BalloonMode, BindMountSourceKind, NetworkMode,
+    };
     use crate::runtime::launch::plan::{
         ImageSelection, LaunchPlan, resolve_normal_launch_landlock,
         resolve_normal_launch_seccomp_with, resolve_workspace_relay,
@@ -603,6 +608,7 @@ mod tests {
             negative_entry_millis: None,
             wayland: false,
             scx_enabled: true,
+            balloon: BalloonMode::Off,
             registry: None,
             workspace: None,
             waypipe: None,
@@ -1622,5 +1628,14 @@ mod tests {
 
         assert!(plan.guest_command.is_empty());
         assert_eq!(plan.waypipe_socket, Some(socket));
+    }
+    #[test]
+    fn balloon_mode_reaches_the_launch_plan() {
+        let mut options = runtime_options();
+        options.balloon = BalloonMode::Auto;
+        let plan = plan_with(options);
+        assert_eq!(plan.balloon, BalloonMode::Auto);
+        let default_plan = plan_with(runtime_options());
+        assert_eq!(default_plan.balloon, BalloonMode::Off);
     }
 }

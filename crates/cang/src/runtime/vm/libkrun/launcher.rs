@@ -14,6 +14,9 @@ use crate::runtime::launch::config::{
 };
 use crate::runtime::publish::tsi_port_forwards;
 use crate::runtime::seccomp::{self, SeccompMode};
+use crate::runtime::session::balloon::runtime::{
+    CONTROL_FD_ENV, LAUNCH_ID_ENV, WorkerControlGuard, spawn_worker_control,
+};
 use crate::runtime::session::supervisor::rlimits::host_nofile_hard_limit;
 use crate::runtime::vm::gpu::GpuMode;
 
@@ -23,6 +26,7 @@ use cang_libkrun::{
     CANG_VIRTIOFS_NEGATIVE_ENTRY_TIMEOUT_ENV, CANG_VIRTIOFS_NEGATIVE_ENTRY_TIMEOUT_MILLIS,
     CANG_VIRTIOFS_NO_FLUSH, CANG_VIRTIOFS_NO_FLUSH_ENV, CANG_VIRTIOFS_STATS_ENV,
     CANG_VIRTIOFS_ZERO_MESSAGE_OPEN, CANG_VIRTIOFS_ZERO_MESSAGE_OPEN_ENV, Handle, LibkrunApi,
+    SharedBalloonControl,
 };
 
 pub(in crate::runtime::vm::libkrun) const PROFILE_KERNEL_CMDLINE_APPEND: &str =
@@ -322,11 +326,11 @@ pub(in crate::runtime) fn with_audit_start_marker_hook_for_test<T>(
     action()
 }
 
-#[derive(Debug)]
 pub(in crate::runtime) struct DirectLibkrunLauncher<A> {
     api: A,
     /// Test-only override for the PTY transport; `None` follows the selector.
     pty_transport: Option<bool>,
+    balloon_control: Option<SharedBalloonControl>,
 }
 
 impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
@@ -334,6 +338,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         Self {
             api,
             pty_transport: None,
+            balloon_control: None,
         }
     }
 
@@ -420,6 +425,8 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         // The managed console's output file must stay open until the VMM has
         // duplicated the fd, which happens in `vmm_builder_build`.
         let _console_log = console_log;
+        let balloon_worker_start_time =
+            crate::runtime::session::balloon::runtime::current_start_time();
         if let Err(err) =
             before_start_enter().and_then(|()| emit_audit_start_marker_for_launch(config))
         {
@@ -430,11 +437,37 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
             "krun_vmm_builder_build",
             self.api.vmm_builder_build(builder),
         )?;
+        let balloon_worker = self.start_balloon_worker(config, balloon_worker_start_time);
         tracing::debug!(vmm, "krun_vmm_builder_build: complete");
         tracing::debug!(vmm, "krun_vmm_run: begin");
-        self.api
+        let run_result = self
+            .api
             .vmm_run(vmm)
-            .with_context(|| "libkrun start failed: krun_vmm_run")
+            .with_context(|| "libkrun start failed: krun_vmm_run");
+        drop(balloon_worker);
+        run_result
+    }
+
+    fn start_balloon_worker(
+        &self,
+        config: &LaunchConfig,
+        start_time: u64,
+    ) -> Option<WorkerControlGuard> {
+        if !config.balloon.is_auto() || self.balloon_control.is_none() {
+            return None;
+        }
+        let fd = std::env::var(CONTROL_FD_ENV)
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()?;
+        let launch_id = std::env::var(LAUNCH_ID_ENV).unwrap_or_else(|_| "cang-balloon".to_owned());
+        Some(spawn_worker_control(
+            self.balloon_control.clone(),
+            fd,
+            launch_id,
+            start_time,
+        ))
     }
 
     /// Configure the payload, the init config, the devices and the VMM builder.
@@ -601,7 +634,7 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
         self.configure_network(devices, config)?;
         self.configure_rtc(devices)?;
         self.configure_workspace_relay(devices, config)?;
-        self.configure_balloon(devices)?;
+        self.configure_balloon(devices, config)?;
 
         if let Some(profile_path) = profile_path {
             tracing::debug!(profile_path = %profile_path.display(), "krun_vmm_builder_set_profile_path: begin");
@@ -1252,9 +1285,17 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
     /// (and their IRQs) in registration order, and the guest's boot contract
     /// already depends on that order - `console=hvc0` and the tagged root
     /// filesystem. Appending the balloon leaves those indices where they are.
-    fn configure_balloon(&mut self, devices: Handle) -> Result<()> {
+    fn configure_balloon(&mut self, devices: Handle, config: &LaunchConfig) -> Result<()> {
         tracing::debug!("krun_balloon_device_new: begin");
         let device = setup("krun_balloon_device_new", self.api.balloon_device_new())?;
+        if config.balloon.is_auto() {
+            match self.api.balloon_device_control(device) {
+                Ok(control) => self.balloon_control = Some(control),
+                Err(err) => {
+                    tracing::debug!("krun_balloon_device_control unavailable: {err:#}");
+                }
+            }
+        }
         add_device(&mut self.api, devices, device)?;
         tracing::debug!(device, "krun_balloon_device_new: complete");
         Ok(())

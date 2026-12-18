@@ -17,6 +17,35 @@ use std::path::Path;
 /// Opaque libkrun object handle.
 pub type Handle = usize;
 
+/// Balloon device status returned by [`BalloonControl::status`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BalloonControlStatus {
+    pub target_pages: u32,
+    pub actual_pages: u32,
+    pub outstanding_pages: u64,
+    pub acked_features: u64,
+    pub generation: u64,
+    pub config_generation: u32,
+    /// True while the fork device is activated and owns its queues.
+    pub active: bool,
+    pub eligible: bool,
+    pub eligible_bytes: u64,
+    pub error: Option<String>,
+    pub inflate_completed: u64,
+    pub deflate_completed: u64,
+    pub migration_pages: u64,
+    pub discard_failures: u64,
+    pub protocol_errors: u64,
+}
+
+/// Cloneable, thread-safe balloon control usable while the VMM runs.
+pub trait BalloonControl: Send + Sync {
+    fn set_target_pages(&self, pages: u32) -> Result<()>;
+    fn status(&self) -> Result<BalloonControlStatus>;
+}
+
+pub type SharedBalloonControl = std::sync::Arc<dyn BalloonControl>;
+
 pub trait LibkrunApi {
     /// `krun_init_log`: host log target (stderr), level, style, options.
     fn init_log(&mut self, level: u32) -> Result<()>;
@@ -146,6 +175,13 @@ pub trait LibkrunApi {
     /// free-page-reporting queue, so this lets the guest hand freed pages back
     /// to the host; it never changes the VM's configured RAM size.
     fn balloon_device_new(&mut self) -> Result<Handle>;
+    /// `BalloonDevice::control`: a cloneable, thread-safe balloon control handle
+    /// usable while `vmm_run` blocks. Does not consume the device handle.
+    fn balloon_device_control(&mut self, _device: Handle) -> Result<SharedBalloonControl> {
+        Err(anyhow::Error::msg(
+            "balloon control is not supported by this backend",
+        ))
+    }
 
     /// `krun_rtc_device_new`: virtio-rtc, attached on every launch.
     ///

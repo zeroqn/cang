@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use crate::logging::{LogLevel, LogSettings};
 use crate::runtime::landlock::LandlockMode;
-use crate::runtime::launch::config::{AllocatorMode, GuestPermissions, NetworkMode, PulseServer};
+use crate::runtime::launch::config::{
+    AllocatorMode, BalloonMode, GuestPermissions, NetworkMode, PulseServer,
+};
 use crate::runtime::seccomp::{AuditMode, SeccompCommand, SeccompMode};
 use crate::runtime::vm::gpu::GpuMode;
 use crate::task_rootfs::TaskRootfsBackend;
@@ -349,6 +351,16 @@ pub(crate) struct Cli {
         long_help = "Start the guest's sched_ext scheduler (on|off, default on). `on` lets cang-guest-init start `scx_bpfland` from the image before the workload exists, which trades the stock fair scheduler for bpfland's earlier-deadline policy; `off` keeps the fair scheduler. A guest whose firmware predates `CONFIG_SCHED_CLASS_EXT`, or whose image has no `scx_bpfland`, boots either way and records why in /run/cang/scx.status."
     )]
     scx: Option<bool>,
+
+    #[arg(
+        long = "balloon",
+        value_name = "MODE",
+        value_parser = parse_balloon_arg,
+        default_value = "off",
+        help = "Enable opt-in automatic balloon inflation (auto or off, default off)",
+        long_help = "Enable opt-in automatic balloon inflation for this launch. Allowed values are auto and off; omission means off. Automatic inflation keeps cache reclaim first, requires explicit opt-in for this launch, and never changes the launch memory budget. There is no environment alias, no public manual target command, and attach/exec cannot change the mode. The host writes host-only state to <task-dir>/balloon.status."
+    )]
+    balloon: BalloonMode,
 
     #[arg(
         long,
@@ -839,6 +851,11 @@ pub(crate) enum CliAction {
 impl Cli {
     pub(crate) fn try_into_action(self) -> anyhow::Result<CliAction> {
         if let Some(command) = self.command.clone() {
+            if self.balloon.is_auto() {
+                return Err(anyhow::anyhow!(
+                    "--balloon=auto is only valid for a new launch, not subcommand `{command:?}`"
+                ));
+            }
             Ok(match command {
                 CliCommand::Disk { command } => {
                     command.validate()?;
@@ -1075,6 +1092,7 @@ impl Cli {
             negative_entry_millis: virtiofs_negative_entry(&self.virtiofs),
             wayland: self.wayland,
             scx_enabled: self.scx.unwrap_or(true),
+            balloon: self.balloon,
             workspace: self.workspace,
             waypipe: self.waypipe,
             publish: self.publish,
@@ -1143,6 +1161,8 @@ pub(crate) struct RuntimeOptions {
     pub(crate) wayland: bool,
     /// `--scx`: whether the guest is asked for a sched_ext scheduler.
     pub(crate) scx_enabled: bool,
+    /// `--balloon`: opt-in automatic balloon inflation for this launch.
+    pub(crate) balloon: BalloonMode,
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) waypipe: Option<Option<PathBuf>>,
     pub(crate) publish: Vec<String>,
@@ -1274,6 +1294,10 @@ fn parse_permissions_arg(value: &str) -> Result<GuestPermissions, String> {
 
 /// `--scx on|off`, with the spellings `parse_env_flag` already accepts elsewhere
 /// so a launch and a script can say the same thing.
+fn parse_balloon_arg(value: &str) -> Result<BalloonMode, String> {
+    BalloonMode::parse(value)
+}
+
 fn parse_scx_arg(value: &str) -> Result<bool, String> {
     match value.trim().to_ascii_lowercase().as_str() {
         "on" | "1" | "true" | "yes" => Ok(true),
@@ -3429,4 +3453,50 @@ fn virtiofs_option_rejects_unknown_keys_and_values() {
         Cli::try_parse_from(["cang", "--virtiofs=cache-symlinks:maybe", "--", "true"]).is_err()
     );
     assert!(Cli::try_parse_from(["cang", "--virtiofs=negative-entry:soon", "--", "true"]).is_err());
+}
+
+#[test]
+fn balloon_flag_accepts_only_auto_or_off_and_defaults_off() {
+    let default = Cli::try_parse_from(["cang", "--", "true"]).expect("plain launch parses");
+    assert_eq!(
+        default.try_into_runtime_options().unwrap().balloon,
+        crate::runtime::launch::config::BalloonMode::Off
+    );
+    let auto = Cli::try_parse_from(["cang", "--balloon=auto", "--", "true"]).expect("auto parses");
+    assert_eq!(
+        auto.try_into_runtime_options().unwrap().balloon,
+        crate::runtime::launch::config::BalloonMode::Auto
+    );
+    let off = Cli::try_parse_from(["cang", "--balloon", " OFF ", "--", "true"])
+        .expect("trimmed case-insensitive off parses");
+    assert_eq!(
+        off.try_into_runtime_options().unwrap().balloon,
+        crate::runtime::launch::config::BalloonMode::Off
+    );
+    for bad in ["on", "1", "true", "yes", "manual", ""] {
+        assert!(
+            Cli::try_parse_from(["cang", &format!("--balloon={bad}"), "--", "true"]).is_err(),
+            "balloon mode {bad:?} must be rejected"
+        );
+    }
+    // Attach and exec subcommands cannot set or change the mode.
+    assert!(Cli::try_parse_from(["cang", "attach", "--balloon=auto", "task-a"]).is_err());
+    assert!(Cli::try_parse_from(["cang", "exec", "--balloon=auto", "task-a"]).is_err());
+    let pre = Cli::try_parse_from(["cang", "--balloon=auto", "attach", "task-a"])
+        .expect("global parse succeeds");
+    assert!(pre.try_into_action().is_err());
+}
+
+#[test]
+fn balloon_flag_has_no_environment_alias() {
+    use clap::CommandFactory;
+    let command = Cli::command();
+    let arg = command
+        .get_arguments()
+        .find(|arg| arg.get_long() == Some("balloon"))
+        .expect("balloon flag exists");
+    assert!(
+        arg.get_env().is_none(),
+        "no environment alias may activate automatic balloon inflation"
+    );
 }

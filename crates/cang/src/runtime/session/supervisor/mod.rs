@@ -258,6 +258,7 @@ mod tests {
             workspace_relay: None,
             seccomp: Default::default(),
             landlock: Default::default(),
+            balloon: crate::runtime::session::balloon::BalloonMode::Off,
         }
     }
 

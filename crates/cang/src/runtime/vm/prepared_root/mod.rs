@@ -564,6 +564,7 @@ mod tests {
             exec: None,
             managed_session: None,
             workspace_relay: None,
+            balloon: crate::runtime::session::balloon::BalloonMode::Off,
         })
         .expect("config should build")
     }

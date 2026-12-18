@@ -1006,6 +1006,7 @@ mod tests {
             workspace_relay: None,
             seccomp: SeccompMode::Off,
             landlock: LandlockMode::Relax,
+            balloon: crate::runtime::session::balloon::BalloonMode::Off,
         }
     }
 

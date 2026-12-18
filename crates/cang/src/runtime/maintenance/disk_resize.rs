@@ -390,6 +390,7 @@ fn maintenance_launch_config(
         workspace_relay: None,
         seccomp: Default::default(),
         landlock: crate::runtime::landlock::LandlockMode::Off,
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
     })
 }
 

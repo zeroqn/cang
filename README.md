@@ -150,6 +150,21 @@ rootless Podman tooling for development.
   (`CANG_WORKER_CGROUP`), the VM worker is also placed in its own cgroup with the
   host's swap kept away from guest RAM so the host cannot swap a guest page
   blindly. Details in [Images and storage](docs/images-and-storage.md).
+- Opt-in automatic balloon inflation: `--balloon=auto` asks the guest to give
+  private anonymous RAM back to the host when host pressure persists after the
+  page-cache release above. `--balloon=off` is the default; omission and attach
+  or exec commands cannot change the mode. The host writes its state and last
+  reason to the host-only `<task-dir>/balloon.status` file and prints one notice
+  before attaching. Cache reclaim always comes first, guest health checks stop
+  or deflate inflation on distress, and two guests under the same host user
+  share one 256 MiB budget through a locked record in `/run/user/<uid>`. The
+  `CANG_MEMORY_RECLAIM=0` global opt-out disables both cache reclaim and
+  automatic inflation; `CANG_MEMORY_RECLAIM_IMAGES=0` only skips host image
+  cache reclaim. Unsupported RAM or device layouts, missing guest protection,
+  and unavailable coordination fall back to cache reclaim. See
+  [Usage](docs/usage.md#automatic-balloon-inflation); live benefit and
+  diagnostic recovery require separate validation before claiming a swap
+  reduction.
 - The guest keeps two of its vCPUs out of the workload's reach, so a build
   cannot take every core: `cargo`, `rustc` and whatever a `cang exec` command
   starts run on `0..N-3` while the interactive session keeps every vCPU
