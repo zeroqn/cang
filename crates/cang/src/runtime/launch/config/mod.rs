@@ -8,16 +8,17 @@ mod model;
 
 pub(crate) use components::mounts::validate_mounts;
 pub(crate) use components::resources::resolve_cpu_count;
+#[cfg(test)]
+pub(crate) use model::WORKSPACE_DISK_ID;
 pub(crate) use model::{
     AllocatorMode, BindMount, BindMountSourceKind, CANG_KRUN_CONFIG_PATH, CARGO_TAG, CARGO_TARGET,
     CORTEXKIT_TAG, CORTEXKIT_TARGET, DEFAULT_PULSE_BRIDGE_PORT, DEFAULT_WAYPIPE_PORT,
     DiskAttachment, ExecConfig, GUEST_REGISTRY_ADDR_ENV, GUEST_REGISTRY_TOKEN_ENV,
     GuestInitOverrideMount, GuestPermissions, HostNixOverlay, LaunchConfig, LaunchSpec,
     MANAGED_GUEST_KERNEL_CONSOLE_LOG, ManagedSessionConfig, NIX_TARGET, NetworkMode, PI_TAG,
-    PI_TARGET, PulseBridgeConfig, PulseServer, ROOT_IMAGE_DISK_ID, WORKSPACE_DISK_ID,
-    WORKSPACE_RELAY_PORT_NAME, WORKSPACE_RELAY_ROOT, WORKSPACE_TAG, WORKSPACE_TARGET,
-    WaypipeConfig, WorkspaceRelayConfig, ZVEC_GREP_TAG, ZVEC_GREP_TARGET, canonical_mount_target,
-    share_relative_target,
+    PI_TARGET, PulseBridgeConfig, PulseServer, ROOT_IMAGE_DISK_ID, WORKSPACE_RELAY_PORT_NAME,
+    WORKSPACE_RELAY_ROOT, WORKSPACE_TAG, WORKSPACE_TARGET, WaypipeConfig, WorkspaceRelayConfig,
+    ZVEC_GREP_TAG, ZVEC_GREP_TARGET, canonical_mount_target, share_relative_target,
 };
 
 #[cfg(test)]

@@ -2,14 +2,13 @@ use crate::logging::LogLevel;
 use crate::runtime::launch::config::{
     BindMount, CARGO_TAG, CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DiskAttachment,
     LaunchConfig, LaunchSpec, ManagedSessionConfig, NetworkMode, PI_TAG, PI_TARGET,
-    PulseBridgeConfig, ROOT_IMAGE_DISK_ID, WORKSPACE_DISK_ID, WORKSPACE_TAG, WORKSPACE_TARGET,
-    WaypipeConfig,
+    PulseBridgeConfig, WORKSPACE_TAG, WORKSPACE_TARGET, WaypipeConfig,
 };
 use crate::runtime::seccomp::{AuditMode, SeccompMode};
 use crate::runtime::vm::gpu::GpuMode;
 use crate::runtime::vm::libkrun::DirectLibkrunLauncher;
 use crate::runtime::vm::libkrun::launcher::{
-    GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND, PROFILE_KERNEL_CMDLINE_APPEND, disk_direct_io,
+    GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND, PROFILE_KERNEL_CMDLINE_APPEND,
     guest_nofile_rlimit_entry, root_bind_targets, with_audit_start_marker_hook_for_test,
 };
 use anyhow::{Result, anyhow, bail};
@@ -605,7 +604,7 @@ fn config() -> LaunchConfig {
             DiskAttachment {
                 id: "cang-nix".to_owned(),
                 path: Path::new("/state/cang-nix.raw").to_path_buf(),
-                read_only: false,
+                read_only: true,
             },
             DiskAttachment {
                 id: "cang-containers".to_owned(),
@@ -791,8 +790,9 @@ fn fake_api_records_direct_libkrun_v2_call_order() {
                 BLOCK_DEVICE_BASE,
                 "cang-nix".to_owned(),
                 "/state/cang-nix.raw".to_owned(),
-                false,
+                true,
             ),
+            Call::BlockDeviceSetDirectIo(BLOCK_DEVICE_BASE, true),
             Call::MmioDeviceManagerAdd(DEVICES, BLOCK_DEVICE_BASE),
             Call::BlockDeviceNew(
                 BLOCK_DEVICE_BASE + 1,
@@ -800,6 +800,7 @@ fn fake_api_records_direct_libkrun_v2_call_order() {
                 "/state/cang-containers.raw".to_owned(),
                 false,
             ),
+            Call::BlockDeviceSetDirectIo(BLOCK_DEVICE_BASE + 1, true),
             Call::MmioDeviceManagerAdd(DEVICES, BLOCK_DEVICE_BASE + 1),
             Call::VsockDeviceNew(3, 1),
             Call::MmioDeviceManagerAdd(DEVICES, VSOCK),
@@ -1850,32 +1851,5 @@ fn root_bind_targets_skips_share_only_grafts() {
         targets.len(),
         2,
         "only the ordinary grafts survive: {targets:?}"
-    );
-}
-
-/// Direct I/O is for the disk a task writes to. The root image and the `/nix` lower
-/// are read-only and read-heavy, so a read regression there would confound the very
-/// measurement this switch exists for.
-#[test]
-fn direct_io_applies_to_the_writable_workspace_disk_only() {
-    assert!(
-        disk_direct_io(WORKSPACE_DISK_ID, false, true),
-        "the workspace disk is the one a task writes to"
-    );
-    assert!(
-        !disk_direct_io(WORKSPACE_DISK_ID, false, false),
-        "the switch is off unless the environment asks for it"
-    );
-    assert!(
-        !disk_direct_io(WORKSPACE_DISK_ID, true, true),
-        "a read-only workspace disk has no writes to stabilise"
-    );
-    assert!(
-        !disk_direct_io(ROOT_IMAGE_DISK_ID, true, true),
-        "the root image is read-only and read-heavy"
-    );
-    assert!(
-        !disk_direct_io("cang-containers", false, true),
-        "other writable disks keep the cached path"
     );
 }
