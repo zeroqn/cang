@@ -62,9 +62,14 @@ pub(crate) fn run_helper_process(
         None
     };
     let launcher_host_uid = unsafe { libc::geteuid() };
+    #[cfg(feature = "balloon-diagnostic")]
+    let diagnostic_launch =
+        std::env::var_os(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV).is_some();
+    #[cfg(not(feature = "balloon-diagnostic"))]
+    let diagnostic_launch = false;
     let mut balloon_coord_guard = None;
     let mut balloon_known_fallback = None;
-    if config.balloon.is_auto() {
+    if config.balloon.is_auto() && !diagnostic_launch {
         if global_reclaim_disabled() {
             balloon_known_fallback = Some(FallbackReason::GlobalOptOut);
         } else if config.gpu_mode != GpuMode::Off || config.workspace_relay.is_some() {
@@ -159,6 +164,15 @@ pub(crate) fn run_helper_process(
         )
         })
     })?;
+    #[cfg(feature = "balloon-diagnostic")]
+    if let Some(raw) = std::env::var(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+    {
+        // The helper inherited its copy; the launcher must not retain one.
+        // SAFETY: the descriptor was inherited for this one handoff.
+        unsafe { libc::close(raw) };
+    }
     if let Some(pipe) = &mut ready_pipe {
         pipe.close_parent_writer();
     }
@@ -931,6 +945,15 @@ fn helper_env(
         // in-process vrend, not by the standalone render server, so this opt-in
         // has to reach the helper (and the VM worker forked from it).
         env.push((OsString::from(VREND_GBM_LAYOUT_ENV), OsString::from("1")));
+    }
+    #[cfg(feature = "balloon-diagnostic")]
+    if let Some(value) =
+        std::env::var_os(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV)
+    {
+        env.push((
+            OsString::from(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV),
+            value,
+        ));
     }
     // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port lives
     // in the launcher, so its directory has to survive the helper exec and the

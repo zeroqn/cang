@@ -412,6 +412,10 @@ impl DiagnosticSession {
         self.target_pages
     }
 
+    pub(crate) fn actual_pages(&self) -> u64 {
+        self.actual_pages
+    }
+
     pub(crate) fn lockout(&self) -> bool {
         self.lockout
     }
@@ -426,6 +430,18 @@ impl DiagnosticSession {
 
     pub(crate) fn take_clear_request(&mut self) -> Option<DiagnosticClearReason> {
         self.pending_clear.take()
+    }
+
+    pub(crate) fn last_sequence(&self) -> u64 {
+        self.last_sequence
+    }
+
+    pub(crate) fn active_grant(&self) -> Option<GrantId> {
+        self.active_grant
+    }
+
+    pub(crate) fn cleared_at_ms(&self) -> Option<u64> {
+        self.cleared_at_ms
     }
 
     fn fail(&mut self, err: DiagnosticError) -> DiagnosticError {

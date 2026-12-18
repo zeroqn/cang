@@ -122,6 +122,44 @@ fn run_helper_profiled_inner(
         task_state_dir.display().to_string(),
     );
     let auto_requested = config.balloon.is_auto();
+    #[cfg(feature = "balloon-diagnostic")]
+    let diagnostic_fd = {
+        let raw = std::env::var(balloon_runtime::DIAGNOSTIC_FD_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        match raw {
+            Some(raw) => {
+                if !auto_requested
+                    || config.ram_mib != 6144
+                    || config.gpu_mode != GpuMode::Off
+                    || config.workspace_relay.is_some()
+                    || !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096
+                    || config.exec.is_none()
+                {
+                    anyhow::bail!(
+                        "balloon diagnostic requires --balloon=auto, 6 GiB RAM, 4 KiB Linux x86_64, no GPU or workspace relay, and a guest exec channel"
+                    );
+                }
+                let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
+                if flags < 0
+                    || unsafe { libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+                {
+                    anyhow::bail!("balloon diagnostic descriptor is not valid");
+                }
+                let status_flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+                if status_flags >= 0 {
+                    unsafe { libc::fcntl(raw, libc::F_SETFL, status_flags | libc::O_NONBLOCK) };
+                }
+                // SAFETY: the inherited descriptor is owned by this helper.
+                Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
+            }
+            None => None,
+        }
+    };
+    #[cfg(not(feature = "balloon-diagnostic"))]
+    let diagnostic_fd: Option<std::os::fd::OwnedFd> = None;
+    let diagnostic_requested = diagnostic_fd.is_some();
     let launch_id = format!(
         "{}-{}",
         task_state_dir
@@ -139,7 +177,7 @@ fn run_helper_profiled_inner(
         .or_else(|| identity::required_guest_config_u32(&config, "CANG_HOST_UID").ok())
         .unwrap_or_else(|| unsafe { libc::geteuid() });
     let mut balloon_coord_fd: Option<OwnedFd> = None;
-    if auto_requested && !balloon_runtime::global_reclaim_disabled() {
+    if auto_requested && !diagnostic_requested && !balloon_runtime::global_reclaim_disabled() {
         let coord_raw = std::env::var(balloon_runtime::COORD_FD_ENV)
             .ok()
             .and_then(|value| value.trim().parse::<i32>().ok());
@@ -173,7 +211,7 @@ fn run_helper_profiled_inner(
         .context("failed to start cang host Pulse bridge")?;
     let mut balloon_fallback: Option<crate::runtime::session::balloon::FallbackReason> = None;
     let mut balloon_active = auto_requested;
-    if auto_requested {
+    if auto_requested && !diagnostic_requested {
         if balloon_runtime::global_reclaim_disabled() {
             balloon_active = false;
             balloon_fallback = Some(crate::runtime::session::balloon::FallbackReason::GlobalOptOut);
@@ -212,7 +250,7 @@ fn run_helper_profiled_inner(
             }
         }
     }
-    if auto_requested && balloon_active && balloon_coord_fd.is_none() {
+    if auto_requested && !diagnostic_requested && balloon_active && balloon_coord_fd.is_none() {
         balloon_active = false;
         balloon_fallback =
             Some(crate::runtime::session::balloon::FallbackReason::UnavailableCoordination);
@@ -329,6 +367,8 @@ fn run_helper_profiled_inner(
             coord_fd: balloon_coord_fd.take(),
             launch_id: launch_id.clone(),
             launch_numeric,
+            #[cfg(feature = "balloon-diagnostic")]
+            diagnostic_fd,
         })
     } else {
         None

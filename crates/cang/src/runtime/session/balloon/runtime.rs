@@ -69,7 +69,14 @@ pub(crate) struct AutoTarget {
     pub(crate) coord_fd: Option<OwnedFd>,
     pub(crate) launch_id: String,
     pub(crate) launch_numeric: u64,
+    #[cfg(feature = "balloon-diagnostic")]
+    pub(crate) diagnostic_fd: Option<OwnedFd>,
 }
+
+#[cfg(feature = "balloon-diagnostic")]
+pub(crate) const DIAGNOSTIC_FD_ENV: &str = "CANG_BALLOON_DIAG_FD";
+#[cfg(feature = "balloon-diagnostic")]
+pub(crate) const WORKER_DIAGNOSTIC_ENV: &str = "CANG_BALLOON_WORKER_DIAG";
 
 /// Launcher-side coordinator directory preparation. The returned descriptor is
 /// kept open across the helper exec and passed by number; the helper verifies
@@ -555,7 +562,25 @@ fn worker_control_loop(
     let pid = std::process::id();
     let (initial, initial_err) = status_from_control(control.as_ref());
     let generation = initial.as_ref().map(|s| s.generation).unwrap_or(0);
+    #[cfg(feature = "balloon-diagnostic")]
+    let mut state = if std::env::var_os(WORKER_DIAGNOSTIC_ENV).is_some() {
+        WorkerState::with_limits(
+            launch_id,
+            generation,
+            super::DIAGNOSTIC_WORKER_CLEAR_MS,
+            super::DIAGNOSTIC_WORKER_CLEAR_MS,
+        )
+    } else {
+        WorkerState::new_automatic(launch_id, generation)
+    };
+    #[cfg(not(feature = "balloon-diagnostic"))]
     let mut state = WorkerState::new_automatic(launch_id, generation);
+    tracing::debug!(
+        fd,
+        generation,
+        control = control.is_some(),
+        "balloon worker control loop starting"
+    );
     let mut reader = NonblockingFrameReader::new(fd);
     let mut report_buf: Vec<u8> = Vec::new();
     let mut report_offset = 0usize;
@@ -597,11 +622,13 @@ fn worker_control_loop(
                     },
                     Ok(ReadOutcome::WouldBlock) => break,
                     Ok(ReadOutcome::Closed) => {
+                        tracing::debug!(fd, "balloon worker control fd reached EOF");
                         closed = true;
                         state.note_control_lost();
                         break;
                     }
                     Err(err) => {
+                        tracing::debug!(fd, %err, "balloon worker control read error");
                         last_error = Some(err.to_string());
                         closed = true;
                         state.note_control_lost();
@@ -810,6 +837,40 @@ pub(crate) struct AutoWatcher {
     worker_overflow: bool,
     deferred_cache_attempted: bool,
     deferred_cache_replied: bool,
+    #[cfg(feature = "balloon-diagnostic")]
+    diagnostic: Option<DiagnosticRuntime>,
+}
+
+#[cfg(feature = "balloon-diagnostic")]
+struct DiagnosticRuntime {
+    _fd: OwnedFd,
+    io: super::diagnostic::DiagnosticSocketIo,
+    session: Option<super::diagnostic::DiagnosticSession>,
+    worker_sequence: u64,
+    last_inflate: u64,
+    last_actual: u64,
+    last_target_sent: u64,
+    previous_progress: u64,
+    initial_heartbeat_sent: bool,
+    driver_closed: bool,
+    clear_sent: bool,
+    last_health_query_ms: u64,
+}
+
+#[cfg(feature = "balloon-diagnostic")]
+fn worker_clear_reason(
+    reason: &super::diagnostic::DiagnosticClearReason,
+) -> super::worker::WorkerClearReason {
+    use super::diagnostic::DiagnosticClearReason as D;
+    use super::worker::WorkerClearReason as W;
+    match reason {
+        D::HelperClear => W::HelperClear,
+        D::DriverDisconnect | D::HelperLost | D::DriverLost => W::PermissionExpired,
+        D::CompletionTimeout => W::CompletionTimeout,
+        D::HoldComplete | D::WorkerClear => W::HoldExpired,
+        D::GuestDistress => W::GuestDistress,
+        D::DeviceError | D::ProtocolError => W::DeviceError,
+    }
 }
 
 fn safe_headroom_for(metrics: Option<&super::health::HealthMetrics>) -> u64 {
@@ -856,8 +917,38 @@ fn recovery_evidence_from(
     }
 }
 
+#[cfg(feature = "balloon-diagnostic")]
+fn message_authority_id(message: &super::diagnostic::DiagnosticMessage) -> u64 {
+    use super::diagnostic::DiagnosticMessage as M;
+    match message {
+        M::DriverHeartbeat { authority_id, .. }
+        | M::HelperHeartbeat { authority_id, .. }
+        | M::SetTarget { authority_id, .. }
+        | M::Clear { authority_id, .. }
+        | M::Disconnect { authority_id, .. } => *authority_id,
+    }
+}
+
 impl AutoWatcher {
     pub(crate) fn new(target: AutoTarget, worker_pid: Option<i32>) -> Self {
+        #[cfg(feature = "balloon-diagnostic")]
+        let diagnostic = target.diagnostic_fd.map(|fd| {
+            let raw = fd.as_raw_fd();
+            DiagnosticRuntime {
+                _fd: fd,
+                io: super::diagnostic::DiagnosticSocketIo::new(raw),
+                session: None,
+                worker_sequence: 0,
+                last_inflate: 0,
+                last_actual: 0,
+                last_target_sent: 0,
+                previous_progress: 0,
+                initial_heartbeat_sent: false,
+                driver_closed: false,
+                clear_sent: false,
+                last_health_query_ms: 0,
+            }
+        });
         let read_boot = read_boot_id();
         let coord_path = CoordStore::default_dir(target.host_uid);
         let coord = match (target.coord_fd, read_boot.as_deref()) {
@@ -877,12 +968,16 @@ impl AutoWatcher {
             (None, _) => None,
         };
         let host_boot_id = read_boot.unwrap_or_default();
-        let initial_state = if coord.is_some() {
+        #[cfg(feature = "balloon-diagnostic")]
+        let diagnostic_active = diagnostic.is_some();
+        #[cfg(not(feature = "balloon-diagnostic"))]
+        let diagnostic_active = false;
+        let initial_state = if coord.is_some() || diagnostic_active {
             BalloonState::Waiting
         } else {
             BalloonState::Fallback
         };
-        let initial_reason = if coord.is_some() {
+        let initial_reason = if coord.is_some() || diagnostic_active {
             None
         } else {
             Some(FallbackReason::UnavailableCoordination)
@@ -934,7 +1029,18 @@ impl AutoWatcher {
             worker_overflow: false,
             deferred_cache_attempted: false,
             deferred_cache_replied: false,
+            #[cfg(feature = "balloon-diagnostic")]
+            diagnostic,
         }
+    }
+
+    pub(crate) fn diagnostic_tick_interval(&self) -> Option<std::time::Duration> {
+        #[cfg(feature = "balloon-diagnostic")]
+        if self.diagnostic.is_some() {
+            return Some(std::time::Duration::from_millis(100));
+        }
+        let _ = self;
+        None
     }
 
     fn publish_status(&mut self) {
@@ -1058,19 +1164,29 @@ impl AutoWatcher {
                 break;
             } else {
                 self.worker_recv.extend_from_slice(&buf[..rc as usize]);
-                if self.worker_recv.len() > super::worker::MAX_QUEUED_WRITE_BYTES {
+                while let Some(pos) = self.worker_recv.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = self.worker_recv.drain(..=pos).collect();
+                    if line.len() > super::worker::MAX_FRAME_BYTES + 1 {
+                        self.worker_overflow = true;
+                        self.worker_closed = true;
+                        self.worker_recv.clear();
+                        break;
+                    }
+                    if let Ok(report) =
+                        serde_json::from_slice::<WorkerReport>(&line[..line.len() - 1])
+                    {
+                        self.worker_report = Some(report);
+                        self.worker_hello_deferred = false;
+                    }
+                }
+                if self.worker_overflow
+                    || self.worker_recv.len() > super::worker::MAX_QUEUED_WRITE_BYTES
+                {
                     self.worker_recv.clear();
                     self.worker_overflow = true;
                     self.worker_closed = true;
                     break;
                 }
-            }
-        }
-        while let Some(pos) = self.worker_recv.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.worker_recv.drain(..=pos).collect();
-            if let Ok(report) = serde_json::from_slice::<WorkerReport>(&line[..line.len() - 1]) {
-                self.worker_report = Some(report);
-                self.worker_hello_deferred = false;
             }
         }
         // Worker status also catches a closed worker channel.
@@ -1099,6 +1215,333 @@ impl AutoWatcher {
             tracing::debug!("balloon cache reply registration failed: {err}");
             self.note_clear_reason(ClearReason::SharedRecordUnsafe);
         }
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    fn send_diag_helper_heartbeat(&mut self, diag: &mut DiagnosticRuntime, now_ms: u64) {
+        let Some(session) = diag.session.as_mut() else {
+            return;
+        };
+        let authority = session.authority().clone();
+        let sequence = session.last_sequence().saturating_add(1);
+        let message = super::diagnostic::DiagnosticMessage::HelperHeartbeat {
+            sequence,
+            authority_id: authority.authority_id,
+            launch_id: authority.launch_id,
+            guest_boot_id: authority.guest_boot_id,
+            device_generation: authority.device_generation,
+            now_ms,
+        };
+        if session.apply_message(&message, now_ms).is_ok() {
+            let _ = diag.io.queue(&message);
+            let _ = diag.io.flush();
+        }
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    fn update_diagnostic_status(&mut self, now_ms: u64) {
+        let Some(diag) = self.diagnostic.as_ref() else {
+            return;
+        };
+        let Some(session) = diag.session.as_ref() else {
+            self.status.state = BalloonState::Waiting;
+            self.status.reason = None;
+            self.status.target_bytes = 0;
+            self.status.actual_bytes = 0;
+            self.status.retired_bytes = 0;
+            self.status.updated_unix_ms = unix_ms();
+            let key = (
+                self.status.state,
+                self.status.reason,
+                self.status.target_bytes,
+                self.status.actual_bytes,
+                self.status.retired_bytes,
+            );
+            if self.last_status_key != Some(key) && !self.status_failed {
+                match super::write_status_for_uid(&self.task_dir, &self.status, self.host_uid) {
+                    Ok(_) => self.last_status_key = Some(key),
+                    Err(_err) => self.status_failed = true,
+                }
+            }
+            return;
+        };
+        let target_pages = session.target_pages();
+        let target_bytes = target_pages.saturating_mul(PAGE_SIZE_BYTES);
+        let actual_bytes = session.actual_pages().saturating_mul(PAGE_SIZE_BYTES);
+        self.status.target_bytes = target_bytes;
+        self.status.actual_bytes = actual_bytes;
+        self.status.retired_bytes = 0;
+        self.status.state = if target_pages != 0 {
+            BalloonState::Active
+        } else if session.cleared_at_ms().is_some() {
+            BalloonState::Clearing
+        } else {
+            BalloonState::Waiting
+        };
+        self.status.reason = None;
+        self.status.updated_unix_ms = unix_ms();
+        let _ = now_ms;
+        let key = (
+            self.status.state,
+            self.status.reason,
+            self.status.target_bytes,
+            self.status.actual_bytes,
+            self.status.retired_bytes,
+        );
+        if self.last_status_key == Some(key) || self.status_failed {
+            return;
+        }
+        match super::write_status_for_uid(&self.task_dir, &self.status, self.host_uid) {
+            Ok(_) => self.last_status_key = Some(key),
+            Err(err) => {
+                self.status_failed = true;
+                tracing::warn!("balloon diagnostic status failed: {err:#}");
+            }
+        }
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    fn on_diagnostic_tick(&mut self, now_ms: u64) {
+        let Some(mut diag) = self.diagnostic.take() else {
+            return;
+        };
+        let now_ms = now_ms.max(monotonic_ms());
+        if now_ms.saturating_sub(diag.last_health_query_ms) >= 1000 {
+            diag.last_health_query_ms = now_ms;
+            let _ = self.query_health(now_ms);
+        }
+        // Build the session once the worker report and guest boot identity exist.
+        if diag.session.is_none() {
+            let boot = self
+                .health_tracker
+                .as_ref()
+                .map(|tracker| tracker.guest_boot_id().to_owned())
+                .unwrap_or_default();
+            let ready = self.worker_report.as_ref().is_some_and(|report| {
+                report.eligible
+                    && report.active
+                    && (report.acked_features & REQUIRED_BALLOON_FEATURES)
+                        == REQUIRED_BALLOON_FEATURES
+            });
+            if !boot.is_empty() && ready {
+                let report = self.worker_report.as_ref().expect("worker report");
+                let authority = super::diagnostic::DiagnosticAuthority {
+                    authority_id: self.launch_numeric,
+                    launch_id: self.launch_id.clone(),
+                    guest_boot_id: boot,
+                    device_generation: report.generation,
+                };
+                match super::diagnostic::DiagnosticSession::new(authority) {
+                    Ok(session) => {
+                        tracing::debug!("balloon diagnostic session ready");
+                        diag.last_inflate = report.inflate_completed_pages;
+                        diag.last_actual = report.actual_pages;
+                        diag.session = Some(session);
+                    }
+                    Err(err) => {
+                        tracing::debug!("balloon diagnostic session refused: {err}");
+                    }
+                }
+            }
+        }
+        if diag.session.is_none() {
+            tracing::debug!(
+                health_seen = self.health_tracker.is_some(),
+                boot_present = self
+                    .health_tracker
+                    .as_ref()
+                    .is_some_and(|t| !t.guest_boot_id().is_empty()),
+                worker_report = self.worker_report.is_some(),
+                worker_eligible = self.worker_report.as_ref().is_some_and(|r| r.eligible),
+                worker_active = self.worker_report.as_ref().is_some_and(|r| r.active),
+                worker_generation = self.worker_report.as_ref().map(|r| r.generation),
+                worker_features = self.worker_report.as_ref().map(|r| r.acked_features),
+                worker_error = self.last_worker_error.as_deref(),
+                "balloon diagnostic waiting for session readiness"
+            );
+            self.update_diagnostic_status(now_ms);
+            self.diagnostic = Some(diag);
+            return;
+        }
+        // Propagate device progress into the diagnostic state.
+        if let Some(report) = self.worker_report.clone() {
+            let session = diag.session.as_mut().expect("session");
+            let delta_inflate = report
+                .inflate_completed_pages
+                .saturating_sub(diag.last_inflate);
+            if delta_inflate > 0 && session.target_pages() != 0 {
+                let _ = session.note_inflate_complete(delta_inflate, now_ms);
+                diag.last_inflate = report.inflate_completed_pages;
+            }
+            if report.actual_pages != diag.last_actual {
+                let _ = session.note_actual(report.actual_pages, now_ms);
+                diag.last_actual = report.actual_pages;
+            }
+            session.note_outstanding(report.outstanding_pages);
+        }
+        // Read driver messages without blocking.
+        if !diag.driver_closed {
+            loop {
+                match diag.io.poll() {
+                    Ok(super::diagnostic::DiagnosticReadOutcome::Message(message)) => {
+                        let authorization_id = message_authority_id(&message);
+                        tracing::debug!(?message, "balloon diagnostic driver message");
+                        let result = diag
+                            .session
+                            .as_mut()
+                            .expect("session")
+                            .apply_message(&message, now_ms);
+                        match result {
+                            Ok(_tick) => {
+                                match &message {
+                                    super::diagnostic::DiagnosticMessage::SetTarget {
+                                        target_pages,
+                                        ..
+                                    } => {
+                                        let session = diag.session.as_mut().expect("session");
+                                        if *target_pages == 0 {
+                                            self.send_diag_worker_clear(&mut diag, now_ms);
+                                        } else if let Some(grant) = session.active_grant() {
+                                            let authority = session.authority().clone();
+                                            diag.worker_sequence =
+                                                diag.worker_sequence.saturating_add(1);
+                                            let accepted_at_ms = now_ms;
+                                            let msg = super::worker::ControlMessage::SetTarget {
+                                                sequence: diag.worker_sequence,
+                                                launch_id: authority.launch_id,
+                                                device_generation: authority.device_generation,
+                                                grant_id: grant,
+                                                target_pages: *target_pages,
+                                                accepted_at_ms,
+                                                completion_deadline_ms: accepted_at_ms
+                                                    + super::COMPLETION_DEADLINE_MS,
+                                                hold_deadline_ms: accepted_at_ms
+                                                    + super::DIAGNOSTIC_WORKER_CLEAR_MS,
+                                                permission_expires_at_ms: accepted_at_ms
+                                                    + super::DIAGNOSTIC_LIVENESS_WINDOW_MS,
+                                            };
+                                            diag.last_target_sent = *target_pages;
+                                            diag.clear_sent = false;
+                                            diag.previous_progress = self
+                                                .last_guest_health
+                                                .as_ref()
+                                                .map(|h| h.workload_progress)
+                                                .unwrap_or(0);
+                                            self.send_message(msg);
+                                        }
+                                    }
+                                    super::diagnostic::DiagnosticMessage::Clear { .. } => {
+                                        self.send_diag_worker_clear(&mut diag, now_ms);
+                                    }
+                                    super::diagnostic::DiagnosticMessage::DriverHeartbeat {
+                                        ..
+                                    } if diag
+                                        .session
+                                        .as_ref()
+                                        .is_some_and(|s| s.target_pages() != 0) =>
+                                    {
+                                        self.send_diag_permission_refresh(&mut diag, now_ms);
+                                    }
+                                    _ => {}
+                                }
+                                self.send_diag_helper_heartbeat(&mut diag, now_ms);
+                            }
+                            Err(err) => {
+                                tracing::debug!("balloon diagnostic message refused: {err}");
+                            }
+                        }
+                        let _ = authorization_id;
+                    }
+                    Ok(super::diagnostic::DiagnosticReadOutcome::WouldBlock) => break,
+                    Ok(super::diagnostic::DiagnosticReadOutcome::Closed) => {
+                        diag.driver_closed = true;
+                        let (sequence, authority) = {
+                            let session = diag.session.as_ref().expect("session");
+                            (
+                                session.last_sequence().saturating_add(1),
+                                session.authority().clone(),
+                            )
+                        };
+                        let disconnect = super::diagnostic::DiagnosticMessage::Disconnect {
+                            sequence,
+                            request_id: 0,
+                            authority_id: authority.authority_id,
+                            launch_id: authority.launch_id,
+                            guest_boot_id: authority.guest_boot_id,
+                            device_generation: authority.device_generation,
+                        };
+                        let _ = diag
+                            .session
+                            .as_mut()
+                            .expect("session")
+                            .apply_message(&disconnect, now_ms);
+                        self.send_diag_worker_clear(&mut diag, now_ms);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::debug!("balloon diagnostic socket read failed: {err}");
+                        break;
+                    }
+                }
+            }
+        }
+        if !diag.initial_heartbeat_sent && diag.session.is_some() {
+            diag.initial_heartbeat_sent = true;
+            self.send_diag_helper_heartbeat(&mut diag, now_ms);
+        }
+        // Deadlines, hold completion and recovery.
+        let tick = diag.session.as_mut().expect("session").tick(now_ms);
+        if tick.clear_requested && !diag.clear_sent {
+            self.send_diag_worker_clear(&mut diag, now_ms);
+        }
+        if let Some(reason) = diag.session.as_mut().expect("session").take_clear_request() {
+            tracing::debug!(?reason, "balloon diagnostic clear requested");
+        }
+        self.update_diagnostic_status(now_ms);
+        self.diagnostic = Some(diag);
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    fn send_diag_worker_clear(&mut self, diag: &mut DiagnosticRuntime, now_ms: u64) {
+        if diag.clear_sent {
+            return;
+        }
+        let Some(session) = diag.session.as_mut() else {
+            return;
+        };
+        let authority = session.authority().clone();
+        let grant = session.active_grant();
+        let reason = session
+            .take_clear_request()
+            .map(|r| worker_clear_reason(&r))
+            .unwrap_or(super::worker::WorkerClearReason::HelperClear);
+        diag.worker_sequence = diag.worker_sequence.saturating_add(1);
+        let message = super::worker::ControlMessage::Clear {
+            sequence: diag.worker_sequence,
+            launch_id: authority.launch_id,
+            device_generation: authority.device_generation,
+            grant_id: grant,
+            reason,
+        };
+        diag.clear_sent = true;
+        self.send_message(message);
+        let _ = now_ms;
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    fn send_diag_permission_refresh(&mut self, diag: &mut DiagnosticRuntime, now_ms: u64) {
+        let Some(session) = diag.session.as_mut() else {
+            return;
+        };
+        let authority = session.authority().clone();
+        diag.worker_sequence = diag.worker_sequence.saturating_add(1);
+        let message = super::worker::ControlMessage::UpdatePermission {
+            sequence: diag.worker_sequence,
+            launch_id: authority.launch_id,
+            device_generation: authority.device_generation,
+            permission_expires_at_ms: now_ms + super::DIAGNOSTIC_LIVENESS_WINDOW_MS,
+        };
+        self.send_message(message);
     }
 
     fn query_health(&mut self, now_ms: u64) -> u64 {
@@ -1386,6 +1829,11 @@ impl AutoWatcher {
     pub(crate) fn on_tick(&mut self, input: &AutoTickInput, now_ms: u64) {
         let mut now_ms = now_ms.max(monotonic_ms());
         self.poll_worker();
+        #[cfg(feature = "balloon-diagnostic")]
+        if self.diagnostic.is_some() {
+            self.on_diagnostic_tick(now_ms);
+            return;
+        }
         if self.worker_closed || self.worker_overflow {
             self.note_clear_reason(ClearReason::LostEvidence);
         }

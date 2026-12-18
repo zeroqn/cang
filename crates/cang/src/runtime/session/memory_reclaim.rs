@@ -310,7 +310,15 @@ impl Watch {
         let mut guest_reader = WorkerPressureReader::new();
         let mut budget = ReleaseBudget::new(RELEASE_WINDOW);
         let mut last_reclaim: Option<Instant> = None;
-        while !wait_until_next_sample(&stop) {
+        loop {
+            let interval = self
+                .balloon
+                .as_ref()
+                .and_then(|balloon| balloon.diagnostic_tick_interval())
+                .unwrap_or(SAMPLE_INTERVAL);
+            if wait_for_sample(&stop, interval) {
+                break;
+            }
             let host = match host_reader.sample() {
                 Ok(sample) => sample,
                 Err(err) => {
@@ -921,8 +929,8 @@ impl ReleaseBudget {
 
 /// Sleeps for one sample interval, returning `true` once the watcher is asked to
 /// stop.
-fn wait_until_next_sample(stop: &AtomicBool) -> bool {
-    let deadline = Instant::now() + SAMPLE_INTERVAL;
+fn wait_for_sample(stop: &AtomicBool, interval: Duration) -> bool {
+    let deadline = Instant::now() + interval;
     loop {
         if stop.load(Ordering::Relaxed) {
             return true;

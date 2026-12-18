@@ -211,6 +211,19 @@ fn add_balloon_worker_env(
     balloon_launch_id: Option<&str>,
 ) {
     command.env_remove(CONTROL_FD_ENV).env_remove(LAUNCH_ID_ENV);
+    #[cfg(feature = "balloon-diagnostic")]
+    {
+        command.env_remove(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV);
+        if balloon_fd.is_some()
+            && std::env::var_os(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV)
+                .is_some()
+        {
+            command.env(
+                crate::runtime::session::balloon::runtime::WORKER_DIAGNOSTIC_ENV,
+                "1",
+            );
+        }
+    }
     if let Some(fd) = balloon_fd {
         command.env(CONTROL_FD_ENV, fd.to_string());
     }
