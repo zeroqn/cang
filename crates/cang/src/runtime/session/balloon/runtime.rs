@@ -44,6 +44,8 @@ pub(crate) const LAUNCH_ID_ENV: &str = "CANG_BALLOON_LAUNCH_ID";
 
 const MARKER_NAME: &str = "balloon-health.status";
 const HEALTH_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+#[cfg(feature = "balloon-diagnostic")]
+const REUSE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_POLL: Duration = Duration::from_millis(25);
 
 /// Controlled input from the memory watcher: host memory, host PSI and the
@@ -410,6 +412,43 @@ fn query_guest_health(
     }
 }
 
+#[cfg(feature = "balloon-diagnostic")]
+fn query_guest_reuse_probe(
+    exec_socket: &Path,
+    launch_id: u64,
+    request_id: u64,
+    device_generation: u64,
+    expected_pfns: &[u32],
+) -> Result<cang_exec_protocol::GuestReuseProbeReport> {
+    let mut stream = connect_guest_socket(exec_socket)?;
+    stream.set_read_timeout(Some(REUSE_PROBE_TIMEOUT))?;
+    stream.set_write_timeout(Some(REUSE_PROBE_TIMEOUT))?;
+    write_frame(
+        &mut stream,
+        &Frame::Hello {
+            version: PROTOCOL_VERSION,
+        },
+    )?;
+    match read_frame(&mut stream)? {
+        Some(Frame::Ready) => {}
+        other => bail!("unexpected guest reuse probe hello reply: {other:?}"),
+    }
+    write_frame(
+        &mut stream,
+        &Frame::ReuseProbe {
+            launch_id,
+            request_id,
+            device_generation,
+            expected_pfns: expected_pfns.to_vec(),
+        },
+    )?;
+    match read_frame(&mut stream)? {
+        Some(Frame::ReuseProbeReport(report)) => Ok(report),
+        Some(Frame::Error(message)) => bail!("guest reuse probe error: {message}"),
+        other => bail!("unexpected guest reuse probe reply: {other:?}"),
+    }
+}
+
 fn map_health_report(
     launch_id: &str,
     report: &cang_exec_protocol::GuestHealthReport,
@@ -491,6 +530,12 @@ pub(crate) struct WorkerReport {
     pub(crate) completion_confirmed: bool,
     pub(crate) lockout: bool,
     pub(crate) error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) clear_return_pages: Vec<u32>,
+    #[serde(default)]
+    pub(crate) clear_return_epoch: u64,
+    #[serde(default)]
+    pub(crate) clear_return_ambiguous: bool,
 }
 
 fn set_nonblocking(fd: RawFd) -> Result<()> {
@@ -590,6 +635,10 @@ fn worker_control_loop(
     let mut sent = false;
     let mut closed = false;
     let mut last_send_ms = 0u64;
+    #[cfg(feature = "balloon-diagnostic")]
+    let mut last_clear_return_epoch = 0u64;
+    #[cfg(feature = "balloon-diagnostic")]
+    let mut pending_clear_return: Option<(u64, bool, Vec<u32>)> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let now = monotonic_ms();
@@ -696,7 +745,26 @@ fn worker_control_loop(
                         last_error = Some(err.to_string());
                     }
                     tick = state.tick(now);
+                    #[cfg(feature = "balloon-diagnostic")]
+                    if status.target_pages == 0
+                        && status.actual_pages == 0
+                        && status.outstanding_pages == 0
+                        && let Ok(clear) = control.last_clear_return()
+                        && clear.epoch != last_clear_return_epoch
+                    {
+                        last_clear_return_epoch = clear.epoch;
+                        pending_clear_return = Some((clear.epoch, clear.ambiguous, clear.pages));
+                    }
                 }
+                #[cfg(feature = "balloon-diagnostic")]
+                let (clear_return_epoch, clear_return_ambiguous, clear_return_pages) =
+                    pending_clear_return
+                        .as_ref()
+                        .map(|(epoch, ambiguous, pages)| (*epoch, *ambiguous, pages.clone()))
+                        .unwrap_or((0u64, false, Vec::new()));
+                #[cfg(not(feature = "balloon-diagnostic"))]
+                let (clear_return_epoch, clear_return_ambiguous, clear_return_pages) =
+                    (0u64, false, Vec::new());
                 let report = WorkerReport {
                     pid,
                     start_time,
@@ -716,7 +784,12 @@ fn worker_control_loop(
                     completion_confirmed: tick.completion_confirmed,
                     lockout: state.lockout(),
                     error: last_error.clone().or_else(|| status.error.clone()),
+                    clear_return_pages,
+                    clear_return_epoch,
+                    clear_return_ambiguous,
                 };
+                let included_clear_return =
+                    !report.clear_return_pages.is_empty() || report.clear_return_epoch != 0;
                 if (!sent || now.saturating_sub(last_send_ms) >= 250 || tick.clear_requested)
                     && let Ok(mut line) = serde_json::to_vec(&report)
                 {
@@ -731,6 +804,12 @@ fn worker_control_loop(
                         report_buf.extend_from_slice(&line);
                         sent = true;
                         last_send_ms = now;
+                        #[cfg(feature = "balloon-diagnostic")]
+                        if included_clear_return && pending_clear_return.is_some() {
+                            pending_clear_return = None;
+                        }
+                        #[cfg(not(feature = "balloon-diagnostic"))]
+                        let _ = included_clear_return;
                     }
                 }
             }
@@ -855,6 +934,15 @@ struct DiagnosticRuntime {
     driver_closed: bool,
     clear_sent: bool,
     last_health_query_ms: u64,
+    clear_return_epoch: u64,
+    clear_return_pages: Vec<u32>,
+    clear_return_ambiguous: bool,
+    clear_return_expected_epoch: Option<u64>,
+    probe_pending: bool,
+    probe_done: bool,
+    probe_request_id: u64,
+    probe_clear_at_ms: Option<u64>,
+    target_completed: bool,
 }
 
 #[cfg(feature = "balloon-diagnostic")]
@@ -947,6 +1035,15 @@ impl AutoWatcher {
                 driver_closed: false,
                 clear_sent: false,
                 last_health_query_ms: 0,
+                clear_return_epoch: 0,
+                clear_return_pages: Vec::new(),
+                clear_return_ambiguous: false,
+                clear_return_expected_epoch: None,
+                probe_pending: false,
+                probe_done: false,
+                probe_request_id: 0,
+                probe_clear_at_ms: None,
+                target_completed: false,
             }
         });
         let read_boot = read_boot_id();
@@ -1166,15 +1263,22 @@ impl AutoWatcher {
                 self.worker_recv.extend_from_slice(&buf[..rc as usize]);
                 while let Some(pos) = self.worker_recv.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = self.worker_recv.drain(..=pos).collect();
-                    if line.len() > super::worker::MAX_FRAME_BYTES + 1 {
+                    if line.len() > super::worker::MAX_QUEUED_WRITE_BYTES {
                         self.worker_overflow = true;
                         self.worker_closed = true;
                         self.worker_recv.clear();
                         break;
                     }
-                    if let Ok(report) =
+                    if let Ok(mut report) =
                         serde_json::from_slice::<WorkerReport>(&line[..line.len() - 1])
                     {
+                        if report.clear_return_epoch == 0
+                            && let Some(previous) = &self.worker_report
+                        {
+                            report.clear_return_epoch = previous.clear_return_epoch;
+                            report.clear_return_pages = previous.clear_return_pages.clone();
+                            report.clear_return_ambiguous = previous.clear_return_ambiguous;
+                        }
                         self.worker_report = Some(report);
                         self.worker_hello_deferred = false;
                     }
@@ -1359,12 +1463,19 @@ impl AutoWatcher {
                 worker_error = self.last_worker_error.as_deref(),
                 "balloon diagnostic waiting for session readiness"
             );
-            self.update_diagnostic_status(now_ms);
             self.diagnostic = Some(diag);
+            self.update_diagnostic_status(now_ms);
             return;
         }
         // Propagate device progress into the diagnostic state.
         if let Some(report) = self.worker_report.clone() {
+            if report.clear_return_epoch != 0
+                && report.clear_return_epoch != diag.clear_return_epoch
+            {
+                diag.clear_return_epoch = report.clear_return_epoch;
+                diag.clear_return_pages = report.clear_return_pages.clone();
+                diag.clear_return_ambiguous = report.clear_return_ambiguous;
+            }
             let session = diag.session.as_mut().expect("session");
             let delta_inflate = report
                 .inflate_completed_pages
@@ -1400,7 +1511,22 @@ impl AutoWatcher {
                                     } => {
                                         let session = diag.session.as_mut().expect("session");
                                         if *target_pages == 0 {
+                                            diag.probe_pending = true;
+                                            diag.probe_done = false;
+                                            diag.probe_clear_at_ms = Some(now_ms);
+                                            diag.previous_progress = self
+                                                .last_guest_health
+                                                .as_ref()
+                                                .map(|h| h.workload_progress)
+                                                .unwrap_or(0);
                                             self.send_diag_worker_clear(&mut diag, now_ms);
+                                            diag.clear_return_expected_epoch = diag
+                                                .target_completed
+                                                .then(|| diag.clear_return_epoch.wrapping_add(1));
+                                            if !diag.target_completed {
+                                                diag.clear_return_pages.clear();
+                                                diag.clear_return_ambiguous = false;
+                                            }
                                         } else if let Some(grant) = session.active_grant() {
                                             let authority = session.authority().clone();
                                             diag.worker_sequence =
@@ -1422,6 +1548,10 @@ impl AutoWatcher {
                                             };
                                             diag.last_target_sent = *target_pages;
                                             diag.clear_sent = false;
+                                            diag.target_completed = false;
+                                            diag.probe_pending = false;
+                                            diag.probe_done = false;
+                                            diag.clear_return_expected_epoch = None;
                                             diag.previous_progress = self
                                                 .last_guest_health
                                                 .as_ref()
@@ -1431,7 +1561,22 @@ impl AutoWatcher {
                                         }
                                     }
                                     super::diagnostic::DiagnosticMessage::Clear { .. } => {
+                                        diag.probe_pending = true;
+                                        diag.probe_done = false;
+                                        diag.probe_clear_at_ms = Some(now_ms);
+                                        diag.previous_progress = self
+                                            .last_guest_health
+                                            .as_ref()
+                                            .map(|h| h.workload_progress)
+                                            .unwrap_or(0);
                                         self.send_diag_worker_clear(&mut diag, now_ms);
+                                        diag.clear_return_expected_epoch = diag
+                                            .target_completed
+                                            .then(|| diag.clear_return_epoch.wrapping_add(1));
+                                        if !diag.target_completed {
+                                            diag.clear_return_pages.clear();
+                                            diag.clear_return_ambiguous = false;
+                                        }
                                     }
                                     super::diagnostic::DiagnosticMessage::DriverHeartbeat {
                                         ..
@@ -1491,14 +1636,166 @@ impl AutoWatcher {
         }
         // Deadlines, hold completion and recovery.
         let tick = diag.session.as_mut().expect("session").tick(now_ms);
+        if tick.in_hold {
+            diag.target_completed = true;
+        }
         if tick.clear_requested && !diag.clear_sent {
+            diag.probe_pending = true;
+            diag.probe_done = false;
+            diag.probe_clear_at_ms.get_or_insert(now_ms);
+            diag.previous_progress = self
+                .last_guest_health
+                .as_ref()
+                .map(|h| h.workload_progress)
+                .unwrap_or(0);
             self.send_diag_worker_clear(&mut diag, now_ms);
+            diag.clear_return_expected_epoch = diag
+                .target_completed
+                .then(|| diag.clear_return_epoch.wrapping_add(1));
+            if !diag.target_completed {
+                diag.clear_return_pages.clear();
+                diag.clear_return_ambiguous = false;
+            }
         }
         if let Some(reason) = diag.session.as_mut().expect("session").take_clear_request() {
             tracing::debug!(?reason, "balloon diagnostic clear requested");
         }
-        self.update_diagnostic_status(now_ms);
+        #[cfg(feature = "balloon-diagnostic")]
+        if diag.probe_pending && !diag.probe_done {
+            let session = diag.session.as_ref().expect("session");
+            let clear_at = session.cleared_at_ms();
+            let target_zero = session.target_pages() == 0 && clear_at.is_some();
+            let expected_ready = if diag.target_completed {
+                diag.clear_return_expected_epoch
+                    .is_some_and(|epoch| diag.clear_return_epoch >= epoch)
+            } else {
+                true
+            };
+            let report_ok = self.worker_report.as_ref().is_some_and(|report| {
+                report.target_pages == 0
+                    && report.actual_pages == 0
+                    && report.outstanding_pages == 0
+                    && report.generation == session.authority().device_generation
+            });
+            let counters_ok = match (&self.worker_report, &self.last_guest_health) {
+                (Some(report), Some(guest)) => {
+                    guest.balloon.nr_balloon_pages == 0
+                        && report.inflate_completed_pages == guest.balloon.inflate_pages
+                        && report.deflate_completed_pages == guest.balloon.deflate_pages
+                        && report.migration_pages == guest.balloon.migrate_pages
+                }
+                _ => false,
+            };
+            let fresh_health = self
+                .last_health_received_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) <= super::HEALTH_REPLY_EXPIRY_MS);
+            if target_zero && expected_ready && report_ok && counters_ok && fresh_health {
+                diag.probe_done = true;
+                diag.probe_request_id = diag.probe_request_id.saturating_add(1);
+                let request_id = diag.probe_request_id;
+                let authority = session.authority().clone();
+                let expected = if diag.target_completed {
+                    diag.clear_return_pages.clone()
+                } else {
+                    Vec::new()
+                };
+                let elapsed_ok = clear_at
+                    .is_some_and(|at| now_ms.saturating_sub(at) <= super::DIAGNOSTIC_RECOVERY_MS);
+                let probe_result = query_guest_reuse_probe(
+                    &self.exec_socket,
+                    self.launch_numeric,
+                    request_id,
+                    authority.device_generation,
+                    &expected,
+                );
+                let probe_ok = probe_result.is_ok();
+                let mut probe_matched = 0u64;
+                let mut probe_alloc = 0u64;
+                let verdict = match probe_result {
+                    Ok(report) => {
+                        probe_matched = report.matched_returned_pages;
+                        probe_alloc = report.allocation_bytes;
+                        let identity_ok = report.launch_id == self.launch_numeric
+                            && report.request_id == request_id
+                            && report.device_generation == authority.device_generation
+                            && report.boot_id == authority.guest_boot_id;
+                        let observation = super::diagnostic::ReuseProbeObservation {
+                            allocation_bytes: report.allocation_bytes,
+                            capacity_restored_within_60s: elapsed_ok,
+                            safe_headroom_present: report.safe_headroom_present,
+                            safety_breach: report.safety_breach,
+                            data_mismatch: report.data_mismatch,
+                            access_missing: report.access_missing,
+                            generation_matches: identity_ok,
+                            ambiguous_ownership: diag.clear_return_ambiguous,
+                            excluded_pages_only: false,
+                            stable_returned_frame_matched: report.stable_present_matched
+                                && report.matched_returned_pages > 0
+                                && !expected.is_empty(),
+                            write_readback_matched: report.write_readback_matched,
+                            target_completed: diag.target_completed,
+                            recovery_verified: counters_ok && elapsed_ok,
+                        };
+                        super::diagnostic::evaluate_reuse_probe(&observation)
+                    }
+                    Err(err) => {
+                        tracing::debug!("balloon reuse probe query failed: {err:#}");
+                        super::diagnostic::ReuseProbeVerdict::Inconclusive(
+                            super::diagnostic::ProbeInconclusive::AccessMissing,
+                        )
+                    }
+                };
+                self.status.probe_verdict = Some(format!("{verdict:?}"));
+                self.status.probe_matched_pages = probe_matched;
+                self.status.probe_allocation_bytes = if probe_ok { probe_alloc } else { 0 };
+                self.last_status_key = None;
+                tracing::debug!(
+                    verdict = ?verdict,
+                    "balloon diagnostic reuse probe completed"
+                );
+            }
+        }
+        let session = diag.session.as_ref().expect("session");
+        if session.clearing()
+            && !session.recovery_verified()
+            && session.target_pages() == 0
+            && let Some(clear_at) = session.cleared_at_ms()
+        {
+            let fresh = self
+                .last_health_received_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) <= super::HEALTH_REPLY_EXPIRY_MS);
+            if let (Some(report), Some(guest)) = (&self.worker_report, &self.last_guest_health) {
+                let evidence = super::health::RecoveryEvidence {
+                    target_pages: report.target_pages,
+                    actual_pages: report.actual_pages,
+                    outstanding_pages: report.outstanding_pages,
+                    guest_nr_balloon_pages: guest.balloon.nr_balloon_pages,
+                    device_outstanding_pages: report.outstanding_pages,
+                    device_inflate_completed_pages: report.inflate_completed_pages,
+                    guest_inflate_pages: guest.balloon.inflate_pages,
+                    device_deflate_completed_pages: report.deflate_completed_pages,
+                    guest_deflate_pages: guest.balloon.deflate_pages,
+                    device_migration_pages: report.migration_pages,
+                    guest_migration_pages: guest.balloon.migrate_pages,
+                    fresh_health: fresh,
+                    workload_progress_counter: guest.workload_progress,
+                    previous_workload_progress_counter: diag.previous_progress,
+                    clear_at_ms: clear_at,
+                    now_ms,
+                };
+                let verified = diag
+                    .session
+                    .as_mut()
+                    .expect("session")
+                    .verify_recovery(&evidence);
+                if verified.is_ok() {
+                    diag.previous_progress = guest.workload_progress;
+                    tracing::debug!("balloon diagnostic recovery verified");
+                }
+            }
+        }
         self.diagnostic = Some(diag);
+        self.update_diagnostic_status(now_ms);
     }
 
     #[cfg(feature = "balloon-diagnostic")]
@@ -2660,6 +2957,9 @@ mod tests {
             completion_confirmed: false,
             lockout: false,
             error: None,
+            clear_return_pages: Vec::new(),
+            clear_return_epoch: 0,
+            clear_return_ambiguous: false,
         };
         let guest = GuestHealth {
             launch_id: "launch-a".into(),

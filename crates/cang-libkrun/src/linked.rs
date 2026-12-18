@@ -31,8 +31,8 @@ use krun::{
 use krun_init::{Builder as InitBuilder, Config as InitConfig};
 
 use crate::api::{
-    BalloonControl as ApiBalloonControl, BalloonControlStatus, Handle, LibkrunApi,
-    SharedBalloonControl,
+    BalloonClearReturn, BalloonControl as ApiBalloonControl, BalloonControlStatus, Handle,
+    LibkrunApi, SharedBalloonControl,
 };
 use crate::display::headless_display_backend;
 use crate::firmware;
@@ -239,6 +239,18 @@ impl ApiBalloonControl for LinkedBalloonControl {
             migration_pages: status.migration_pages,
             discard_failures: status.discard_failures,
             protocol_errors: status.protocol_errors,
+        })
+    }
+
+    fn last_clear_return(&self) -> Result<BalloonClearReturn> {
+        let (epoch, ambiguous, pages) = self
+            .inner
+            .last_clear_return()
+            .map_err(|error| anyhow!("balloon control: {error}"))?;
+        Ok(BalloonClearReturn {
+            epoch,
+            ambiguous,
+            pages,
         })
     }
 }

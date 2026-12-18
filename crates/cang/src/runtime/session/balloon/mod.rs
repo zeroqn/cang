@@ -222,6 +222,12 @@ pub(crate) struct BalloonStatus {
     pub(crate) actual_bytes: u64,
     pub(crate) retired_bytes: u64,
     pub(crate) updated_unix_ms: u64,
+    #[serde(default)]
+    pub(crate) probe_verdict: Option<String>,
+    #[serde(default)]
+    pub(crate) probe_matched_pages: u64,
+    #[serde(default)]
+    pub(crate) probe_allocation_bytes: u64,
 }
 
 impl BalloonStatus {
@@ -240,6 +246,9 @@ impl BalloonStatus {
             actual_bytes: 0,
             retired_bytes: 0,
             updated_unix_ms: 0,
+            probe_verdict: None,
+            probe_matched_pages: 0,
+            probe_allocation_bytes: 0,
         }
     }
 

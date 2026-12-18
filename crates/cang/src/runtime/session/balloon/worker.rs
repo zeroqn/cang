@@ -18,6 +18,9 @@ pub(crate) const FRAME_HEADER_LEN: usize = 4 + 2 + 4;
 pub(crate) const MAX_FRAME_PAYLOAD: usize = 1024;
 pub(crate) const MAX_FRAME_BYTES: usize = FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD;
 pub(crate) const MAX_DECODER_BUFFER_BYTES: usize = MAX_FRAME_BYTES * 4;
+#[cfg(feature = "balloon-diagnostic")]
+pub(crate) const MAX_QUEUED_WRITE_BYTES: usize = 1024 * 1024;
+#[cfg(not(feature = "balloon-diagnostic"))]
 pub(crate) const MAX_QUEUED_WRITE_BYTES: usize = MAX_FRAME_BYTES * 4;
 pub(crate) const MAX_TARGET_PAGES: u64 = super::DIAGNOSTIC_TARGET_PAGES; // 256 MiB cap
 

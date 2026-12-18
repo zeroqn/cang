@@ -31,4 +31,4 @@ tempfile.workspace = true
 
 [features]
 default = []
-balloon-diagnostic = []
+balloon-diagnostic = ["cang-exec-protocol/balloon-diagnostic"]

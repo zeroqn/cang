@@ -13,6 +13,8 @@ pub(in crate::guest_init) mod podman;
 pub(in crate::guest_init) mod pulse;
 pub(in crate::guest_init) mod relay;
 pub(in crate::guest_init) mod responsive;
+#[cfg(feature = "balloon-diagnostic")]
+pub(in crate::guest_init) mod reuse_probe;
 pub(in crate::guest_init) mod rootless;
 pub(in crate::guest_init) mod scx;
 pub(in crate::guest_init) mod shell;

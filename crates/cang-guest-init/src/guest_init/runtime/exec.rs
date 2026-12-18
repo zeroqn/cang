@@ -105,6 +105,22 @@ fn read_request<B: health::HealthBackend>(
             respond_to_health_query(client, health_backend, launch_id, request_id)?;
             Ok(None)
         }
+        #[cfg(feature = "balloon-diagnostic")]
+        Some(Frame::ReuseProbe {
+            launch_id,
+            request_id,
+            device_generation,
+            expected_pfns,
+        }) => {
+            respond_to_reuse_probe(
+                client,
+                launch_id,
+                request_id,
+                device_generation,
+                &expected_pfns,
+            )?;
+            Ok(None)
+        }
         Some(frame) => bail!("expected exec start, got {frame:?}"),
         None => Ok(None),
     }
@@ -126,6 +142,28 @@ fn respond_to_health_query(
         Ok(report) => write_frame(writer, &Frame::HealthReport(report)),
         Err(err) => {
             let message = bounded_health_error(&format!("guest health query failed: {err:#}"));
+            write_frame(writer, &Frame::Error(message))
+        }
+    }
+}
+
+#[cfg(feature = "balloon-diagnostic")]
+fn respond_to_reuse_probe(
+    writer: &mut impl Write,
+    launch_id: u64,
+    request_id: u64,
+    device_generation: u64,
+    expected_pfns: &[u32],
+) -> Result<()> {
+    match crate::guest_init::components::reuse_probe::run_probe(
+        launch_id,
+        request_id,
+        device_generation,
+        expected_pfns,
+    ) {
+        Ok(report) => write_frame(writer, &Frame::ReuseProbeReport(report)),
+        Err(err) => {
+            let message = bounded_health_error(&format!("guest reuse probe failed: {err:#}"));
             write_frame(writer, &Frame::Error(message))
         }
     }

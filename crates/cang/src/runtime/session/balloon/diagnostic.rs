@@ -428,6 +428,10 @@ impl DiagnosticSession {
         self.recovery_verified
     }
 
+    pub(crate) fn clearing(&self) -> bool {
+        self.clearing
+    }
+
     pub(crate) fn take_clear_request(&mut self) -> Option<DiagnosticClearReason> {
         self.pending_clear.take()
     }

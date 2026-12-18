@@ -22,6 +22,12 @@ const TAG_RECLAIM_MEMORY: u8 = 11;
 const TAG_RECLAIMED_MEMORY: u8 = 12;
 const TAG_HEALTH_QUERY: u8 = 13;
 const TAG_HEALTH_REPORT: u8 = 14;
+#[cfg(feature = "balloon-diagnostic")]
+const TAG_REUSE_PROBE: u8 = 15;
+#[cfg(feature = "balloon-diagnostic")]
+const TAG_REUSE_PROBE_REPORT: u8 = 16;
+#[cfg(feature = "balloon-diagnostic")]
+pub const MAX_REUSE_PROBE_PFNS: usize = 65_536;
 
 const MAX_BOOT_ID_LEN: usize = 64;
 
@@ -58,6 +64,26 @@ pub struct GuestHealthReport {
     pub deflate_pages: u64,
     pub migration_pages: u64,
     pub workload_progress: u64,
+}
+
+/// Test-only direct-reuse probe report. It carries counts and integrity
+/// results only; no page frame list is returned to the host.
+#[cfg(feature = "balloon-diagnostic")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestReuseProbeReport {
+    pub launch_id: u64,
+    pub request_id: u64,
+    pub device_generation: u64,
+    pub boot_id: String,
+    pub allocation_bytes: u64,
+    pub page_count: u64,
+    pub matched_returned_pages: u64,
+    pub stable_present_matched: bool,
+    pub access_missing: bool,
+    pub safe_headroom_present: bool,
+    pub safety_breach: bool,
+    pub data_mismatch: bool,
+    pub write_readback_matched: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +130,18 @@ pub enum Frame {
     },
     /// Read-only guest health sample answering a [`Frame::HealthQuery`].
     HealthReport(GuestHealthReport),
+    /// Test-only direct-reuse probe request carrying the final return frame
+    /// set from one device clear. Production builds never construct it.
+    #[cfg(feature = "balloon-diagnostic")]
+    ReuseProbe {
+        launch_id: u64,
+        request_id: u64,
+        device_generation: u64,
+        expected_pfns: Vec<u32>,
+    },
+    /// Test-only direct-reuse probe result: counts and integrity facts only.
+    #[cfg(feature = "balloon-diagnostic")]
+    ReuseProbeReport(GuestReuseProbeReport),
 }
 
 impl Frame {
@@ -123,6 +161,10 @@ impl Frame {
             Self::ReclaimedMemory { .. } => TAG_RECLAIMED_MEMORY,
             Self::HealthQuery { .. } => TAG_HEALTH_QUERY,
             Self::HealthReport(_) => TAG_HEALTH_REPORT,
+            #[cfg(feature = "balloon-diagnostic")]
+            Self::ReuseProbe { .. } => TAG_REUSE_PROBE,
+            #[cfg(feature = "balloon-diagnostic")]
+            Self::ReuseProbeReport(_) => TAG_REUSE_PROBE_REPORT,
         }
     }
 
@@ -148,6 +190,28 @@ impl Frame {
                 Ok(payload)
             }
             Self::HealthReport(report) => encode_health_report(report),
+            #[cfg(feature = "balloon-diagnostic")]
+            Self::ReuseProbe {
+                launch_id,
+                request_id,
+                device_generation,
+                expected_pfns,
+            } => {
+                if expected_pfns.len() > MAX_REUSE_PROBE_PFNS {
+                    bail!("cang exec reuse probe has too many expected frames");
+                }
+                let mut payload = Vec::with_capacity(28 + expected_pfns.len() * 4);
+                payload.extend(launch_id.to_be_bytes());
+                payload.extend(request_id.to_be_bytes());
+                payload.extend(device_generation.to_be_bytes());
+                payload.extend((expected_pfns.len() as u32).to_be_bytes());
+                for pfn in expected_pfns {
+                    payload.extend(pfn.to_be_bytes());
+                }
+                Ok(payload)
+            }
+            #[cfg(feature = "balloon-diagnostic")]
+            Self::ReuseProbeReport(report) => encode_reuse_probe_report(report),
         }
     }
 }
@@ -239,6 +303,42 @@ fn decode_frame(tag: u8, payload: Vec<u8>) -> Result<Frame> {
             })
         }
         TAG_HEALTH_REPORT => Ok(Frame::HealthReport(decode_health_report(&payload)?)),
+        #[cfg(feature = "balloon-diagnostic")]
+        TAG_REUSE_PROBE => {
+            let mut offset = 0;
+            let launch_id = read_u64_at(&payload, &mut offset, "reuse probe launch id")?;
+            let request_id = read_u64_at(&payload, &mut offset, "reuse probe request id")?;
+            let device_generation =
+                read_u64_at(&payload, &mut offset, "reuse probe device generation")?;
+            let count = read_u32(&payload, &mut offset, "reuse probe frame count")? as usize;
+            if count > MAX_REUSE_PROBE_PFNS {
+                bail!("cang exec reuse probe has too many expected frames");
+            }
+            let remaining = payload.len().saturating_sub(offset);
+            if remaining != count.saturating_mul(4) {
+                bail!(
+                    "cang exec reuse probe expected frame list is truncated or has trailing bytes"
+                );
+            }
+            let mut expected_pfns = Vec::with_capacity(count);
+            for _ in 0..count {
+                expected_pfns.push(read_u32(
+                    &payload,
+                    &mut offset,
+                    "reuse probe expected frame",
+                )?);
+            }
+            Ok(Frame::ReuseProbe {
+                launch_id,
+                request_id,
+                device_generation,
+                expected_pfns,
+            })
+        }
+        #[cfg(feature = "balloon-diagnostic")]
+        TAG_REUSE_PROBE_REPORT => Ok(Frame::ReuseProbeReport(decode_reuse_probe_report(
+            &payload,
+        )?)),
         _ => bail!("unknown cang exec protocol frame tag {tag}"),
     }
 }
@@ -373,6 +473,85 @@ fn decode_health_report(payload: &[u8]) -> Result<GuestHealthReport> {
         deflate_pages,
         migration_pages,
         workload_progress,
+    })
+}
+
+#[cfg(feature = "balloon-diagnostic")]
+fn encode_reuse_probe_report(report: &GuestReuseProbeReport) -> Result<Vec<u8>> {
+    validate_boot_id(&report.boot_id)?;
+    let mut payload = Vec::with_capacity(100 + report.boot_id.len());
+    payload.extend(report.launch_id.to_be_bytes());
+    payload.extend(report.request_id.to_be_bytes());
+    payload.extend(report.device_generation.to_be_bytes());
+    payload.push(report.boot_id.len() as u8);
+    payload.extend_from_slice(report.boot_id.as_bytes());
+    payload.extend(report.allocation_bytes.to_be_bytes());
+    payload.extend(report.page_count.to_be_bytes());
+    payload.extend(report.matched_returned_pages.to_be_bytes());
+    payload.push(u8::from(report.stable_present_matched));
+    payload.push(u8::from(report.access_missing));
+    payload.push(u8::from(report.safe_headroom_present));
+    payload.push(u8::from(report.safety_breach));
+    payload.push(u8::from(report.data_mismatch));
+    payload.push(u8::from(report.write_readback_matched));
+    Ok(payload)
+}
+
+#[cfg(feature = "balloon-diagnostic")]
+fn decode_reuse_probe_report(payload: &[u8]) -> Result<GuestReuseProbeReport> {
+    let mut offset = 0;
+    let launch_id = read_u64_at(payload, &mut offset, "reuse probe report launch id")?;
+    let request_id = read_u64_at(payload, &mut offset, "reuse probe report request id")?;
+    let device_generation =
+        read_u64_at(payload, &mut offset, "reuse probe report device generation")?;
+    let boot_len = read_u8(payload, &mut offset, "reuse probe report boot id length")? as usize;
+    if boot_len == 0 || boot_len > MAX_BOOT_ID_LEN {
+        bail!("cang exec reuse probe report boot id length {boot_len} is invalid");
+    }
+    let boot_end = offset
+        .checked_add(boot_len)
+        .filter(|end| *end <= payload.len())
+        .ok_or_else(|| anyhow!("cang exec reuse probe report boot id is truncated"))?;
+    let boot_id = std::str::from_utf8(&payload[offset..boot_end])
+        .map_err(|_| anyhow!("cang exec reuse probe report boot id is not utf-8"))?
+        .to_owned();
+    validate_boot_id(&boot_id)?;
+    offset = boot_end;
+    let allocation_bytes =
+        read_u64_at(payload, &mut offset, "reuse probe report allocation bytes")?;
+    let page_count = read_u64_at(payload, &mut offset, "reuse probe report page count")?;
+    let matched_returned_pages =
+        read_u64_at(payload, &mut offset, "reuse probe report matched pages")?;
+    let mut read_bool = |field: &str| -> Result<bool> {
+        Ok(match read_u8(payload, &mut offset, field)? {
+            0 => false,
+            1 => true,
+            _ => bail!("cang exec reuse probe report {field} is not a boolean"),
+        })
+    };
+    let stable_present_matched = read_bool("stable present matched")?;
+    let access_missing = read_bool("access missing")?;
+    let safe_headroom_present = read_bool("safe headroom present")?;
+    let safety_breach = read_bool("safety breach")?;
+    let data_mismatch = read_bool("data mismatch")?;
+    let write_readback_matched = read_bool("write readback matched")?;
+    if offset != payload.len() {
+        bail!("cang exec reuse probe report has trailing bytes");
+    }
+    Ok(GuestReuseProbeReport {
+        launch_id,
+        request_id,
+        device_generation,
+        boot_id,
+        allocation_bytes,
+        page_count,
+        matched_returned_pages,
+        stable_present_matched,
+        access_missing,
+        safe_headroom_present,
+        safety_breach,
+        data_mismatch,
+        write_readback_matched,
     })
 }
 
@@ -834,9 +1013,50 @@ mod tests {
         assert!(format!("{err:#}").contains("utf-8"), "{err:#}");
 
         // Unknown tag and oversize header.
-        let err = read_frame(&mut Cursor::new(vec![15, 0, 0, 0, 0])).unwrap_err();
+        let err = read_frame(&mut Cursor::new(vec![99, 0, 0, 0, 0])).unwrap_err();
         assert!(format!("{err:#}").contains("unknown"), "{err:#}");
         let err = read_frame(&mut Cursor::new(vec![TAG_HEALTH_REPORT, 0, 0x10, 0, 1])).unwrap_err();
         assert!(format!("{err:#}").contains("exceeds maximum"), "{err:#}");
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    #[test]
+    fn reuse_probe_and_report_round_trip_and_bound_frames() {
+        round_trip(Frame::ReuseProbe {
+            launch_id: 7,
+            request_id: 9,
+            device_generation: 2,
+            expected_pfns: vec![1, 2, 65536],
+        });
+        round_trip(Frame::ReuseProbeReport(GuestReuseProbeReport {
+            launch_id: 7,
+            request_id: 9,
+            device_generation: 2,
+            boot_id: "boot-a".into(),
+            allocation_bytes: 64 << 20,
+            page_count: 16384,
+            matched_returned_pages: 3,
+            stable_present_matched: true,
+            access_missing: false,
+            safe_headroom_present: true,
+            safety_breach: false,
+            data_mismatch: false,
+            write_readback_matched: true,
+        }));
+        let too_many = vec![0u32; MAX_REUSE_PROBE_PFNS + 1];
+        let err = write_frame(
+            &mut Vec::new(),
+            &Frame::ReuseProbe {
+                launch_id: 7,
+                request_id: 9,
+                device_generation: 2,
+                expected_pfns: too_many,
+            },
+        )
+        .expect_err("oversize expected frame list must not encode");
+        assert!(
+            format!("{err:#}").contains("too many expected frames"),
+            "{err:#}"
+        );
     }
 }

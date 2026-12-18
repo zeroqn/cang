@@ -39,9 +39,16 @@ pub struct BalloonControlStatus {
 }
 
 /// Cloneable, thread-safe balloon control usable while the VMM runs.
+pub struct BalloonClearReturn {
+    pub epoch: u64,
+    pub ambiguous: bool,
+    pub pages: Vec<u32>,
+}
+
 pub trait BalloonControl: Send + Sync {
     fn set_target_pages(&self, pages: u32) -> Result<()>;
     fn status(&self) -> Result<BalloonControlStatus>;
+    fn last_clear_return(&self) -> Result<BalloonClearReturn>;
 }
 
 pub type SharedBalloonControl = std::sync::Arc<dyn BalloonControl>;
