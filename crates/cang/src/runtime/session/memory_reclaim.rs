@@ -17,10 +17,13 @@
 //! guest's whole cache once per second is a page-cache treadmill that makes the
 //! pressure it is trying to relieve worse:
 //!
-//! - **A deficit, not a feeling.** The triggers say the host is short, but the
-//!   amount to give back is `reserve - MemAvailable`. A stalling host with
-//!   memory in hand releases nothing, so a second cang task on the same host
-//!   does nothing after the first one helped.
+//! - **A deficit, not a feeling.** A host-pressure trigger says the host is
+//!   short, but the amount to give back is `reserve - MemAvailable`. A stalling
+//!   host with memory in hand releases nothing, so a second cang task on the
+//!   same host does nothing after the first one helped. A host that is actually
+//!   swapping out pages, or this guest's own swapped-out pages or cgroup
+//!   pressure, proves the shortage on its own: `MemAvailable` can still count
+//!   reclaimable page cache while the host swaps anonymous guest RAM.
 //! - **cang's own cache first.** The rootfs and `/nix` lower images are read
 //!   through the host page cache, and they are the same bytes the guest is
 //!   already caching. They are dropped with `posix_fadvise(DONTNEED)` before the
@@ -148,6 +151,19 @@ enum ReclaimTrigger {
 }
 
 impl ReclaimTrigger {
+    /// Whether this trigger already proves memory is being taken from the host
+    /// or this guest, so the host-wide reserve cannot suppress the release.
+    fn proves_shortage(self) -> bool {
+        match self {
+            // A stalling host may simply have its reserve in hand.
+            Self::HostPressure => false,
+            // Swapping out any page, swapping this guest's pages, or stalling
+            // this guest's cgroup is direct evidence that the reserve is not
+            // protecting the wrong side.
+            Self::HostSwapOut | Self::GuestSwapOut | Self::GuestPressure => true,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::HostPressure => "memory-pressure",
@@ -310,7 +326,7 @@ impl Watch {
                 .reserve_bytes
                 .unwrap_or_else(|| reserve_bytes(host.mem_total_kib, None));
             let deficit = host_deficit_bytes(host.mem_available_kib, reserve);
-            if deficit < MIN_DEFICIT_BYTES {
+            if !release_needed(&triggers, deficit) {
                 tracing::debug!(
                     triggers = ?trigger_names(&triggers),
                     mem_available_kib = host.mem_available_kib,
@@ -370,7 +386,7 @@ impl Watch {
         let deficit = read_meminfo_kib()
             .map(|now| host_deficit_bytes(now.mem_available_kib, reserve))
             .unwrap_or(deficit_before);
-        if deficit < MIN_DEFICIT_BYTES {
+        if !release_needed(triggers, deficit) {
             report.deficit_after_kib = deficit / 1024;
             return report;
         }
@@ -476,6 +492,13 @@ fn triggers_for(
 
 fn trigger_names(triggers: &[ReclaimTrigger]) -> Vec<&'static str> {
     triggers.iter().map(|trigger| trigger.as_str()).collect()
+}
+
+/// Whether the host is short enough to justify a release. A host-wide deficit
+/// is needed only for a pressure-only trigger; a trigger that proves pages are
+/// already being swapped or the guest's cgroup is stalling releases by itself.
+fn release_needed(triggers: &[ReclaimTrigger], deficit_bytes: u64) -> bool {
+    deficit_bytes >= MIN_DEFICIT_BYTES || triggers.iter().any(|trigger| trigger.proves_shortage())
 }
 
 fn resolve_thresholds(
@@ -1034,6 +1057,33 @@ mod tests {
             vec![ReclaimTrigger::GuestPressure]
         );
         assert!(triggers_for(&sample(0.0, 0.0), &worker(0.0), Some(0.0), &thresholds()).is_empty());
+    }
+
+    /// A host that is actively swapping is short of memory even when `MemAvailable`
+    /// still counts reclaimable page cache above the reserve: without this, the
+    /// gate skipped every release while the host swapped guest pages.
+    #[test]
+    fn a_swap_out_or_guest_trigger_releases_without_a_host_deficit() {
+        assert!(release_needed(
+            &[ReclaimTrigger::HostSwapOut],
+            MIN_DEFICIT_BYTES - 1
+        ));
+        assert!(release_needed(
+            &[ReclaimTrigger::GuestSwapOut],
+            MIN_DEFICIT_BYTES - 1
+        ));
+        assert!(release_needed(
+            &[ReclaimTrigger::GuestPressure],
+            MIN_DEFICIT_BYTES - 1
+        ));
+        assert!(release_needed(
+            &[ReclaimTrigger::HostPressure],
+            MIN_DEFICIT_BYTES
+        ));
+        assert!(!release_needed(
+            &[ReclaimTrigger::HostPressure],
+            MIN_DEFICIT_BYTES - 1
+        ));
     }
 
     #[test]

@@ -132,9 +132,12 @@ rootless Podman tooling for development.
 - The libkrun helper watches the host's own memory pressure (`full avg10` from
   `/proc/pressure/memory`, the swap-out rate from `/proc/vmstat`, and this
   guest's own swapped-out pages from `/proc/<worker>/smaps_rollup`) and, when a
-  trigger fires *and* the host is short of its reserve, drops cang's own page
-  cache of the attached images and then asks the guest over the exec control
-  channel to release its clean page cache. The guest frees the pages and the
+  trigger fires *and* (for a host-pressure trigger) the host is short of its
+  reserve, drops cang's own page cache of the attached images and then asks the
+  guest over the exec control channel to release its clean page cache. An active
+  swap-out or this guest's own swap-out or cgroup pressure releases without the
+  reserve check, because `MemAvailable` can still count page cache while the
+  host swaps anonymous guest RAM. The guest frees the pages and the
   balloon hands them back to the host kernel, so an idle task in a VM no longer
   holds hundreds of megabytes hostage while the host swaps. The amount is
   bounded by what the host is actually short of, one launch gives back at most

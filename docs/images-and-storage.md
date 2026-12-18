@@ -365,14 +365,18 @@ process tree, because the guest's RAM mapping lives in the sandboxed child -
 adds two facts the host otherwise cannot attribute: how many of *this* guest's
 pages the host has swapped out, and how much of the guest is resident at all.
 
-A trigger alone does not release anything. Three rules keep the release
-proportionate, because a watcher that drops the guest's whole cache once a
-second is a page-cache treadmill that makes the pressure worse:
+A host-pressure trigger alone does not release anything while the host has its
+reserve in hand. A host that is swapping out pages, this guest's own swapped-out
+pages, or its cgroup's pressure releases without that check: `MemAvailable` can
+still count reclaimable page cache while the host swaps anonymous guest RAM.
+Three rules keep the release proportionate, because a watcher that drops the
+guest's whole cache once a second is a page-cache treadmill that makes the
+pressure worse:
 
-1. **A deficit, not a feeling.** The amount to give back is `reserve -
-   MemAvailable`, where the reserve is 5% of host RAM floored at 512 MiB. A
-   stalling host with its reserve in hand releases nothing, and a second cang
-   task on the same host does nothing once the first one has helped.
+1. **A deficit, not a feeling.** For a host-pressure trigger the amount to give
+   back is `reserve - MemAvailable`, where the reserve is 5% of host RAM floored
+   at 512 MiB. A stalling host with its reserve in hand releases nothing, and a
+   second cang task on the same host does nothing once the first one has helped.
 2. **cang's own cache first.** The rootfs and `/nix` lower images are read
    through the host page cache and hold the same bytes the guest is caching.
    The helper drops them with `posix_fadvise(POSIX_FADV_DONTNEED)` - no guest
