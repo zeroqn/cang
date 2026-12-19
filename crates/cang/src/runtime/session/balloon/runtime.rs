@@ -2754,6 +2754,15 @@ impl AutoWatcher {
                 )
             }
         };
+        tracing::debug!(
+            expected_pages = expected.len(),
+            clear_return_epoch = report.clear_return_epoch,
+            clear_return_ambiguous = report.clear_return_ambiguous,
+            matched,
+            allocation,
+            verdict = ?verdict,
+            "balloon automatic reuse probe details"
+        );
         self.status.probe_verdict = Some(format!("{verdict:?}"));
         self.status.probe_matched_pages = matched;
         self.status.probe_allocation_bytes = allocation;
