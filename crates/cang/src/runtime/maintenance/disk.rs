@@ -1,4 +1,4 @@
-//! `cang disk`: the workspace's raw disks, which share one grow-and-resize flow.
+//! `cang disk`: the workspace's raw disks, which share one maintenance-VM flow.
 //!
 //! Two disks can be grown, and they are named differently because only one of them
 //! is cang state:
@@ -14,10 +14,12 @@
 //!
 //! Each disk's grow is the same [`disk_resize::resize`] flow: extend the sparse
 //! image on the host, then let one narrow maintenance VM grow the btrfs inside it.
+//! `trim` is the other maintenance-VM flow: attach a `--workspace-disk` image and
+//! run `fstrim` inside one narrow VM, discarding its free blocks to the host.
 
 use anyhow::{Result, bail};
 
-use crate::cli::{DiskCommand, DiskMaintenanceOptions};
+use crate::cli::{DiskCommand, DiskMaintenanceOptions, DiskTrimOptions};
 use crate::runtime::launch::components::persistent_disks::{
     container_store_default_size_bytes, recreate_container_store,
 };
@@ -26,6 +28,7 @@ use crate::runtime::session::task_control::{
 };
 
 use super::disk_resize::{self, DiskKind, HostMaintenanceVmRunner};
+use super::disk_trim;
 
 pub(crate) fn run(command: DiskCommand, options: DiskMaintenanceOptions) -> Result<String> {
     match command {
@@ -74,6 +77,17 @@ pub(crate) fn run(command: DiskCommand, options: DiskMaintenanceOptions) -> Resu
             }
             reset_container_store(force)
         }
+        DiskCommand::Trim {
+            workspace_disk,
+            dry_run,
+        } => disk_trim::run(
+            DiskTrimOptions {
+                workspace_disk,
+                dry_run,
+            },
+            &options,
+            &HostMaintenanceVmRunner,
+        ),
     }
 }
 

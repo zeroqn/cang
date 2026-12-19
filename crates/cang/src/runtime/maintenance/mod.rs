@@ -1,5 +1,6 @@
 pub(crate) mod disk;
 pub(crate) mod disk_resize;
+pub(crate) mod disk_trim;
 pub(crate) mod namespace;
 pub(crate) mod nix_gc;
 pub(crate) mod workspace_grow;

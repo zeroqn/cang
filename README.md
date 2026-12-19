@@ -488,6 +488,8 @@ Run/help:
 ./result/bin/cang disk resize --containers 128G
 ./result/bin/cang disk reset --containers --force
 ./result/bin/cang disk resize --build 100G
+./result/bin/cang disk trim --workspace-disk /tmp/ws --dry-run
+./result/bin/cang disk trim --workspace-disk /tmp/ws
 ./result/bin/cang workspace serve /tmp/ws
 ./result/bin/cang workspace status /tmp/ws
 ./result/bin/cang workspace stop /tmp/ws
@@ -499,7 +501,8 @@ live in the topic docs:
 - [Usage reference](docs/usage.md) — `cang exec`, detach/attach sessions,
   task control (`ps`/`kill`), volumes, the root shell handoff, raw-disk
   maintenance (`cang disk resize --workspace-disk|--containers`,
-  `cang nix gc`), and guest-init overrides.
+  `cang nix gc`, `cang disk trim --workspace-disk PATH [--dry-run]`), and
+  guest-init overrides.
 - [Graphics and audio](docs/graphics-audio.md) — Pulse TCP audio, remote
   Waypipe, GPU, and Wayland passthrough.
 - [Security](docs/security.md) — host Landlock, host seccomp policies, guest
@@ -549,9 +552,11 @@ seeded once from the share's copy (the database through `sqlite3 .backup`,
 everything else copied as it is), because the agent rewrites that SQLite database
 and its `-wal` constantly and the tree's btrfs takes those writes without a FUSE
 round trip. The image grows itself before a `cang workspace serve` mounts it; a
-one-shot launch leaves that to `cang disk resize --workspace-disk PATH SIZE`
-(`docs/usage.md`). A `-v` target at or under `/workspace` is refused on these
-launches: the disk mount lands after the host grafts and would cover the volume.
+one-shot launch leaves that to `cang disk resize --workspace-disk PATH SIZE`,
+and `cang disk trim --workspace-disk PATH [--dry-run]` forces the guest to
+discard its free blocks to the host (`docs/usage.md`). A `-v` target at or under
+`/workspace` is refused on these launches: the disk mount lands after the host
+grafts and would cover the volume.
 
 The directory is cang's, not yours: it and the image inside it belong to your
 first subordinate uid/gid, mode `0755` and `0644`, so a `rm -rf` of the tree above

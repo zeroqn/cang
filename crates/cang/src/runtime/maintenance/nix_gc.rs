@@ -312,7 +312,7 @@ mod tests {
         .expect_err("a missing image must be refused");
 
         assert!(
-            format!("{err:#}").contains("cang nix gc does not create one"),
+            format!("{err:#}").contains("this command does not create one"),
             "{err:#}"
         );
         assert!(!path.exists(), "gc must not create the image");

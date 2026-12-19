@@ -357,9 +357,9 @@ fn prepare_unit_dir(unit: &Path) -> Result<()> {
     unit_dir(unit, true)
 }
 
-/// `create` is what a launch may do and what a resize or `nix gc` may not: those two
-/// validate a disk that exists, so a missing directory is left for their own "no
-/// cang workspace disk at ..." message.
+/// `create` is what a launch may do and what a resize, `nix gc`, or `disk trim` may
+/// not: those validate a disk that exists, so a missing directory is left for their
+/// own "no cang workspace disk at ..." message.
 fn unit_dir(unit: &Path, create: bool) -> Result<()> {
     let metadata = match fs::symlink_metadata(unit) {
         Ok(metadata) => metadata,
@@ -593,7 +593,7 @@ pub fn plan_device(fs_type: &str, format: bool, path: &Path) -> Result<DeviceAct
 }
 
 /// Validate an image that must already exist, for a command that must never create
-/// or reformat one (`cang nix gc --workspace-disk`).
+/// or reformat one (`cang nix gc --workspace-disk`, `cang disk trim --workspace-disk`).
 pub fn validate_existing_with_runner(
     unit: &Path,
     runner: &impl RawImageCommandRunner,
@@ -606,7 +606,7 @@ pub fn validate_existing_with_runner(
     let Some(existing_len) = inspect_existing_regular_file(&image, &SPEC)? else {
         bail!(
             "no cang workspace disk at '{}': --workspace-disk names a directory a launch \
-             created '{}' in, and cang nix gc does not create one",
+             created '{}' in, and this command does not create one",
             unit.display(),
             image.display()
         );

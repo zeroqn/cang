@@ -13,8 +13,8 @@ use crate::guest_init::cli::{
 /// socket - so a kill part-way through leaves that state half-built for the life
 /// of the guest. The rest are one-shot maintenance commands whose own death is
 /// the answer the host reads (`internal resize`, `internal nix gc`,
-/// `internal workspace free-bytes`), or a client-side wait that must stay
-/// killable like any other foreground process.
+/// `internal workspace free-bytes`, `internal workspace trim`), or a client-side
+/// wait that must stay killable like any other foreground process.
 fn protected_worker_label(command: &InternalSubcommand) -> Option<&'static str> {
     match command {
         InternalSubcommand::Swap(_) => Some("guest swap worker"),
@@ -110,6 +110,16 @@ pub(in crate::guest_init) fn run(command: GuestInitCommand) -> Result<()> {
                     crate::guest_init::cli::WorkspaceSubcommand::FreeBytes => {
                         crate::guest_init::components::disk::workspace::report_free_bytes()
                     }
+                    crate::guest_init::cli::WorkspaceSubcommand::Trim(trim) => {
+                        crate::guest_init::components::disk::trim::run(
+                            trim.dry_run,
+                            &crate::guest_init::components::disk::trim::TrimLayout {
+                                mount: trim.mount,
+                                disk_label: trim.disk_label,
+                                disk_id: trim.disk_id,
+                            },
+                        )
+                    }
                 },
                 InternalSubcommand::Resize(resize) => {
                     crate::guest_init::components::disk::resize::run(resize.target)
@@ -195,6 +205,18 @@ mod tests {
             &["cang-guest-init", "internal", "podman", "service-wait"],
             &["cang-guest-init", "internal", "resize", "nix"],
             &["cang-guest-init", "internal", "workspace", "free-bytes"],
+            &[
+                "cang-guest-init",
+                "internal",
+                "workspace",
+                "trim",
+                "--mount",
+                "/run/cang/trim-workspace",
+                "--disk-label",
+                "CANG_WORKSPACE",
+                "--disk-id",
+                "cang-workspace",
+            ],
         ];
         for args in cases {
             assert_eq!(label_of(args), None, "{args:?} must stay killable");

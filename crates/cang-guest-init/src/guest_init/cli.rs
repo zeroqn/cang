@@ -107,9 +107,9 @@ pub(in crate::guest_init) enum SwapSubcommand {
     },
 }
 
-/// `cang-guest-init internal workspace ...`: one-shot reads of the workspace tree
-/// that run in a maintenance VM, because the disk is a raw image the host cannot
-/// mount.
+/// `cang-guest-init internal workspace ...`: one-shot reads and maintenance of the
+/// workspace tree that run in a maintenance VM, because the disk is a raw image
+/// the host cannot mount.
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
 pub(in crate::guest_init) struct WorkspaceCommand {
     #[command(subcommand)]
@@ -122,6 +122,36 @@ pub(in crate::guest_init) enum WorkspaceSubcommand {
     /// so the host can decide whether the image needs to grow before it mounts it
     /// again (the host's client is `maintenance::workspace_grow`).
     FreeBytes,
+    /// Discard the workspace image's free blocks to the host with fstrim. Runs in
+    /// a maintenance VM as root, so no guest sudo is needed.
+    Trim(TrimCommand),
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub(in crate::guest_init) struct TrimCommand {
+    #[arg(
+        long = "dry-run",
+        help = "Report what would be trimmed without discarding any blocks"
+    )]
+    pub(in crate::guest_init) dry_run: bool,
+    #[arg(
+        long = "mount",
+        value_name = "PATH",
+        help = "Where this maintenance VM mounts the workspace disk to trim"
+    )]
+    pub(in crate::guest_init) mount: PathBuf,
+    #[arg(
+        long = "disk-label",
+        value_name = "LABEL",
+        help = "The btrfs label of the workspace disk to trim"
+    )]
+    pub(in crate::guest_init) disk_label: String,
+    #[arg(
+        long = "disk-id",
+        value_name = "ID",
+        help = "The cang disk id of the workspace disk to trim"
+    )]
+    pub(in crate::guest_init) disk_id: String,
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Eq)]
@@ -379,6 +409,42 @@ mod tests {
             workspace.command,
             crate::guest_init::cli::WorkspaceSubcommand::FreeBytes
         );
+    }
+
+    /// `cang disk trim --workspace-disk PATH` runs fstrim on the workspace image in
+    /// a maintenance VM: the host spells that as `internal workspace trim`.
+    #[test]
+    fn parses_hidden_internal_workspace_trim_command() {
+        let cli = GuestInitCli::try_parse_from([
+            "cang-guest-init",
+            "internal",
+            "workspace",
+            "trim",
+            "--mount",
+            "/run/cang/trim-workspace",
+            "--disk-label",
+            "CANG_WORKSPACE",
+            "--disk-id",
+            "cang-workspace",
+            "--dry-run",
+        ])
+        .expect("internal workspace trim should parse");
+        let GuestInitCommand::Internal(internal) = cli.command else {
+            panic!("expected internal command");
+        };
+        let InternalSubcommand::Workspace(workspace) = internal.command else {
+            panic!("expected internal workspace command");
+        };
+        let crate::guest_init::cli::WorkspaceSubcommand::Trim(trim) = workspace.command else {
+            panic!("expected workspace trim command");
+        };
+        assert!(trim.dry_run);
+        assert_eq!(
+            trim.mount,
+            std::path::PathBuf::from("/run/cang/trim-workspace")
+        );
+        assert_eq!(trim.disk_label, "CANG_WORKSPACE");
+        assert_eq!(trim.disk_id, "cang-workspace");
     }
 
     /// `cang disk resize --workspace-disk PATH SIZE` grows the workspace image and

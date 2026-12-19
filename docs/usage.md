@@ -436,8 +436,9 @@ nothing else.
   attaches without having created it; the host must not mount it while the guest
   has it, and nothing stops a second agent session from doing so.
 
-`cang workspace init`, `workspace serve` and `nix gc` accept a device too: a seed
-sizes the fits check from the device, a serve mounts it, and gc only reads it.
+`cang workspace init`, `workspace serve`, `nix gc` and `cang disk trim` accept a
+device too: a seed sizes the fits check from the device, a serve mounts it, gc
+only reads it, and trim mounts it in a maintenance VM to discard its free blocks.
 
 ### Seeding a new image from a tree you already have
 
@@ -754,6 +755,27 @@ Like the container-store command, `resize` prepares the maintenance VM's root on
 the host, and that step bind-mounts and so needs `CAP_SYS_ADMIN`: run it as root
 or inside a rootless user namespace, for example
 `podman unshare -- cang disk resize --workspace-disk ./work 100G`.
+
+## Trimming a workspace image
+
+```bash
+./result/bin/cang disk trim --workspace-disk ./work --dry-run  # preview what would be discarded
+./result/bin/cang disk trim --workspace-disk ./work            # discard the free blocks to the host
+```
+
+Deleting files inside the guest only frees space in the guest's btrfs
+filesystem. The image's logical size never shrinks, so the host file can keep
+its allocated blocks after a large build's output is removed. `trim` runs
+`fstrim` inside one maintenance VM that mounts the image as root, which asks the
+guest filesystem to discard the blocks it no longer uses; the host's allocated
+blocks for the sparse image may then drop. Guest sudo is not needed because the
+maintenance VM runs `fstrim` as root.
+
+`--workspace-disk` is required and is validated, never created or formatted: a
+missing image is refused by name. A block device works too. `--dry-run` previews
+the trim without discarding anything.
+
+The host side uses the same maintenance-VM flow as `cang nix gc`.
 
 ## Guest-init override
 

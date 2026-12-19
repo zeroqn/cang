@@ -100,6 +100,7 @@ impl PtyOptions {
   cang disk resize --workspace-disk work.raw 96G
   cang disk resize --containers 128G
   cang disk reset --containers --force
+  cang disk trim --workspace-disk work.raw --dry-run
   cang ps
   cang attach <task-id-or-handle-selector>
   cang attach --force <task-id-or-handle-selector>
@@ -558,6 +559,7 @@ impl DiskCommand {
             } => anyhow::bail!(
                 "cang disk reset needs --containers: it is the only disk with a recreate path"
             ),
+            Self::Trim { .. } => Ok(()),
             _ => Ok(()),
         }
     }
@@ -607,6 +609,25 @@ pub(crate) enum DiskCommand {
         containers: bool,
         #[arg(long = "force", action = ArgAction::SetTrue, help = "Confirm destructive disk reset")]
         force: bool,
+    },
+
+    #[command(
+        name = "trim",
+        about = "Discard the free blocks of a workspace image to the host with fstrim"
+    )]
+    Trim {
+        #[arg(
+            long = "workspace-disk",
+            value_name = "PATH",
+            help = "The workspace image to trim, named as the launch named it",
+            long_help = "Discard the free blocks of a `--workspace-disk` image to the host with fstrim, for example `cang disk trim --workspace-disk work`.\n\nDeleting files inside the guest only frees space in the guest's btrfs filesystem; the image's logical size never shrinks. Trim asks the guest to discard the blocks the filesystem no longer uses, so the host's allocated blocks for the sparse image may drop. The image must already exist: a launch creates it, and this command never creates or formats one. A block device works too. One maintenance VM runs fstrim as root, so no guest sudo is needed."
+        )]
+        workspace_disk: Option<PathBuf>,
+        #[arg(
+            long = "dry-run",
+            help = "Report what would be trimmed without discarding any blocks"
+        )]
+        dry_run: bool,
     },
 }
 
@@ -773,6 +794,12 @@ pub(crate) enum WorkspaceCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NixGcOptions {
     pub(crate) all: bool,
+    pub(crate) dry_run: bool,
+    pub(crate) workspace_disk: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiskTrimOptions {
     pub(crate) dry_run: bool,
     pub(crate) workspace_disk: Option<PathBuf>,
 }
@@ -1578,11 +1605,11 @@ mod tests {
         assert!(parse_gpu_shm_arg("").is_err());
     }
 
-    /// A `--workspace-disk` image is a path the user named, not cang state, so no
-    /// maintenance command may reach it: `disk reset` offers only the container
-    /// store and `disk resize` only the two state-root disks.
+    /// `cang disk` offers reset for the container store, resize for the container
+    /// store and workspace image, and trim for the workspace image's free blocks.
+    /// None of them deletes a workspace image.
     #[test]
-    fn maintenance_commands_offer_no_way_to_touch_a_workspace_disk() {
+    fn disk_commands_offer_only_the_expected_surface() {
         use clap::CommandFactory;
 
         let mut command = Cli::command();
@@ -1616,8 +1643,12 @@ mod tests {
                         "workspace-disk".to_owned()
                     ]
                 ),
+                (
+                    "trim".to_owned(),
+                    vec!["dry-run".to_owned(), "workspace-disk".to_owned()]
+                ),
             ],
-            "a workspace-disk path must never be reachable from `cang disk`"
+            "`cang disk` exposes only the expected subcommands and flags"
         );
     }
 
@@ -3017,6 +3048,53 @@ fn a_disk_resize_names_at_least_one_disk() {
     let err = Cli::try_parse_from(["cang", "disk", "resize", "--size", "100G"])
         .expect_err("the old per-disk --size spelling is gone");
     assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+}
+
+#[test]
+fn parses_the_disk_trim_subcommand_and_defers_the_missing_disk_refusal() {
+    let trim = Cli::try_parse_from([
+        "cang",
+        "disk",
+        "trim",
+        "--workspace-disk",
+        "work.raw",
+        "--dry-run",
+    ])
+    .expect("disk trim should parse");
+    match trim.try_into_action().expect("valid action") {
+        crate::cli::CliAction::Disk { command, .. } => assert_eq!(
+            command,
+            crate::cli::DiskCommand::Trim {
+                workspace_disk: Some(std::path::PathBuf::from("work.raw")),
+                dry_run: true,
+            }
+        ),
+        other => panic!("expected disk trim action, got {other:?}"),
+    }
+
+    // The missing flag is a runtime refusal naming --workspace-disk, like nix gc,
+    // so validation accepts the bare subcommand.
+    let missing = Cli::try_parse_from(["cang", "disk", "trim"]).expect("parse");
+    match missing
+        .try_into_action()
+        .expect("trim is accepted by validate")
+    {
+        crate::cli::CliAction::Disk { command, .. } => assert_eq!(
+            command,
+            crate::cli::DiskCommand::Trim {
+                workspace_disk: None,
+                dry_run: false,
+            }
+        ),
+        other => panic!("expected disk trim action, got {other:?}"),
+    }
+
+    let err =
+        Cli::try_parse_from(["cang", "disk", "trim", "--help"]).expect_err("help should exit");
+    assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+    let rendered = err.to_string();
+    assert!(rendered.contains("--workspace-disk"));
+    assert!(rendered.contains("--dry-run"));
 }
 
 #[test]
