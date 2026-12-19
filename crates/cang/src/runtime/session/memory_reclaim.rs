@@ -929,8 +929,17 @@ impl ReleaseBudget {
 
 /// Sleeps for one sample interval, returning `true` once the watcher is asked to
 /// stop.
+fn sample_target_ms(now_ms: u64, interval_ms: u64) -> u64 {
+    let interval_ms = interval_ms.max(1);
+    let margin = (interval_ms / 10).min(100);
+    (now_ms / interval_ms + 1) * interval_ms + margin
+}
+
 fn wait_for_sample(stop: &AtomicBool, interval: Duration) -> bool {
-    let deadline = Instant::now() + interval;
+    let interval_ms = interval.as_millis().max(1) as u64;
+    let now_ms = crate::runtime::session::balloon::runtime::monotonic_ms();
+    let target_ms = sample_target_ms(now_ms, interval_ms);
+    let deadline = Instant::now() + Duration::from_millis(target_ms.saturating_sub(now_ms));
     loop {
         if stop.load(Ordering::Relaxed) {
             return true;
@@ -1208,6 +1217,14 @@ mod tests {
             thresholds.worker_swap_kib_per_second,
             DEFAULT_WORKER_SWAP_KIB_PER_SECOND
         );
+    }
+
+    #[test]
+    fn samples_keep_a_fixed_phase_across_work() {
+        assert_eq!(sample_target_ms(1_000, 1_000), 2_100);
+        assert_eq!(sample_target_ms(1_050, 1_000), 2_100);
+        assert_eq!(sample_target_ms(2_100, 1_000), 3_100);
+        assert_eq!(sample_target_ms(2_150, 1_000), 3_100);
     }
 
     #[test]

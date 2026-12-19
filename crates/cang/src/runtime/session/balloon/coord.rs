@@ -1254,12 +1254,15 @@ impl CoordStore {
                 record.observation.last_observation_received_ms = Some(now_ms);
                 record.shortage.quiet_streak = 0;
                 if kind != "first" {
-                    // A gap or counter reset invalidates cache evidence and
-                    // pressure streaks. Re-establish a baseline before counting.
+                    // A gap resets pressure streaks but keeps a genuine cache
+                    // reply; the next full intervals after that reply still
+                    // count. A counter reset invalidates cache evidence too.
                     for participant in record.participants.values_mut() {
-                        participant.cache_reply_active = false;
-                        participant.cache_reply_at_ms = None;
                         participant.pressure_streak = 0;
+                        if kind == "reset" {
+                            participant.cache_reply_active = false;
+                            participant.cache_reply_at_ms = None;
+                        }
                     }
                 }
                 record.bump();
@@ -2853,7 +2856,8 @@ mod tests {
         assert!(snap.pressure_qualified);
         assert_eq!(snap.ceiling_bytes, 96 * MIB);
 
-        // A gap reestablishes a baseline and invalidates cache evidence.
+        // A gap reestablishes a baseline and resets streaks, but the genuine
+        // cache reply remains valid for later full intervals.
         match publish(&store, "A", "boot-a", 6000, 6000, 100 + 4 * base, 928) {
             ObservationOutcome::ContinuityGapBaseline { interval_start_ms } => {
                 assert_eq!(interval_start_ms, 6000)
@@ -2861,7 +2865,7 @@ mod tests {
             other => panic!("expected gap baseline, got {other:?}"),
         }
         let snap = store.snapshot(6100).unwrap();
-        assert!(!snap.participants[0].cache_reply_active);
+        assert!(snap.participants[0].cache_reply_active);
         assert_eq!(snap.participants[0].pressure_streak, 0);
 
         // Counter reset is also a baseline, not a negative/overflow delta.
@@ -2873,6 +2877,9 @@ mod tests {
             }
             other => panic!("expected counter reset baseline, got {other:?}"),
         }
+        let snap = store.snapshot(8100).unwrap();
+        assert!(!snap.participants[0].cache_reply_active);
+        assert_eq!(snap.participants[0].pressure_streak, 0);
     }
 
     #[test]
