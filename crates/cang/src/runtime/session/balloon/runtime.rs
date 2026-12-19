@@ -918,6 +918,16 @@ pub(crate) struct AutoWatcher {
     deferred_cache_replied: bool,
     #[cfg(feature = "balloon-diagnostic")]
     diagnostic: Option<DiagnosticRuntime>,
+    #[cfg(feature = "balloon-diagnostic")]
+    auto_has_inflated: bool,
+    #[cfg(feature = "balloon-diagnostic")]
+    auto_target_completed: bool,
+    #[cfg(feature = "balloon-diagnostic")]
+    auto_probe_done: bool,
+    #[cfg(feature = "balloon-diagnostic")]
+    auto_probe_request_id: u64,
+    #[cfg(feature = "balloon-diagnostic")]
+    auto_clear_return_epoch_before: u64,
 }
 
 #[cfg(feature = "balloon-diagnostic")]
@@ -1128,6 +1138,16 @@ impl AutoWatcher {
             deferred_cache_replied: false,
             #[cfg(feature = "balloon-diagnostic")]
             diagnostic,
+            #[cfg(feature = "balloon-diagnostic")]
+            auto_has_inflated: false,
+            #[cfg(feature = "balloon-diagnostic")]
+            auto_target_completed: false,
+            #[cfg(feature = "balloon-diagnostic")]
+            auto_probe_done: false,
+            #[cfg(feature = "balloon-diagnostic")]
+            auto_probe_request_id: 0,
+            #[cfg(feature = "balloon-diagnostic")]
+            auto_clear_return_epoch_before: 0,
         }
     }
 
@@ -2483,6 +2503,10 @@ impl AutoWatcher {
                             settled = true;
                             self.status.target_bytes = grant.absolute_target_bytes;
                             self.active_grant = None;
+                            #[cfg(feature = "balloon-diagnostic")]
+                            {
+                                self.auto_target_completed = true;
+                            }
                         }
                         Ok(super::coord::CompletionOutcome::RejectedIncomplete { .. })
                         | Ok(super::coord::CompletionOutcome::RejectedStale) => {
@@ -2604,6 +2628,17 @@ impl AutoWatcher {
                                 }
                                 self.status.target_bytes = grant.absolute_target_bytes;
                                 self.active_grant = Some(grant);
+                                #[cfg(feature = "balloon-diagnostic")]
+                                {
+                                    self.auto_has_inflated = true;
+                                    self.auto_target_completed = false;
+                                    self.auto_probe_done = false;
+                                    self.auto_clear_return_epoch_before = self
+                                        .worker_report
+                                        .as_ref()
+                                        .map(|r| r.clear_return_epoch)
+                                        .unwrap_or(0);
+                                }
                                 self.set_status(BalloonState::Active, None);
                             }
                             Ok(DeliverOutcome::Rejected { reason }) => {
@@ -2649,6 +2684,82 @@ impl AutoWatcher {
             }
         }
         self.publish_status();
+    }
+
+    #[cfg(feature = "balloon-diagnostic")]
+    fn maybe_run_auto_reuse_probe(
+        &mut self,
+        now_ms: u64,
+        clear_at_ms: u64,
+        guest: &GuestHealth,
+        report: &WorkerReport,
+    ) {
+        if self.diagnostic.is_some()
+            || !self.auto_has_inflated
+            || self.auto_probe_done
+            || !self.auto_target_completed
+        {
+            return;
+        }
+        if report.clear_return_epoch == 0
+            || report.clear_return_epoch == self.auto_clear_return_epoch_before
+        {
+            return;
+        }
+        self.auto_probe_done = true;
+        self.auto_probe_request_id = self.auto_probe_request_id.saturating_add(1);
+        let request_id = self.auto_probe_request_id;
+        let expected = report.clear_return_pages.clone();
+        let probe_result = query_guest_reuse_probe(
+            &self.exec_socket,
+            self.launch_numeric,
+            request_id,
+            report.generation,
+            &expected,
+        );
+        let elapsed_ok = now_ms.saturating_sub(clear_at_ms) <= super::DIAGNOSTIC_RECOVERY_MS;
+        let mut matched = 0u64;
+        let mut allocation = 0u64;
+        let verdict = match probe_result {
+            Ok(probe) => {
+                matched = probe.matched_returned_pages;
+                allocation = probe.allocation_bytes;
+                let identity_ok = probe.launch_id == self.launch_numeric
+                    && probe.request_id == request_id
+                    && probe.device_generation == report.generation
+                    && probe.boot_id == guest.guest_boot_id;
+                let observation = super::diagnostic::ReuseProbeObservation {
+                    allocation_bytes: probe.allocation_bytes,
+                    capacity_restored_within_60s: elapsed_ok,
+                    safe_headroom_present: probe.safe_headroom_present,
+                    safety_breach: probe.safety_breach,
+                    data_mismatch: probe.data_mismatch,
+                    access_missing: probe.access_missing,
+                    generation_matches: identity_ok,
+                    ambiguous_ownership: report.clear_return_ambiguous,
+                    excluded_pages_only: false,
+                    stable_returned_frame_matched: probe.stable_present_matched
+                        && probe.matched_returned_pages > 0
+                        && !expected.is_empty(),
+                    write_readback_matched: probe.write_readback_matched,
+                    target_completed: self.auto_target_completed,
+                    recovery_verified: elapsed_ok && !self.lockout,
+                };
+                super::diagnostic::evaluate_reuse_probe(&observation)
+            }
+            Err(err) => {
+                tracing::debug!("balloon automatic reuse probe query failed: {err:#}");
+                super::diagnostic::ReuseProbeVerdict::Inconclusive(
+                    super::diagnostic::ProbeInconclusive::AccessMissing,
+                )
+            }
+        };
+        self.status.probe_verdict = Some(format!("{verdict:?}"));
+        self.status.probe_matched_pages = matched;
+        self.status.probe_allocation_bytes = allocation;
+        self.last_status_key = None;
+        self.publish_status();
+        tracing::debug!(verdict = ?verdict, "balloon automatic reuse probe completed");
     }
 
     fn do_clear(&mut self, store: &CoordStore, now_ms: u64) {
@@ -2765,6 +2876,8 @@ impl AutoWatcher {
                         Some(FallbackReason::Waiting)
                     },
                 );
+                #[cfg(feature = "balloon-diagnostic")]
+                self.maybe_run_auto_reuse_probe(now_ms, clear_at, &guest, &report);
             }
             Ok(ReconciliationOutcome::NotVerified(err)) => {
                 tracing::debug!("balloon recovery not verified: {err}");
