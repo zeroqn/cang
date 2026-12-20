@@ -777,6 +777,11 @@ the trim without discarding anything.
 
 The host side uses the same maintenance-VM flow as `cang nix gc`.
 
+A live smoke proving `trim` preserves kept file data, discards nothing on
+`--dry-run`, and reclaims only free host blocks on its own temporary workspace
+image lives in [tools/workspace-trim-smoke/README.md](../tools/workspace-trim-smoke/README.md).
+It is not run by the release driver and needs explicit approval before a live run.
+
 ## Guest-init override
 
 For cang guest-side debugging, `--guest-init <host-binary>` validates the
