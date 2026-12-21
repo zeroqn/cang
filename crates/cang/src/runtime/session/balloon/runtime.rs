@@ -725,7 +725,6 @@ fn worker_control_loop(
                     }
                     let delta_inflate = status.inflate_completed.saturating_sub(last_inflate);
                     if delta_inflate > 0
-                        && state.target_pages() != 0
                         && let Err(err) = state.note_inflate_complete(delta_inflate, now)
                     {
                         last_error = Some(err.to_string());
@@ -2889,7 +2888,7 @@ impl AutoWatcher {
                 self.maybe_run_auto_reuse_probe(now_ms, clear_at, &guest, &report);
             }
             Ok(ReconciliationOutcome::NotVerified(err)) => {
-                tracing::debug!("balloon recovery not verified: {err}");
+                tracing::debug!(error = ?err, "balloon recovery not verified");
                 if matches!(err, RecoveryError::DeadlineExceeded { .. }) {
                     self.lockout = true;
                     self.clear_fallback = Some(FallbackReason::UnreconciledGrant);

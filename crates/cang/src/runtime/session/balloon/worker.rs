@@ -192,6 +192,7 @@ pub(crate) struct WorkerState {
     actual_pages: u64,
     outstanding_pages: u64,
     inflate_completed_pages: u64,
+    inflate_target_base_pages: u64,
     deflate_completed_pages: u64,
     lockout: bool,
     pending_clear: Option<WorkerClearReason>,
@@ -235,6 +236,7 @@ impl WorkerState {
             actual_pages: 0,
             outstanding_pages: 0,
             inflate_completed_pages: 0,
+            inflate_target_base_pages: 0,
             deflate_completed_pages: 0,
             lockout: false,
             pending_clear: None,
@@ -382,7 +384,10 @@ impl WorkerState {
         if self.target_pages != 0
             && !self.completion_confirmed
             && self.actual_pages == self.target_pages
-            && self.inflate_completed_pages >= self.target_pages
+            && self
+                .inflate_completed_pages
+                .saturating_sub(self.inflate_target_base_pages)
+                >= self.target_pages
         {
             self.completion_confirmed = true;
             self.completed_at_ms = Some(now_ms);
@@ -524,6 +529,9 @@ impl WorkerState {
                 self.seen_grants.insert(*grant_id);
                 self.last_grant_id = Some(*grant_id);
                 self.active_grant_id = Some(*grant_id);
+                if self.target_pages == 0 {
+                    self.inflate_target_base_pages = self.inflate_completed_pages;
+                }
                 self.target_pages = *target_pages;
                 self.accepted_at_ms = Some(*accepted_at_ms);
                 self.completion_deadline_ms = Some(*completion_deadline_ms);
@@ -608,11 +616,10 @@ impl WorkerState {
         if self.lockout {
             return Err(self.fail(WorkerError::LockedOut));
         }
-        if self.target_pages == 0 {
-            return Err(self.fail(WorkerError::InvalidCompletion(pages)));
-        }
         let next = self.inflate_completed_pages.saturating_add(pages);
-        if next > self.target_pages {
+        if self.target_pages != 0
+            && next.saturating_sub(self.inflate_target_base_pages) > self.target_pages
+        {
             return Err(self.fail(WorkerError::InvalidCompletion(next)));
         }
         self.inflate_completed_pages = next;
@@ -1474,5 +1481,40 @@ mod tests {
             Err(WorkerError::InvalidCompletion(16386))
         );
         assert_eq!(worker.note_outstanding(16385), Ok(()));
+    }
+
+    #[test]
+    fn second_grant_after_clear_tracks_lifetime_and_target_progress() {
+        let mut worker = WorkerState::new_automatic(LAUNCH, GEN);
+        worker
+            .apply_message(&set_target(1, 1, 4096, 1000, 180_000, 3000), 1000)
+            .unwrap();
+        worker.note_inflate_complete(4096, 1100).unwrap();
+        worker.note_actual(4096, 1100).unwrap();
+        assert!(
+            worker
+                .apply_message(
+                    &ControlMessage::Clear {
+                        sequence: 2,
+                        launch_id: LAUNCH.to_owned(),
+                        device_generation: GEN,
+                        grant_id: Some(grant(1)),
+                        reason: WorkerClearReason::HelperClear,
+                    },
+                    1200,
+                )
+                .is_ok()
+        );
+        worker.take_clear_request();
+        worker.note_actual(0, 1250).unwrap();
+        // A late completion after clear still counts in the lifetime counter.
+        worker.note_inflate_complete(256, 1300).unwrap();
+        worker
+            .apply_message(&set_target(3, 2, 1024, 2000, 180_000, 4000), 2000)
+            .unwrap();
+        worker.note_inflate_complete(1024, 2100).unwrap();
+        worker.note_actual(1024, 2100).unwrap();
+        assert!(worker.tick(2100).completion_confirmed);
+        assert_eq!(worker.inflate_completed_pages(), 5376);
     }
 }
