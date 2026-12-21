@@ -43,7 +43,7 @@ pub(crate) const HOST_UID_ENV: &str = "CANG_BALLOON_HOST_UID";
 pub(crate) const LAUNCH_ID_ENV: &str = "CANG_BALLOON_LAUNCH_ID";
 
 const MARKER_NAME: &str = "balloon-health.status";
-const HEALTH_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+const HEALTH_QUERY_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(feature = "balloon-diagnostic")]
 const REUSE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_POLL: Duration = Duration::from_millis(25);
@@ -3127,5 +3127,11 @@ mod tests {
         no_progress.workload_progress = 41;
         let failed = recovery_evidence_from(&report, &no_progress, 41, 1000, 2000, true);
         assert!(failed.verify().is_err());
+    }
+
+    #[test]
+    fn health_query_timeout_fits_within_reply_expiry() {
+        assert!(HEALTH_QUERY_TIMEOUT >= Duration::from_millis(1200));
+        assert!(HEALTH_QUERY_TIMEOUT < Duration::from_millis(2000));
     }
 }

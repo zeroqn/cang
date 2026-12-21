@@ -345,6 +345,10 @@ impl Watch {
                 .as_deref()
                 .and_then(read_cgroup_full_avg10);
             let triggers = triggers_for(&host, &worker, cgroup_full, &self.thresholds);
+            // A cooldown suppresses duplicate reclaims inside one pressure
+            // episode. Once the episode ends, the next episode needs a fresh
+            // guest cache reply, so it must not inherit the old cooldown.
+            last_reclaim = cooldown_after_sample(last_reclaim, !triggers.is_empty());
             let reserve = self
                 .thresholds
                 .reserve_bytes
@@ -599,6 +603,10 @@ fn reclaim_due(elapsed_since_reclaim: Option<Duration>, cooldown: Duration) -> b
         Some(elapsed) => elapsed >= cooldown,
         None => true,
     }
+}
+
+fn cooldown_after_sample(last_reclaim: Option<Instant>, pressure_active: bool) -> Option<Instant> {
+    if pressure_active { last_reclaim } else { None }
 }
 
 fn enabled_from_env(name: &str) -> bool {
@@ -1230,6 +1238,17 @@ mod tests {
     #[test]
     fn the_first_release_is_never_held_back_by_the_cooldown() {
         assert!(reclaim_due(None, RECLAIM_COOLDOWN));
+    }
+
+    #[test]
+    fn an_ended_pressure_episode_resets_the_reclaim_cooldown() {
+        let recent = Instant::now();
+        assert!(cooldown_after_sample(Some(recent), true).is_some());
+        assert!(cooldown_after_sample(Some(recent), false).is_none());
+        assert!(reclaim_due(
+            cooldown_after_sample(Some(recent), false).map(|at| at.elapsed()),
+            RECLAIM_COOLDOWN
+        ));
     }
 
     #[test]
