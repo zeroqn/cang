@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::guest_init::components::env::GuestPermissions;
+use crate::guest_init::components::health;
 use crate::guest_init::components::home::identity::DevIdentity;
 use crate::guest_init::components::memory;
 use crate::guest_init::components::waypipe::WaypipeService;
@@ -76,8 +77,12 @@ pub(in crate::guest_init) fn start(
 /// Reads the request that follows the hello frame.
 ///
 /// Returns `None` when the client asked for something this listener answers
-/// itself - a memory reclaim, whose reply has already gone out - or hung up.
-fn read_request(client: &mut std::fs::File) -> Result<Option<(Vec<String>, WaypipeAction)>> {
+/// itself - a memory reclaim or health query, whose reply has already gone out
+/// and whose connection then closes - or hung up.
+fn read_request<B: health::HealthBackend>(
+    client: &mut std::fs::File,
+    health_backend: &B,
+) -> Result<Option<(Vec<String>, WaypipeAction)>> {
     match read_frame(client)? {
         Some(Frame::Start { argv, waypipe }) => Ok(Some((argv, waypipe))),
         Some(Frame::ReclaimMemory) => {
@@ -93,9 +98,86 @@ fn read_request(client: &mut std::fs::File) -> Result<Option<(Vec<String>, Waypi
             write_frame(client, &reply)?;
             Ok(None)
         }
+        Some(Frame::HealthQuery {
+            launch_id,
+            request_id,
+        }) => {
+            respond_to_health_query(client, health_backend, launch_id, request_id)?;
+            Ok(None)
+        }
+        #[cfg(feature = "balloon-diagnostic")]
+        Some(Frame::ReuseProbe {
+            launch_id,
+            request_id,
+            device_generation,
+            expected_pfns,
+        }) => {
+            respond_to_reuse_probe(
+                client,
+                launch_id,
+                request_id,
+                device_generation,
+                &expected_pfns,
+            )?;
+            Ok(None)
+        }
         Some(frame) => bail!("expected exec start, got {frame:?}"),
         None => Ok(None),
     }
+}
+
+const MAX_HEALTH_ERROR_BYTES: usize = 512;
+
+/// Answer one health query with a freshly sampled report, or a bounded error.
+///
+/// The sample is collected after the query frame has arrived. No shell, path,
+/// target or authorization travels on this path.
+fn respond_to_health_query(
+    writer: &mut impl Write,
+    backend: &impl health::HealthBackend,
+    launch_id: u64,
+    request_id: u64,
+) -> Result<()> {
+    match health::sample_with(backend, launch_id, request_id) {
+        Ok(report) => write_frame(writer, &Frame::HealthReport(report)),
+        Err(err) => {
+            let message = bounded_health_error(&format!("guest health query failed: {err:#}"));
+            write_frame(writer, &Frame::Error(message))
+        }
+    }
+}
+
+#[cfg(feature = "balloon-diagnostic")]
+fn respond_to_reuse_probe(
+    writer: &mut impl Write,
+    launch_id: u64,
+    request_id: u64,
+    device_generation: u64,
+    expected_pfns: &[u32],
+) -> Result<()> {
+    match crate::guest_init::components::reuse_probe::run_probe(
+        launch_id,
+        request_id,
+        device_generation,
+        expected_pfns,
+    ) {
+        Ok(report) => write_frame(writer, &Frame::ReuseProbeReport(report)),
+        Err(err) => {
+            let message = bounded_health_error(&format!("guest reuse probe failed: {err:#}"));
+            write_frame(writer, &Frame::Error(message))
+        }
+    }
+}
+
+fn bounded_health_error(message: &str) -> String {
+    if message.len() <= MAX_HEALTH_ERROR_BYTES {
+        return message.to_owned();
+    }
+    let mut end = MAX_HEALTH_ERROR_BYTES;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
 }
 
 /// Turns the forked child into the exec'd workload: its own process group, an
@@ -136,11 +218,29 @@ fn prepare_exec_child(
 }
 
 fn handle_client(
+    client: std::fs::File,
+    identity: &DevIdentity,
+    permissions: GuestPermissions,
+    workdir: &Path,
+    waypipe: Option<&WaypipeService>,
+) -> Result<()> {
+    handle_client_with(
+        client,
+        identity,
+        permissions,
+        workdir,
+        waypipe,
+        &health::SystemHealthBackend,
+    )
+}
+
+fn handle_client_with<B: health::HealthBackend>(
     mut client: std::fs::File,
     identity: &DevIdentity,
     permissions: GuestPermissions,
     workdir: &Path,
     waypipe: Option<&WaypipeService>,
+    health_backend: &B,
 ) -> Result<()> {
     match read_frame(&mut client)? {
         Some(Frame::Hello { version }) if version == PROTOCOL_VERSION => {
@@ -158,7 +258,7 @@ fn handle_client(
         Some(frame) => bail!("expected exec hello, got {frame:?}"),
         None => return Ok(()),
     }
-    let Some((argv, waypipe_action)) = read_request(&mut client)? else {
+    let Some((argv, waypipe_action)) = read_request(&mut client, health_backend)? else {
         return Ok(());
     };
     let waypipe_result = match (waypipe_action, waypipe) {
@@ -362,6 +462,7 @@ fn set_nonblocking(fd: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::os::fd::{FromRawFd, IntoRawFd};
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
@@ -543,5 +644,128 @@ mod tests {
         assert_eq!(stderr, b"err");
         assert_eq!(exit, 23);
         thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn health_query_returns_fresh_report_and_closes_the_connection() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let client = unsafe { std::fs::File::from_raw_fd(client.into_raw_fd()) };
+        let temp = tempfile::tempdir().unwrap();
+        let thread = thread::spawn(move || {
+            let backend = health::test_fixture::valid_backend();
+            handle_client_with(
+                client,
+                &identity(),
+                Default::default(),
+                temp.path(),
+                None,
+                &backend,
+            )
+        });
+
+        write_frame(
+            &mut server,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_frame(&mut server).unwrap(), Some(Frame::Ready));
+        write_frame(
+            &mut server,
+            &Frame::HealthQuery {
+                launch_id: 44,
+                request_id: 55,
+            },
+        )
+        .unwrap();
+
+        let frame = read_frame(&mut server).unwrap().unwrap();
+        match frame {
+            Frame::HealthReport(report) => {
+                assert_eq!(report.launch_id, 44);
+                assert_eq!(report.request_id, 55);
+                assert_eq!(report.boot_id, "123e4567-e89b-12d3-a456-426614174000");
+                assert_eq!(report.mem_total_bytes, 6291456 * 1024);
+                assert_eq!(report.psi_full_avg10_centipercent, 50);
+                assert!(report.zram_active);
+                assert_eq!(report.zram_mem_used_total, 7900);
+                assert_eq!(report.zram_mem_limit, 10000);
+                assert_eq!(report.zram_failed_reads, 3);
+                assert_eq!(report.zram_failed_writes, 4);
+                assert!(report.responder_present);
+                assert_eq!(report.responder_pid, 1234);
+                assert_eq!(report.responder_start_time, 5678);
+                assert_eq!(report.responder_actions, 1);
+                assert_eq!(report.oom_kill_count, 7);
+                assert!(report.balloon_counters_valid);
+                assert_eq!(report.nr_balloon_pages, 256);
+                assert_eq!(report.inflate_pages, 12);
+                assert_eq!(report.deflate_pages, 5);
+                assert_eq!(report.migration_pages, 2);
+            }
+            other => panic!("unexpected health response: {other:?}"),
+        }
+        assert_eq!(
+            read_frame(&mut server).unwrap(),
+            None,
+            "the listener closes the connection after a complete health reply"
+        );
+        thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn health_query_sample_failure_returns_a_bounded_error_frame() {
+        struct FailingBackend;
+        impl health::HealthBackend for FailingBackend {
+            fn read(&self, path: &str) -> Result<String> {
+                Err(anyhow::anyhow!("{path}: {}", "x".repeat(4096)))
+            }
+            fn early_responder(
+                &self,
+            ) -> Option<crate::guest_init::components::responsive::EarlyResponderIdentity>
+            {
+                None
+            }
+        }
+        let mut bytes = Vec::new();
+        respond_to_health_query(&mut bytes, &FailingBackend, 7, 9).unwrap();
+        let frame = read_frame(&mut Cursor::new(bytes)).unwrap().unwrap();
+        match frame {
+            Frame::Error(message) => {
+                assert!(message.len() <= MAX_HEALTH_ERROR_BYTES);
+                assert!(message.starts_with("guest health query failed:"));
+            }
+            other => panic!("unexpected health failure reply: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn health_query_rejects_unexpected_frames_after_ready() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let client = unsafe { std::fs::File::from_raw_fd(client.into_raw_fd()) };
+        let temp = tempfile::tempdir().unwrap();
+        let thread = thread::spawn(move || {
+            let backend = health::test_fixture::valid_backend();
+            handle_client_with(
+                client,
+                &identity(),
+                Default::default(),
+                temp.path(),
+                None,
+                &backend,
+            )
+        });
+        write_frame(
+            &mut server,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_frame(&mut server).unwrap(), Some(Frame::Ready));
+        write_frame(&mut server, &Frame::Stdin(b"sh -c id".to_vec())).unwrap();
+        assert_eq!(read_frame(&mut server).unwrap(), None);
+        assert!(thread.join().unwrap().is_err());
     }
 }

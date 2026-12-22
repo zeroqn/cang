@@ -44,6 +44,7 @@
 //! `CANG_MEMORY_RECLAIM_IMAGES=0` keeps the guest half and leaves cang's own
 //! page cache alone.
 
+use crate::runtime::session::balloon::runtime::{AutoTarget, AutoTickInput, AutoWatcher};
 use anyhow::{Context, Result, anyhow, bail};
 use cang_exec_protocol::{Frame, PROTOCOL_VERSION, read_frame, write_frame};
 use std::fs;
@@ -185,6 +186,7 @@ struct ReleaseReport {
     deficit_after_kib: u64,
     host_available_delta_kib: i64,
     worker_swap_delta_kib: i64,
+    guest_replied: bool,
 }
 
 /// The watcher's handle: dropping it stops the thread and waits for it.
@@ -210,6 +212,8 @@ pub(crate) struct ReclaimTargets<'a> {
     pub(crate) cgroup_pressure: Option<PathBuf>,
     /// The guest's RAM, which bounds what one release may ask for.
     pub(crate) guest_ram_bytes: u64,
+    /// Opt-in automatic balloon inflation state and descriptors.
+    pub(crate) balloon: Option<AutoTarget>,
 }
 
 impl MemoryReclaimGuard {
@@ -242,7 +246,10 @@ impl MemoryReclaimGuard {
         );
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let watch = Watch {
+        let balloon = targets
+            .balloon
+            .map(|target| AutoWatcher::new(target, targets.worker_pid));
+        let mut watch = Watch {
             socket,
             images,
             worker_pid: targets.worker_pid,
@@ -250,6 +257,7 @@ impl MemoryReclaimGuard {
             guest_ram_bytes: targets.guest_ram_bytes,
             thresholds,
             cooldown: staggered_cooldown(targets.worker_pid),
+            balloon,
         };
         let spawned = thread::Builder::new()
             .name("cang-memory-reclaim".to_owned())
@@ -285,10 +293,11 @@ struct Watch {
     guest_ram_bytes: u64,
     thresholds: Thresholds,
     cooldown: Duration,
+    balloon: Option<AutoWatcher>,
 }
 
 impl Watch {
-    fn run(&self, stop: Arc<AtomicBool>) {
+    fn run(&mut self, stop: Arc<AtomicBool>) {
         tracing::debug!(
             psi_full_percent = self.thresholds.psi_full_percent,
             swap_out_pages_per_second = self.thresholds.swap_out_pages_per_second,
@@ -301,11 +310,32 @@ impl Watch {
         let mut guest_reader = WorkerPressureReader::new();
         let mut budget = ReleaseBudget::new(RELEASE_WINDOW);
         let mut last_reclaim: Option<Instant> = None;
-        while !wait_until_next_sample(&stop) {
+        loop {
+            let interval = self
+                .balloon
+                .as_ref()
+                .and_then(|balloon| balloon.diagnostic_tick_interval())
+                .unwrap_or(SAMPLE_INTERVAL);
+            if wait_for_sample(&stop, interval) {
+                break;
+            }
             let host = match host_reader.sample() {
                 Ok(sample) => sample,
                 Err(err) => {
                     tracing::debug!("host memory pressure could not be read: {err:#}");
+                    if let Some(balloon) = &mut self.balloon {
+                        balloon.on_tick(
+                            &AutoTickInput {
+                                mem_total_kib: 0,
+                                mem_available_kib: 0,
+                                psi_full_avg10_percent: 0.0,
+                                cgroup_pressure: self.cgroup_pressure.clone(),
+                                cache_attempted: false,
+                                cache_replied: false,
+                            },
+                            crate::runtime::session::balloon::runtime::monotonic_ms(),
+                        );
+                    }
                     continue;
                 }
             };
@@ -315,44 +345,73 @@ impl Watch {
                 .as_deref()
                 .and_then(read_cgroup_full_avg10);
             let triggers = triggers_for(&host, &worker, cgroup_full, &self.thresholds);
-            if triggers.is_empty() {
-                continue;
-            }
-            if !reclaim_due(last_reclaim.map(|at| at.elapsed()), self.cooldown) {
-                continue;
-            }
+            // A cooldown suppresses duplicate reclaims inside one pressure
+            // episode. Once the episode ends, the next episode needs a fresh
+            // guest cache reply, so it must not inherit the old cooldown.
+            last_reclaim = cooldown_after_sample(last_reclaim, !triggers.is_empty());
             let reserve = self
                 .thresholds
                 .reserve_bytes
                 .unwrap_or_else(|| reserve_bytes(host.mem_total_kib, None));
             let deficit = host_deficit_bytes(host.mem_available_kib, reserve);
-            if !release_needed(&triggers, deficit) {
-                tracing::debug!(
-                    triggers = ?trigger_names(&triggers),
-                    mem_available_kib = host.mem_available_kib,
-                    reserve_kib = reserve / 1024,
-                    "host memory reclaim skipped: the host has its reserve in hand"
+            if let Some(balloon) = &mut self.balloon {
+                let now_ms = crate::runtime::session::balloon::runtime::monotonic_ms();
+                balloon.on_tick(
+                    &AutoTickInput {
+                        mem_total_kib: host.mem_total_kib,
+                        mem_available_kib: host.mem_available_kib,
+                        psi_full_avg10_percent: host.full_avg10_percent,
+                        cgroup_pressure: self.cgroup_pressure.clone(),
+                        cache_attempted: false,
+                        cache_replied: false,
+                    },
+                    now_ms,
                 );
-                continue;
             }
-            let report = self.release(&triggers, &host, &worker, deficit, &mut budget);
-            last_reclaim = Some(Instant::now());
-            tracing::info!(
-                triggers = ?trigger_names(&triggers),
-                full_avg10_percent = host.full_avg10_percent,
-                swap_out_pages_per_second = host.swap_out_pages_per_second,
-                worker_swap_kib = worker.swap_kib,
-                worker_pss_kib = worker.pss_kib,
-                deficit_before_kib = report.deficit_before_kib,
-                deficit_after_kib = report.deficit_after_kib,
-                image_files = report.image_files,
-                image_failures = report.image_failures,
-                image_freed_kib = report.image_freed_kib,
-                guest_freed_kib = report.guest_freed_kib,
-                host_available_delta_kib = report.host_available_delta_kib,
-                worker_swap_delta_kib = report.worker_swap_delta_kib,
-                "host memory pressure: released guest and image page cache"
-            );
+            let mut cache_attempted = false;
+            let mut cache_replied = false;
+            if !triggers.is_empty()
+                && reclaim_due(last_reclaim.map(|at| at.elapsed()), self.cooldown)
+            {
+                if !release_needed(&triggers, deficit) {
+                    tracing::debug!(
+                        triggers = ?trigger_names(&triggers),
+                        mem_available_kib = host.mem_available_kib,
+                        reserve_kib = reserve / 1024,
+                        "host memory reclaim skipped: the host has its reserve in hand"
+                    );
+                } else {
+                    cache_attempted = true;
+                    let report = self.release(&triggers, &host, &worker, deficit, &mut budget);
+                    cache_replied = report.guest_replied;
+                    last_reclaim = Some(Instant::now());
+                    tracing::info!(
+                        triggers = ?trigger_names(&triggers),
+                        full_avg10_percent = host.full_avg10_percent,
+                        swap_out_pages_per_second = host.swap_out_pages_per_second,
+                        worker_swap_kib = worker.swap_kib,
+                        worker_pss_kib = worker.pss_kib,
+                        deficit_before_kib = report.deficit_before_kib,
+                        deficit_after_kib = report.deficit_after_kib,
+                        image_files = report.image_files,
+                        image_failures = report.image_failures,
+                        image_freed_kib = report.image_freed_kib,
+                        guest_freed_kib = report.guest_freed_kib,
+                        host_available_delta_kib = report.host_available_delta_kib,
+                        worker_swap_delta_kib = report.worker_swap_delta_kib,
+                        "host memory pressure: released guest and image page cache"
+                    );
+                }
+            }
+            if (cache_attempted || cache_replied)
+                && let Some(balloon) = &mut self.balloon
+            {
+                balloon.note_cache_result(
+                    cache_attempted,
+                    cache_replied,
+                    crate::runtime::session::balloon::runtime::monotonic_ms(),
+                );
+            }
         }
     }
 
@@ -410,6 +469,7 @@ impl Watch {
         let worker_before = *worker;
         match request_guest_reclaim(socket) {
             Ok(freed_kib) => {
+                report.guest_replied = true;
                 report.guest_freed_kib = freed_kib;
                 budget.record(Instant::now(), freed_kib.saturating_mul(1024));
             }
@@ -543,6 +603,10 @@ fn reclaim_due(elapsed_since_reclaim: Option<Duration>, cooldown: Duration) -> b
         Some(elapsed) => elapsed >= cooldown,
         None => true,
     }
+}
+
+fn cooldown_after_sample(last_reclaim: Option<Instant>, pressure_active: bool) -> Option<Instant> {
+    if pressure_active { last_reclaim } else { None }
 }
 
 fn enabled_from_env(name: &str) -> bool {
@@ -873,8 +937,17 @@ impl ReleaseBudget {
 
 /// Sleeps for one sample interval, returning `true` once the watcher is asked to
 /// stop.
-fn wait_until_next_sample(stop: &AtomicBool) -> bool {
-    let deadline = Instant::now() + SAMPLE_INTERVAL;
+fn sample_target_ms(now_ms: u64, interval_ms: u64) -> u64 {
+    let interval_ms = interval_ms.max(1);
+    let margin = (interval_ms / 10).min(100);
+    (now_ms / interval_ms + 1) * interval_ms + margin
+}
+
+fn wait_for_sample(stop: &AtomicBool, interval: Duration) -> bool {
+    let interval_ms = interval.as_millis().max(1) as u64;
+    let now_ms = crate::runtime::session::balloon::runtime::monotonic_ms();
+    let target_ms = sample_target_ms(now_ms, interval_ms);
+    let deadline = Instant::now() + Duration::from_millis(target_ms.saturating_sub(now_ms));
     loop {
         if stop.load(Ordering::Relaxed) {
             return true;
@@ -1155,8 +1228,27 @@ mod tests {
     }
 
     #[test]
+    fn samples_keep_a_fixed_phase_across_work() {
+        assert_eq!(sample_target_ms(1_000, 1_000), 2_100);
+        assert_eq!(sample_target_ms(1_050, 1_000), 2_100);
+        assert_eq!(sample_target_ms(2_100, 1_000), 3_100);
+        assert_eq!(sample_target_ms(2_150, 1_000), 3_100);
+    }
+
+    #[test]
     fn the_first_release_is_never_held_back_by_the_cooldown() {
         assert!(reclaim_due(None, RECLAIM_COOLDOWN));
+    }
+
+    #[test]
+    fn an_ended_pressure_episode_resets_the_reclaim_cooldown() {
+        let recent = Instant::now();
+        assert!(cooldown_after_sample(Some(recent), true).is_some());
+        assert!(cooldown_after_sample(Some(recent), false).is_none());
+        assert!(reclaim_due(
+            cooldown_after_sample(Some(recent), false).map(|at| at.elapsed()),
+            RECLAIM_COOLDOWN
+        ));
     }
 
     #[test]

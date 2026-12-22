@@ -143,6 +143,9 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
     // rendezvous share keeps every writer unchanged while the bytes land on the
     // host (ticket 04).
     profiler.measure_result("ensure-status-channel", ensure_status_channel_mounted)?;
+    if let Err(err) = crate::guest_init::components::health::write_discovery_marker() {
+        eprintln!("cang-guest-init: balloon health discovery marker not written: {err:#}");
+    }
     profiler.measure_result("ensure-launch-etc", ensure_launch_etc_files)?;
     profiler.measure_result("ensure-tmp-tmpfs", ensure_tmp_tmpfs_mounted)?;
     // Before anything long-lived is started, and not merely before the shell:

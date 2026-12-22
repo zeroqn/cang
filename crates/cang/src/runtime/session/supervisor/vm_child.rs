@@ -15,6 +15,7 @@ use crate::runtime::host_tools::{RuntimeTool, runtime_tool_program};
 use crate::runtime::landlock;
 use crate::runtime::launch::config::{LaunchConfig, NetworkMode};
 use crate::runtime::seccomp::{self, AuditMode, SeccompMode};
+use crate::runtime::session::balloon::runtime::{CONTROL_FD_ENV, LAUNCH_ID_ENV};
 use crate::runtime::session::nix_overlay;
 use crate::runtime::session::profile::{CangHostProfiler, vm_worker_wait_detail_path};
 use crate::runtime::session::supervisor::LIBKRUN_VM_WORKER_ARG;
@@ -93,14 +94,26 @@ pub(crate) fn start_vm_worker(
     holder_pid: libc::pid_t,
     passt_fd: Option<i32>,
     seccomp_mode: &SeccompMode,
+    balloon_fd: Option<i32>,
+    balloon_launch_id: Option<&str>,
 ) -> Result<VmWorkerGuard> {
     match seccomp_mode {
-        SeccompMode::Audit(audit_mode) => {
-            spawn_traced_vm_worker(config_path, holder_pid, passt_fd, audit_mode)
-        }
-        SeccompMode::Off | SeccompMode::Enforce { .. } => {
-            spawn_vm_worker(config_path, holder_pid, passt_fd).map(VmWorkerGuard::new)
-        }
+        SeccompMode::Audit(audit_mode) => spawn_traced_vm_worker(
+            config_path,
+            holder_pid,
+            passt_fd,
+            audit_mode,
+            balloon_fd,
+            balloon_launch_id,
+        ),
+        SeccompMode::Off | SeccompMode::Enforce { .. } => spawn_vm_worker(
+            config_path,
+            holder_pid,
+            passt_fd,
+            balloon_fd,
+            balloon_launch_id,
+        )
+        .map(VmWorkerGuard::new),
     }
 }
 
@@ -117,11 +130,15 @@ pub(crate) fn spawn_vm_worker(
     config_path: &Path,
     holder_pid: libc::pid_t,
     passt_fd: Option<i32>,
+    balloon_fd: Option<i32>,
+    balloon_launch_id: Option<&str>,
 ) -> Result<libc::pid_t> {
     let executable =
         std::env::current_exe().context("failed to resolve cang executable for the VM worker")?;
     let spec = build_vm_worker_command(&executable, config_path, holder_pid, passt_fd);
-    let child = spec.into_command().spawn().with_context(|| {
+    let mut command = spec.into_command();
+    add_balloon_worker_env(&mut command, balloon_fd, balloon_launch_id);
+    let child = command.spawn().with_context(|| {
         format!(
             "failed to start cang VM worker for '{}'",
             config_path.display()
@@ -135,6 +152,8 @@ fn spawn_traced_vm_worker(
     holder_pid: libc::pid_t,
     passt_fd: Option<i32>,
     audit_mode: &AuditMode,
+    balloon_fd: Option<i32>,
+    balloon_launch_id: Option<&str>,
 ) -> Result<VmWorkerGuard> {
     let trace_path = audit_mode.trace_path();
     seccomp::prepare_audit_trace_target(trace_path)?;
@@ -159,7 +178,9 @@ fn spawn_traced_vm_worker(
         passt_fd,
     );
     tracing::debug!(program = ?spec.program, args = ?spec.args, "cang traced VM worker command constructed");
-    let child = spec.into_command().spawn().with_context(|| {
+    let mut command = spec.into_command();
+    add_balloon_worker_env(&mut command, balloon_fd, balloon_launch_id);
+    let child = command.spawn().with_context(|| {
         format!(
             "failed to start traced cang VM worker for '{}'; {}",
             config_path.display(),
@@ -181,6 +202,33 @@ impl VmWorkerCommandSpec {
         let mut command = Command::new(self.program);
         command.args(self.args);
         command
+    }
+}
+
+fn add_balloon_worker_env(
+    command: &mut Command,
+    balloon_fd: Option<i32>,
+    balloon_launch_id: Option<&str>,
+) {
+    command.env_remove(CONTROL_FD_ENV).env_remove(LAUNCH_ID_ENV);
+    #[cfg(feature = "balloon-diagnostic")]
+    {
+        command.env_remove(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV);
+        if balloon_fd.is_some()
+            && std::env::var_os(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV)
+                .is_some()
+        {
+            command.env(
+                crate::runtime::session::balloon::runtime::WORKER_DIAGNOSTIC_ENV,
+                "1",
+            );
+        }
+    }
+    if let Some(fd) = balloon_fd {
+        command.env(CONTROL_FD_ENV, fd.to_string());
+    }
+    if let Some(launch_id) = balloon_launch_id {
+        command.env(LAUNCH_ID_ENV, launch_id);
     }
 }
 
@@ -408,6 +456,14 @@ fn fork_sandboxed_libkrun_child(
             prepared_root,
             cleanup_parent_pid,
         ));
+    }
+    if let Ok(value) = std::env::var(CONTROL_FD_ENV)
+        && let Ok(fd) = value.trim().parse::<i32>()
+        && fd >= 3
+    {
+        // SAFETY: the child inherited its own copy of the balloon control fd;
+        // the outer cleanup parent closes its copy so only the VMM holds it.
+        unsafe { libc::close(fd) };
     }
     Ok(VmWorkerGuard::new(pid))
 }
@@ -850,6 +906,7 @@ mod tests {
                 policy_path: Path::new("/policy.json").to_path_buf(),
             },
             landlock: crate::runtime::landlock::LandlockMode::All,
+            balloon: crate::runtime::session::balloon::BalloonMode::Off,
         };
 
         assert_eq!(

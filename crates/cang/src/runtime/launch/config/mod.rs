@@ -11,8 +11,8 @@ pub(crate) use components::resources::resolve_cpu_count;
 #[cfg(test)]
 pub(crate) use model::WORKSPACE_DISK_ID;
 pub(crate) use model::{
-    AllocatorMode, BindMount, BindMountSourceKind, CANG_KRUN_CONFIG_PATH, CARGO_TAG, CARGO_TARGET,
-    CORTEXKIT_TAG, CORTEXKIT_TARGET, DEFAULT_PULSE_BRIDGE_PORT, DEFAULT_WAYPIPE_PORT,
+    AllocatorMode, BalloonMode, BindMount, BindMountSourceKind, CANG_KRUN_CONFIG_PATH, CARGO_TAG,
+    CARGO_TARGET, CORTEXKIT_TAG, CORTEXKIT_TARGET, DEFAULT_PULSE_BRIDGE_PORT, DEFAULT_WAYPIPE_PORT,
     DiskAttachment, ExecConfig, GUEST_REGISTRY_ADDR_ENV, GUEST_REGISTRY_TOKEN_ENV,
     GuestInitOverrideMount, GuestPermissions, HostNixOverlay, LaunchConfig, LaunchSpec,
     MANAGED_GUEST_KERNEL_CONSOLE_LOG, ManagedSessionConfig, NIX_TARGET, NetworkMode, PI_TAG,
@@ -186,6 +186,7 @@ impl LaunchConfig {
             exec: spec.exec,
             managed_session: spec.managed_session,
             workspace_relay: spec.workspace_relay,
+            balloon: spec.balloon,
             seccomp: Default::default(),
             landlock: Default::default(),
         })

@@ -30,7 +30,10 @@ use krun::{
 };
 use krun_init::{Builder as InitBuilder, Config as InitConfig};
 
-use crate::api::{Handle, LibkrunApi};
+use crate::api::{
+    BalloonClearReturn, BalloonControl as ApiBalloonControl, BalloonControlStatus, Handle,
+    LibkrunApi, SharedBalloonControl,
+};
 use crate::display::headless_display_backend;
 use crate::firmware;
 
@@ -202,6 +205,54 @@ fn log_level(level: u32) -> Result<LogLevel> {
         5 => LogLevel::Trace,
         other => bail!("libkrun log level {other} is out of range"),
     })
+}
+
+struct LinkedBalloonControl {
+    inner: krun::BalloonControl,
+}
+
+impl ApiBalloonControl for LinkedBalloonControl {
+    fn set_target_pages(&self, pages: u32) -> Result<()> {
+        self.inner
+            .set_target_pages(pages)
+            .map_err(|error| anyhow!("balloon control: {error}"))
+    }
+
+    fn status(&self) -> Result<BalloonControlStatus> {
+        let status = self
+            .inner
+            .status()
+            .map_err(|error| anyhow!("balloon control: {error}"))?;
+        Ok(BalloonControlStatus {
+            target_pages: status.target_pages,
+            actual_pages: status.actual_pages,
+            outstanding_pages: status.outstanding_pages,
+            acked_features: status.acked_features,
+            generation: status.generation,
+            config_generation: status.config_generation,
+            active: status.active,
+            eligible: status.eligible,
+            eligible_bytes: status.eligible_bytes,
+            error: status.error,
+            inflate_completed: status.inflate_completed,
+            deflate_completed: status.deflate_completed,
+            migration_pages: status.migration_pages,
+            discard_failures: status.discard_failures,
+            protocol_errors: status.protocol_errors,
+        })
+    }
+
+    fn last_clear_return(&self) -> Result<BalloonClearReturn> {
+        let (epoch, ambiguous, pages) = self
+            .inner
+            .last_clear_return()
+            .map_err(|error| anyhow!("balloon control: {error}"))?;
+        Ok(BalloonClearReturn {
+            epoch,
+            ambiguous,
+            pages,
+        })
+    }
 }
 
 impl LibkrunApi for LinkedLibkrunApi {
@@ -611,6 +662,17 @@ impl LibkrunApi for LinkedLibkrunApi {
 
     fn balloon_device_new(&mut self) -> Result<Handle> {
         Ok(self.push(Slot::BalloonDevice(BalloonDevice::new()?)))
+    }
+
+    fn balloon_device_control(&mut self, device: Handle) -> Result<SharedBalloonControl> {
+        let control = match self.slots.get(device) {
+            Some(Slot::BalloonDevice(device)) => device.control(),
+            Some(_) => {
+                bail!("libkrun balloon device handle {device} holds a different object kind")
+            }
+            None => bail!("libkrun balloon device handle {device} is not live"),
+        };
+        Ok(std::sync::Arc::new(LinkedBalloonControl { inner: control }))
     }
 
     fn rtc_device_new(&mut self) -> Result<Handle> {

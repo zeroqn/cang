@@ -117,6 +117,7 @@ pub(crate) fn attach(
     let name = format!("cang-worker-{worker_pid}");
     match attach_at(&base, &name, worker_pid, limits) {
         Ok(path) => {
+            adopt_descendants(&path, worker_pid);
             tracing::info!(
                 cgroup = %path.display(),
                 swap_max_bytes = limits.swap_max_bytes,
@@ -162,6 +163,44 @@ fn write_limits(path: &Path, worker_pid: libc::pid_t, limits: WorkerLimits) -> R
     // Last, so a launch that fails to set a limit never leaves the worker
     // charged to a cgroup with no bounds.
     write_control(path, "cgroup.procs", &worker_pid.to_string())
+}
+
+/// The worker process forks the sandboxed libkrun child that actually holds
+/// guest RAM. If that fork happened before the supervisor was moved into the
+/// cgroup, the child stays behind in the parent scope. Walk the worker's
+/// descendant tree a few times and move any remaining children into the same
+/// cgroup; descendants forked after the supervisor moved inherit it already.
+fn adopt_descendants(path: &Path, root: libc::pid_t) {
+    for _ in 0..5 {
+        let mut stack = vec![root];
+        let mut moved = false;
+        while let Some(pid) = stack.pop() {
+            let children = format!("/proc/{pid}/task/{pid}/children");
+            let Ok(text) = fs::read_to_string(&children) else {
+                continue;
+            };
+            for token in text.split_whitespace() {
+                let Ok(child) = token.parse::<libc::pid_t>() else {
+                    continue;
+                };
+                stack.push(child);
+                match fs::write(path.join("cgroup.procs"), child.to_string()) {
+                    Ok(()) => moved = true,
+                    Err(err) => {
+                        tracing::debug!(
+                            cgroup = %path.display(),
+                            child,
+                            "cang worker cgroup: could not adopt descendant: {err}"
+                        );
+                    }
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn write_control(dir: &Path, file: &str, value: &str) -> Result<()> {

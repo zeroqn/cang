@@ -13,6 +13,7 @@ use crate::task_rootfs::TaskRootfsBackend;
 
 pub(crate) mod attach;
 mod attach_profile;
+pub(crate) mod balloon;
 pub(crate) mod exec;
 mod launcher_command;
 mod managed_attach_socket;
@@ -849,6 +850,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             exec: Some(exec.clone()),
                             managed_session: Some(managed_session.clone()),
                             workspace_relay: workspace_relay.clone(),
+                            balloon: plan.balloon,
                         })
                     }) {
                         Ok(mut config) => {
@@ -1300,6 +1302,7 @@ mod tests {
             zero_message_open: None,
             no_flush: None,
             scx_enabled: true,
+            balloon: crate::runtime::launch::config::BalloonMode::Off,
             cache_symlinks: None,
             negative_entry_millis: None,
             wayland: false,

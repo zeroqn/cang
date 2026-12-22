@@ -24,6 +24,7 @@
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::guest_init::runtime::cpu_bound;
 
@@ -107,6 +108,67 @@ fn write_status_at(path: &Path, enabled: bool, cpus: usize) -> anyhow::Result<()
 
 /// Where the early responder's own output goes.
 pub(in crate::guest_init) const EARLYOOM_LOG_PATH: &str = "/run/cang/earlyoom.log";
+
+/// The early responder's process identity, retained only as health evidence.
+///
+/// `start_time` is field 22 of `/proc/<pid>/stat`, in clock ticks since boot, so
+/// a recycled PID cannot impersonate the responder the guest started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::guest_init) struct EarlyResponderIdentity {
+    pub(in crate::guest_init) pid: u32,
+    pub(in crate::guest_init) start_time: u64,
+}
+
+static RESPONDER_PID: AtomicU32 = AtomicU32::new(0);
+static RESPONDER_START_TIME: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only accessor for the early responder this guest spawned, if any.
+pub(in crate::guest_init) fn early_responder_identity() -> Option<EarlyResponderIdentity> {
+    let pid = RESPONDER_PID.load(Ordering::Acquire);
+    let start_time = RESPONDER_START_TIME.load(Ordering::Acquire);
+    if pid == 0 || start_time == 0 {
+        return None;
+    }
+    Some(EarlyResponderIdentity { pid, start_time })
+}
+
+fn record_early_responder(pid: u32, start_time: u64) {
+    if pid == 0 || start_time == 0 {
+        return;
+    }
+    RESPONDER_PID.store(pid, Ordering::Release);
+    RESPONDER_START_TIME.store(start_time, Ordering::Release);
+}
+
+/// Parse `/proc/<pid>/stat` field 22 (starttime), tolerating a `comm` with
+/// whitespace or parentheses by splitting at the last `)`.
+pub(in crate::guest_init) fn parse_stat_start_time(stat: &str) -> Option<u64> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?.trim_start();
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Parse `/proc/<pid>/stat` field 3, the process state (`R`, `S`, `D`, `Z`,
+/// `T`, `X`, ...). Zombie (`Z`) and dead (`X`/`x`) processes still have a
+/// matching `starttime` and `comm`, so health validation must reject them.
+pub(in crate::guest_init) fn parse_stat_state(stat: &str) -> Option<char> {
+    let close = stat.rfind(')')?;
+    let rest = stat.get(close + 1..)?.trim_start();
+    let state = rest.split_whitespace().next()?;
+    let mut chars = state.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(ch)
+}
+
+fn process_start_time(pid: u32) -> anyhow::Result<u64> {
+    let path = format!("/proc/{pid}/stat");
+    let stat = std::fs::read_to_string(&path)
+        .map_err(|err| anyhow::anyhow!("failed to read {path}: {err}"))?;
+    parse_stat_start_time(&stat).ok_or_else(|| anyhow::anyhow!("{path} has no parseable starttime"))
+}
 
 /// `MemAvailable` percentage at which the early responder acts.
 ///
@@ -197,8 +259,17 @@ fn spawn_early_oom(binary: &str, args: &[&str], log_path: &Path) -> anyhow::Resu
             .spawn()
     }
     .map_err(|err| anyhow::anyhow!("failed to spawn {binary}: {err}"))?;
+    let pid = child.id();
     match child.try_wait() {
-        Ok(None) => Ok(()),
+        Ok(None) => {
+            match process_start_time(pid) {
+                Ok(start_time) => record_early_responder(pid, start_time),
+                Err(err) => {
+                    eprintln!("cang-guest-init: early OOM responder identity not recorded: {err:#}")
+                }
+            }
+            Ok(())
+        }
         Ok(Some(status)) => Err(anyhow::anyhow!(
             "{binary} exited immediately with {status} (see {})",
             log_path.display()
@@ -407,5 +478,43 @@ mod tests {
         let err = unsafe { write_oom_score(b"/nonexistent-oom/score\0", b"-1000\n") }
             .expect_err("a missing path must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn responder_identity_is_retained_for_health_evidence() {
+        let pid = std::process::id();
+        let start_time = process_start_time(pid).expect("own process starttime");
+        let previous = early_responder_identity();
+        record_early_responder(pid, start_time);
+        assert_eq!(
+            early_responder_identity(),
+            Some(EarlyResponderIdentity { pid, start_time })
+        );
+        match previous {
+            Some(previous) => record_early_responder(previous.pid, previous.start_time),
+            None => {
+                RESPONDER_PID.store(0, Ordering::Release);
+                RESPONDER_START_TIME.store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn stat_start_time_is_field_22_after_the_last_comm_paren() {
+        let stat = format!("123 (early(cool) oom) S {}98765 0", "0 ".repeat(18));
+        assert_eq!(parse_stat_start_time(&stat), Some(98765));
+        assert_eq!(parse_stat_start_time("123 (earlyoom) S 1 2 3"), None);
+        assert_eq!(parse_stat_start_time("not a stat line"), None);
+    }
+
+    #[test]
+    fn stat_state_is_field_3_after_the_last_comm_paren() {
+        let stat = format!("123 (early(cool) oom) Z {}98765 0", "0 ".repeat(18));
+        assert_eq!(parse_stat_state(&stat), Some('Z'));
+        let stat = format!("123 (earlyoom) S {}98765 0", "0 ".repeat(18));
+        assert_eq!(parse_stat_state(&stat), Some('S'));
+        assert_eq!(parse_stat_state("123 (earlyoom)"), None);
+        assert_eq!(parse_stat_state("123 () ZZ 1"), None);
+        assert_eq!(parse_stat_state("not a stat line"), None);
     }
 }

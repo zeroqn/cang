@@ -2,6 +2,7 @@ pub(in crate::guest_init) mod disk;
 pub(in crate::guest_init) mod env;
 pub(in crate::guest_init) mod fdwatch;
 pub(in crate::guest_init) mod hardening;
+pub(in crate::guest_init) mod health;
 pub(in crate::guest_init) mod home;
 pub(in crate::guest_init) mod kache;
 pub(in crate::guest_init) mod memory;
@@ -12,6 +13,8 @@ pub(in crate::guest_init) mod podman;
 pub(in crate::guest_init) mod pulse;
 pub(in crate::guest_init) mod relay;
 pub(in crate::guest_init) mod responsive;
+#[cfg(feature = "balloon-diagnostic")]
+pub(in crate::guest_init) mod reuse_probe;
 pub(in crate::guest_init) mod rootless;
 pub(in crate::guest_init) mod scx;
 pub(in crate::guest_init) mod shell;

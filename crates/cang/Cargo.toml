@@ -28,3 +28,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[features]
+default = []
+balloon-diagnostic = ["cang-exec-protocol/balloon-diagnostic"]

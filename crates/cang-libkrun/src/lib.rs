@@ -18,7 +18,10 @@ mod display;
 mod firmware;
 mod linked;
 
-pub use api::{Handle, LibkrunApi};
+pub use api::{
+    BalloonClearReturn, BalloonControl, BalloonControlStatus, Handle, LibkrunApi,
+    SharedBalloonControl,
+};
 pub use linked::LinkedLibkrunApi;
 
 /// Tag the guest kernel resolves as its root filesystem (`KRUN_FS_ROOT_TAG`).

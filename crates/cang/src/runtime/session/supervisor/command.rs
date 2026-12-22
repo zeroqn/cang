@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -14,6 +15,10 @@ use crate::logging::INTERNAL_LOG_LEVEL_ENV;
 use crate::runtime::launch::config::LaunchConfig;
 use crate::runtime::seccomp;
 use crate::runtime::session::attach::{self, AttachInputPolicy, AttachOutcome};
+use crate::runtime::session::balloon::runtime::{
+    COORD_FD_ENV, HOST_UID_ENV, global_reclaim_disabled, prepare_launcher_coord_dir,
+};
+use crate::runtime::session::balloon::{BalloonMode, FallbackReason, launcher_notice};
 use crate::runtime::session::profile::{CANG_HOST_PROFILE_ENV, CangHostProfiler};
 use crate::runtime::session::supervisor::guest_death;
 use crate::runtime::session::supervisor::identity::KeepIdLauncher;
@@ -56,7 +61,36 @@ pub(crate) fn run_helper_process(
     } else {
         None
     };
-    let spec = profiler.measure_result("helper_command_build", || {
+    let launcher_host_uid = unsafe { libc::geteuid() };
+    #[cfg(feature = "balloon-diagnostic")]
+    let diagnostic_launch =
+        std::env::var_os(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV).is_some();
+    #[cfg(not(feature = "balloon-diagnostic"))]
+    let diagnostic_launch = false;
+    let mut balloon_coord_guard = None;
+    let mut balloon_known_fallback = None;
+    if config.balloon.is_auto() && !diagnostic_launch {
+        if global_reclaim_disabled() {
+            balloon_known_fallback = Some(FallbackReason::GlobalOptOut);
+        } else if config.gpu_mode != GpuMode::Off || config.workspace_relay.is_some() {
+            balloon_known_fallback = Some(FallbackReason::UnsupportedRam);
+        } else if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096
+        {
+            balloon_known_fallback = Some(FallbackReason::UnsupportedDevice);
+        } else if config.exec.is_none() {
+            balloon_known_fallback = Some(FallbackReason::MissingGuestProtection);
+        } else {
+            match prepare_launcher_coord_dir(launcher_host_uid) {
+                Ok(fd) => balloon_coord_guard = Some(fd),
+                Err(err) => {
+                    tracing::warn!("balloon coordination directory unavailable: {err:#}");
+                    balloon_known_fallback = Some(FallbackReason::UnavailableCoordination);
+                }
+            }
+        }
+    }
+    let mut spec = profiler.measure_result("helper_command_build", || {
         let executable = std::env::current_exe()
             .context("failed to resolve cang executable for libkrun helper")?;
         build_helper_command(
@@ -68,6 +102,18 @@ pub(crate) fn run_helper_process(
             render_server.as_ref().map(|guard| &guard.env),
         )
     })?;
+    if config.balloon.is_auto() {
+        spec.env.push((
+            OsString::from(HOST_UID_ENV),
+            OsString::from(launcher_host_uid.to_string()),
+        ));
+        if let Some(fd) = &balloon_coord_guard {
+            spec.env.push((
+                OsString::from(COORD_FD_ENV),
+                OsString::from(fd.as_raw_fd().to_string()),
+            ));
+        }
+    }
     tracing::debug!(program = ?spec.program, args = ?spec.args, log_level = config.log_level.as_str(), "cang libkrun helper command constructed");
     let audit_trace_path = config.seccomp.audit_trace_path().map(Path::to_path_buf);
     let mut command = spec.into_command();
@@ -118,6 +164,15 @@ pub(crate) fn run_helper_process(
         )
         })
     })?;
+    #[cfg(feature = "balloon-diagnostic")]
+    if let Some(raw) = std::env::var(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<i32>().ok())
+    {
+        // The helper inherited its copy; the launcher must not retain one.
+        // SAFETY: the descriptor was inherited for this one handoff.
+        unsafe { libc::close(raw) };
+    }
     if let Some(pipe) = &mut ready_pipe {
         pipe.close_parent_writer();
     }
@@ -147,6 +202,17 @@ pub(crate) fn run_helper_process(
         terminate_spawned_child_group(&mut child);
         let _ = remove_active_task(&active_task.task_dir);
         return Err(err).context("failed to record active cang task after helper spawn");
+    }
+    if let Some(notice) = launcher_notice(
+        if config.balloon.is_auto() {
+            BalloonMode::Auto
+        } else {
+            BalloonMode::Off
+        },
+        &active_task.task_dir.join("balloon.status"),
+        balloon_known_fallback,
+    ) {
+        eprintln!("{notice}");
     }
     if let Some(managed) = &config.managed_session {
         let ready_pipe = ready_pipe.as_mut().ok_or_else(|| {
@@ -879,6 +945,15 @@ fn helper_env(
         // in-process vrend, not by the standalone render server, so this opt-in
         // has to reach the helper (and the VM worker forked from it).
         env.push((OsString::from(VREND_GBM_LAYOUT_ENV), OsString::from("1")));
+    }
+    #[cfg(feature = "balloon-diagnostic")]
+    if let Some(value) =
+        std::env::var_os(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV)
+    {
+        env.push((
+            OsString::from(crate::runtime::session::balloon::runtime::DIAGNOSTIC_FD_ENV),
+            value,
+        ));
     }
     // PROTOTYPE (map `pty-on-console`, ticket 01): the arm's console port lives
     // in the launcher, so its directory has to survive the helper exec and the

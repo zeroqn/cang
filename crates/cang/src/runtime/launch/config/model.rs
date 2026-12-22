@@ -9,6 +9,8 @@ use crate::runtime::seccomp::SeccompMode;
 use crate::runtime::session::rootfs::image_source::OciProcessConfig;
 use crate::runtime::vm::gpu::GpuMode;
 
+pub(crate) use crate::runtime::session::balloon::BalloonMode;
+
 pub(crate) const DEFAULT_PULSE_BRIDGE_PORT: u32 = 50_429;
 pub(crate) const DEFAULT_WAYPIPE_PORT: u32 = 50_427;
 /// The name of the virtio-console port that carries the workspace relay.
@@ -489,6 +491,7 @@ pub(crate) struct LaunchSpec<'a> {
     pub(crate) exec: Option<ExecConfig>,
     pub(crate) managed_session: Option<ManagedSessionConfig>,
     pub(crate) workspace_relay: Option<WorkspaceRelayConfig>,
+    pub(crate) balloon: BalloonMode,
 }
 
 /// Serialized helper/libkrun execution contract.
@@ -583,6 +586,7 @@ pub(crate) struct LaunchConfig {
     pub(crate) exec: Option<ExecConfig>,
     pub(crate) managed_session: Option<ManagedSessionConfig>,
     pub(crate) workspace_relay: Option<WorkspaceRelayConfig>,
+    pub(crate) balloon: BalloonMode,
     pub(crate) seccomp: SeccompMode,
     pub(crate) landlock: LandlockMode,
 }

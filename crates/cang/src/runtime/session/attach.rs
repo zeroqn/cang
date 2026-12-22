@@ -928,17 +928,27 @@ impl InputSink {
     }
 
     fn queue_data(&self, frame: Frame) -> Result<std::result::Result<(), Frame>> {
+        // Count before the send: the writer may receive and decrement as soon
+        // as the frame enters the channel. Counting afterwards can race the
+        // writer's decrement and wrap the shared counter in a debug build.
+        let depth = self
+            .queued
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         match self.data.try_send(frame) {
             Ok(()) => {
-                let depth = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
                 let high = self.high_water.load(Ordering::Relaxed);
                 if depth > high {
                     self.high_water.store(depth, Ordering::Relaxed);
                 }
                 Ok(Ok(()))
             }
-            Err(mpsc::TrySendError::Full(frame)) => Ok(Err(frame)),
+            Err(mpsc::TrySendError::Full(frame)) => {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
+                Ok(Err(frame))
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.queued.fetch_sub(1, Ordering::Relaxed);
                 bail!("attach input writer stopped")
             }
         }

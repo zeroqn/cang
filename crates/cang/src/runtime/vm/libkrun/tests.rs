@@ -619,6 +619,7 @@ fn config() -> LaunchConfig {
         exec: None,
         managed_session: None,
         workspace_relay: None,
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
     })
     .expect("config should build")
 }
@@ -630,6 +631,7 @@ fn waypipe_config(socket: &Path) -> LaunchConfig {
             socket: socket.into(),
             guest_port: 50_427,
         }),
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config()
     }
 }
@@ -645,6 +647,7 @@ fn managed_config(attach_socket: &Path) -> LaunchConfig {
             cleanup_task_rootfs_on_exit: true,
             guest_kernel_console_log: managed_console_log_path(attach_socket),
         }),
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config()
     }
 }
@@ -669,6 +672,7 @@ fn waypipe_managed_config(waypipe_socket: &Path, attach_socket: &Path) -> Launch
             cleanup_task_rootfs_on_exit: true,
             guest_kernel_console_log: managed_console_log_path(attach_socket),
         }),
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config()
     }
 }
@@ -687,6 +691,7 @@ fn passt_config() -> LaunchConfig {
     LaunchConfig {
         network_mode: NetworkMode::Passt,
         publish: Vec::new(),
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config().with_passt_fd(42)
     }
 }
@@ -694,6 +699,7 @@ fn passt_config() -> LaunchConfig {
 fn tsi_publish_config() -> LaunchConfig {
     LaunchConfig {
         publish: vec!["8080:80".to_owned(), "8443:443".to_owned()],
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config()
     }
 }
@@ -701,6 +707,7 @@ fn tsi_publish_config() -> LaunchConfig {
 fn passt_publish_config() -> LaunchConfig {
     LaunchConfig {
         publish: vec!["8080:80".to_owned(), "udp:5353:5353".to_owned()],
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..passt_config()
     }
 }
@@ -944,6 +951,7 @@ fn drm_gpu_mode_enables_venus_render_server_flags_before_start() {
         no_flush: None,
         cache_symlinks: None,
         negative_entry_millis: None,
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config()
     };
     let result = DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
@@ -1688,6 +1696,7 @@ fn tsi_invalid_publish_fails_before_start() {
     let calls = Rc::new(RefCell::new(Vec::new()));
     let invalid = LaunchConfig {
         publish: vec!["udp:5353:5353".to_owned()],
+        balloon: crate::runtime::session::balloon::BalloonMode::Off,
         ..config()
     };
     let err = DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
