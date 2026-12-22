@@ -156,7 +156,7 @@ in
     systems = {
       x86_64-linux = {
         asset = "waypipe-6cccb84b-x86_64-linux.tar.gz";
-        hash = "sha256-TF5ANVDctC/SMFRYzasqBBi26VSExVKA4UeCFaieMTA=";
+        hash = "sha256-C2BUekOLe6TEWv98i92zV0ljj4YML12hPopU8K5N6iU=";
       };
     };
   };
