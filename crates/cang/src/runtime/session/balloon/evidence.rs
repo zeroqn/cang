@@ -1,5 +1,5 @@
 //! Pure evidence scoring for the diagnostic proof (issue 05) and the
-//! opt-in comparison (issue 04). No VM, no telemetry collection, no clock.
+//! comparison (issue 04). No VM, no telemetry collection, no clock.
 
 use super::{COMPARISON_ROUNDS, DIAGNOSTIC_MIN_EXTRA_RECOVERY_BYTES, DIAGNOSTIC_PAIRS, MIB_BYTES};
 

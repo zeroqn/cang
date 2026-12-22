@@ -357,11 +357,10 @@ pub(crate) struct Cli {
         long = "balloon",
         value_name = "MODE",
         value_parser = parse_balloon_arg,
-        default_value = "off",
-        help = "Enable opt-in automatic balloon inflation (auto or off, default off)",
-        long_help = "Enable opt-in automatic balloon inflation for this launch. Allowed values are auto and off; omission means off. Automatic inflation keeps cache reclaim first, requires explicit opt-in for this launch, and never changes the launch memory budget. There is no environment alias, no public manual target command, and attach/exec cannot change the mode. The host writes host-only state to <task-dir>/balloon.status."
+        help = "Automatic balloon inflation (auto or off, default auto)",
+        long_help = "Automatic balloon inflation for this launch. Allowed values are auto and off; omission means auto, and --balloon=off is the explicit opt-out. Automatic inflation keeps cache reclaim first and never changes the launch memory budget. There is no environment alias, no public manual target command, and attach/exec cannot change the mode. The host writes host-only state to <task-dir>/balloon.status."
     )]
-    balloon: BalloonMode,
+    balloon: Option<BalloonMode>,
 
     #[arg(
         long,
@@ -878,9 +877,9 @@ pub(crate) enum CliAction {
 impl Cli {
     pub(crate) fn try_into_action(self) -> anyhow::Result<CliAction> {
         if let Some(command) = self.command.clone() {
-            if self.balloon.is_auto() {
+            if self.balloon.is_some() {
                 return Err(anyhow::anyhow!(
-                    "--balloon=auto is only valid for a new launch, not subcommand `{command:?}`"
+                    "--balloon is only valid for a new launch, not subcommand `{command:?}`"
                 ));
             }
             Ok(match command {
@@ -1119,7 +1118,7 @@ impl Cli {
             negative_entry_millis: virtiofs_negative_entry(&self.virtiofs),
             wayland: self.wayland,
             scx_enabled: self.scx.unwrap_or(true),
-            balloon: self.balloon,
+            balloon: self.balloon.unwrap_or(BalloonMode::Auto),
             workspace: self.workspace,
             waypipe: self.waypipe,
             publish: self.publish,
@@ -1188,7 +1187,7 @@ pub(crate) struct RuntimeOptions {
     pub(crate) wayland: bool,
     /// `--scx`: whether the guest is asked for a sched_ext scheduler.
     pub(crate) scx_enabled: bool,
-    /// `--balloon`: opt-in automatic balloon inflation for this launch.
+    /// `--balloon`: automatic balloon inflation for this launch (default auto, --balloon=off opt-out).
     pub(crate) balloon: BalloonMode,
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) waypipe: Option<Option<PathBuf>>,
@@ -3534,11 +3533,11 @@ fn virtiofs_option_rejects_unknown_keys_and_values() {
 }
 
 #[test]
-fn balloon_flag_accepts_only_auto_or_off_and_defaults_off() {
+fn balloon_flag_accepts_only_auto_or_off_and_defaults_auto() {
     let default = Cli::try_parse_from(["cang", "--", "true"]).expect("plain launch parses");
     assert_eq!(
         default.try_into_runtime_options().unwrap().balloon,
-        crate::runtime::launch::config::BalloonMode::Off
+        crate::runtime::launch::config::BalloonMode::Auto
     );
     let auto = Cli::try_parse_from(["cang", "--balloon=auto", "--", "true"]).expect("auto parses");
     assert_eq!(
@@ -3557,12 +3556,15 @@ fn balloon_flag_accepts_only_auto_or_off_and_defaults_off() {
             "balloon mode {bad:?} must be rejected"
         );
     }
-    // Attach and exec subcommands cannot set or change the mode.
+    // Attach and exec subcommands cannot set or change the mode, while omitting --balloon is accepted there.
     assert!(Cli::try_parse_from(["cang", "attach", "--balloon=auto", "task-a"]).is_err());
     assert!(Cli::try_parse_from(["cang", "exec", "--balloon=auto", "task-a"]).is_err());
     let pre = Cli::try_parse_from(["cang", "--balloon=auto", "attach", "task-a"])
         .expect("global parse succeeds");
     assert!(pre.try_into_action().is_err());
+    let pre_off = Cli::try_parse_from(["cang", "--balloon=off", "attach", "task-a"])
+        .expect("global parse succeeds");
+    assert!(pre_off.try_into_action().is_err());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Runtime boundary for opt-in automatic balloon inflation.
+//! Runtime boundary for automatic balloon inflation (default auto, opt-out).
 //!
 //! This module owns the helper watcher loop's balloon state machine and the
 //! sandboxed worker's control loop. Pure decisions live in `health`, `coord`

@@ -68,7 +68,7 @@ pub(crate) struct LaunchPlan {
     /// Whether this launch asks the guest for a sched_ext scheduler (`--scx`).
     /// The guest starts one by default; only `--scx=off` changes its environment.
     pub(crate) scx_enabled: bool,
-    /// `--balloon`: opt-in automatic balloon inflation for this launch.
+    /// `--balloon`: automatic balloon inflation for this launch (default auto, off opt-out).
     pub(crate) balloon: BalloonMode,
     /// `--registry`: what this launch may do about the service registry.
     pub(crate) registry: crate::runtime::registry::RegistryMode,

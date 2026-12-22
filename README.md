@@ -150,11 +150,12 @@ rootless Podman tooling for development.
   (`CANG_WORKER_CGROUP`), the VM worker is also placed in its own cgroup with the
   host's swap kept away from guest RAM so the host cannot swap a guest page
   blindly. Details in [Images and storage](docs/images-and-storage.md).
-- Opt-in automatic balloon inflation: `--balloon=auto` asks the guest to give
-  private anonymous RAM back to the host when host pressure persists after the
-  page-cache release above. `--balloon=off` is the default; omission and attach
-  or exec commands cannot change the mode. The host writes its state and last
-  reason to the host-only `<task-dir>/balloon.status` file and prints one notice
+- Automatic balloon inflation: new launches ask the guest to give private
+  anonymous RAM back to the host when host pressure persists after the
+  page-cache release above. Inflation is on by default; `--balloon=off` opts
+  out, and omission means `--balloon=auto`. Attach or exec commands cannot
+  change the mode. The host writes its state and last reason to the host-only
+  `<task-dir>/balloon.status` file and prints one notice
   before attaching. Cache reclaim always comes first, guest health checks stop
   or deflate inflation on distress, and two guests under the same host user
   share one 256 MiB budget through a locked record in `/run/user/<uid>`. The

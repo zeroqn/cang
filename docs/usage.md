@@ -794,10 +794,10 @@ or chmod the task-rootfs `/nix/store` file.
 
 ## Automatic balloon inflation
 
-`--balloon=auto` opts a new launch into automatic guest memory inflation. The
-default is `--balloon=off`; other values are rejected, there is no environment
-alias, and `attach` or `exec` cannot change the mode. Cache reclaim always runs
-first. Automatic inflation considers only private anonymous guest RAM on Linux
+Automatic guest memory inflation is on by default for a new launch. `--balloon=auto`
+is accepted explicitly and `--balloon=off` opts out; omission means `--balloon=auto`.
+Other values are rejected, there is no environment alias, and `attach` or `exec`
+cannot change the mode. Cache reclaim always runs first. Automatic inflation considers only private anonymous guest RAM on Linux
 x86_64 with 4 KiB pages and the pinned balloon protection features; shared,
 unknown or device-window layouts fall back to cache reclaim without failing the
 boot.
@@ -810,7 +810,7 @@ incompatible settings, unavailable coordination, an unreconciled grant, safety
 lockout, maximum hold, and `waiting` (which is not an unsupported state).
 
 `CANG_MEMORY_RECLAIM=0` (or `false`, `no`, `off`) disables the cache watcher and
-automatic inflation even with `--balloon=auto`. `CANG_MEMORY_RECLAIM_IMAGES=0`
+automatic inflation regardless of the launch default or `--balloon=auto`. `CANG_MEMORY_RECLAIM_IMAGES=0`
 skips only cang's own image cache. Same-user guests coordinate through one
 locked record under `/run/user/<uid>/cang-balloon` with a 256 MiB combined cap,
 64 MiB turns, round-robin turns, a 180-second maximum hold, ten quiet seconds

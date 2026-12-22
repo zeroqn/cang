@@ -77,8 +77,8 @@ pub(crate) const STATUS_RECORD_VERSION: u32 = 1;
 // Mode and user-facing reason taxonomy
 // ---------------------------------------------------------------------------
 
-/// `--balloon=MODE`. Automatic control is opt-in for a single launch; omission
-/// is `off`. There is no environment alias and attach/exec cannot change it.
+/// `--balloon=MODE`. Automatic control is the launch default; `--balloon=off`
+/// is the explicit opt-out. There is no environment alias and attach/exec cannot change it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BalloonMode {
