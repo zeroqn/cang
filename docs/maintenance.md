@@ -709,6 +709,17 @@ nix build .#libkrunfw
 
 #### Released so far
 
+- `v0.32.1` (`7ae71630`) - automatic balloon inflation now works for
+  `--gpu=drm` and workspace-relay layouts: libkrun accepts VMM-created memfd
+  guest RAM, discards it with `MADV_REMOVE`, excludes device shared-memory
+  windows from eligible ranges and free-page reports, and the fork is cut as
+  `v2.0.0-cang.28`. `--gpu=drm` also launches with the default seccomp and
+  Landlock policies: the default seccomp policy allows `dup2`, and the VM worker
+  gets read-only access to `/nix/store` and `/run/opengl-driver` for its host
+  Mesa loaders. cang asset sha256
+  `4bee54a47648df1d334c86daaf13ece19cecb53ecf07200a94341393dce38fcf`,
+  relay-pump sha256
+  `9903c69d3425d60c3760f1e7029aec612f5c7b0a06232d5548b42a483045e162`.
 - `v0.31.0` (`ae4a2898`) - GPU support works on Mesa 26.3.2: radeonsi now
   zeroes `enc->si` so a VCN encoder session cannot follow stale memory after a
   hardware decode (Mesa issue #16824 / MR !46500), virglrenderer maps the
