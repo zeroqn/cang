@@ -46,6 +46,9 @@
         "syscall": "dup"
       },
       {
+        "syscall": "dup2"
+      },
+      {
         "syscall": "epoll_create1"
       },
       {

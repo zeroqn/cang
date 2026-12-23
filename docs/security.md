@@ -36,6 +36,9 @@ ownership, and guest capability grants.
   are categorized by lower/upper/work/merged role. If a broader writable parent
   rule is required for profiling output, the effective-policy report labels
   affected read-only children as mount-enforced instead of Landlock-enforced.
+  Under `--gpu=drm` the VM worker also gets read-only access to `/nix/store` and
+  `/run/opengl-driver`, so its in-process Mesa GBM, EGL, and Vulkan loaders can
+  open the host graphics libraries and data after Landlock is applied.
 - TCP `ConnectTcp` is intentionally unrestricted by this first cut to preserve
   existing guest/network behavior. Landlock's connect rules are per remote TCP
   port, and cang does not yet have an outbound allowlist. TCP `BindTcp` is

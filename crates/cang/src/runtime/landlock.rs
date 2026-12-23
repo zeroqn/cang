@@ -112,6 +112,7 @@ pub(crate) enum PathCategory {
     ProfileOutput,
     RuntimeDevice { name: String },
     GpuSystemInfo,
+    GpuRuntimeLibrary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +292,7 @@ impl EffectivePolicy {
         if config.gpu_mode == GpuMode::Drm {
             path_rules.extend(gpu_runtime_device_rules());
             path_rules.extend(gpu_system_info_rules());
+            path_rules.extend(gpu_runtime_library_rules());
         }
         if config.zero_copy_shm {
             path_rules.extend(gpu_udmabuf_device_rules());
@@ -379,6 +381,7 @@ impl PathCategory {
             Self::ProfileOutput => "profile-output".to_owned(),
             Self::RuntimeDevice { name } => format!("runtime-device:{name}"),
             Self::GpuSystemInfo => "gpu-system-info".to_owned(),
+            Self::GpuRuntimeLibrary => "gpu-runtime-library".to_owned(),
         }
     }
 }
@@ -500,6 +503,19 @@ fn gpu_system_info_rules() -> Vec<PathRule> {
             PathAccess::ReadOnly,
         ),
     ]
+}
+
+/// Host Mesa and graphics libraries that the VM worker's in-process vrend
+/// dlopens after Landlock is applied under `--gpu=drm`. `/nix/store` holds the
+/// immutable libraries and their data; `/run/opengl-driver` is the NixOS
+/// symlink farm Mesa's GBM, EGL, and Vulkan loaders search by default.
+fn gpu_runtime_library_rules() -> Vec<PathRule> {
+    ["/nix/store", "/run/opengl-driver"]
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+        .map(|path| PathRule::new(PathCategory::GpuRuntimeLibrary, path, PathAccess::ReadOnly))
+        .collect()
 }
 
 fn runtime_device_rules_from(candidates: &[(&str, PathBuf)]) -> Vec<PathRule> {
@@ -1634,6 +1650,60 @@ mod tests {
         assert_eq!(
             PathCategory::GpuSystemInfo.as_report_label(),
             "gpu-system-info"
+        );
+    }
+
+    #[test]
+    fn vm_worker_policy_grants_host_graphics_libraries_only_for_gpu_mode_drm() {
+        let is_library_rule =
+            |rule: &PathRule| matches!(&rule.category, PathCategory::GpuRuntimeLibrary);
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.gpu_mode = GpuMode::Off;
+
+        let off_policy = EffectivePolicy::build_with_fd_report(
+            &config,
+            dir.path(),
+            false,
+            RetainedFdReport::default(),
+        )
+        .unwrap();
+        assert!(
+            !off_policy.path_rules.iter().any(is_library_rule),
+            "host graphics library rules must not be granted when gpu mode is off"
+        );
+
+        config.gpu_mode = GpuMode::Drm;
+        let drm_policy = EffectivePolicy::build_with_fd_report(
+            &config,
+            dir.path(),
+            false,
+            RetainedFdReport::default(),
+        )
+        .unwrap();
+        for path in ["/nix/store", "/run/opengl-driver"] {
+            if !Path::new(path).exists() {
+                continue;
+            }
+            let rule = drm_policy
+                .path_rules
+                .iter()
+                .find(|rule| rule.path == Path::new(path))
+                .unwrap_or_else(|| panic!("gpu mode drm must grant read access to {path}"));
+            assert_eq!(rule.category, PathCategory::GpuRuntimeLibrary);
+            assert_eq!(
+                rule.access,
+                PathAccess::ReadOnly,
+                "{path} must be read-only for the VM worker"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_runtime_library_report_label_is_explicit() {
+        assert_eq!(
+            PathCategory::GpuRuntimeLibrary.as_report_label(),
+            "gpu-runtime-library"
         );
     }
 

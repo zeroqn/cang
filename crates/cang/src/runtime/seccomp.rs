@@ -1308,6 +1308,20 @@ mod tests {
     }
 
     #[test]
+    fn packaged_default_seccomp_policy_allows_gpu_drm_worker_dup2() {
+        let policy: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../assets/seccomp/default.json"))
+                .expect("default seccomp policy should parse");
+        let syscalls =
+            allowed_syscalls_from_policy_value(&policy).expect("default policy should inspect");
+
+        assert!(
+            syscalls.contains("dup2"),
+            "the --gpu=drm worker calls dup2 while initialising the GPU device; without it the enforced default policy kills the VM worker with SIGSYS"
+        );
+    }
+
+    #[test]
     fn packaged_default_seccomp_policy_allows_sigaltstack() {
         let policy: serde_json::Value =
             serde_json::from_slice(include_bytes!("../../assets/seccomp/default.json"))
