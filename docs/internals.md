@@ -62,8 +62,9 @@ So the guest-side switch alone buys latency on large-heap random access but not
 compile throughput, and the host-side advice is what moves a compile: fewer host
 page faults and 2 MiB EPT entries. Both cost RSS granularity (2 MiB per touched
 area) rather than CPU, which matters because cang sizes guest RAM at 80% of the
-host. The virtio-balloon's free-page reporting `madvise(MADV_DONTNEED)`s the
-ranges the guest hands back, which splits the huge pages covering them again.
+host. The virtio-balloon discards the ranges the guest hands back with
+`madvise(MADV_DONTNEED)` for anonymous RAM and `madvise(MADV_REMOVE)` for shared
+memfd RAM, which splits the huge pages covering them again.
 
 ## Guest clock
 

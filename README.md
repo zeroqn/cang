@@ -125,10 +125,11 @@ rootless Podman tooling for development.
   opens it to the task user on `--gpu=drm`/`--wayland` runs, which is what the
   in-guest `wl-cross-domain-proxy` needs to import a `wl_shm` pool as a udmabuf.
   The reason is reported through libkrun's logger, which cang never silences
-  below `warn`. On a run where the fast
-  path is active, guest RAM is file-backed and shared with the host, so the
-  virtio-balloon has nothing to reclaim; a plain `--gpu=drm` run keeps
-  anonymous guest RAM and the balloon's host memory reclaim.
+  below `warn`. On a run where the fast path is active, guest RAM is file-backed
+  and shared with the host; the virtio-balloon discards those pages with
+  `MADV_REMOVE`, so automatic inflation still reclaims them. A plain `--gpu=drm`
+  run keeps anonymous guest RAM and reclaims it with `MADV_DONTNEED`. In both
+  cases the GPU shared-memory window stays excluded from balloon ranges.
 - The libkrun helper watches the host's own memory pressure (`full avg10` from
   `/proc/pressure/memory`, the swap-out rate from `/proc/vmstat`, and this
   guest's own swapped-out pages from `/proc/<worker>/smaps_rollup`) and, when a
@@ -150,9 +151,11 @@ rootless Podman tooling for development.
   (`CANG_WORKER_CGROUP`), the VM worker is also placed in its own cgroup with the
   host's swap kept away from guest RAM so the host cannot swap a guest page
   blindly. Details in [Images and storage](docs/images-and-storage.md).
-- Automatic balloon inflation: new launches ask the guest to give private
-  anonymous RAM back to the host when host pressure persists after the
-  page-cache release above. Inflation is on by default; `--balloon=off` opts
+- Automatic balloon inflation: new launches ask the guest to give eligible
+  guest RAM back to the host when host pressure persists after the page-cache
+  release above. Eligible RAM is private anonymous or VMM-created shared memfd
+  RAM, excluding device shared-memory windows, so `--gpu=drm` and workspace-relay
+  launches are supported. Inflation is on by default; `--balloon=off` opts
   out, and omission means `--balloon=auto`. Attach or exec commands cannot
   change the mode. The host writes its state and last reason to the host-only
   `<task-dir>/balloon.status` file and prints one notice

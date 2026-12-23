@@ -324,7 +324,7 @@ pub(crate) struct Cli {
     #[arg(
         long = "zero-copy-shm",
         help = "Ask the guest for the udmabuf zero-copy shared-memory fast path",
-        long_help = "Ask the virtio-gpu device for the udmabuf zero-copy shared-memory fast path (wl_shm pools imported as guest blobs with host handles). Requires --gpu=drm. When the host cannot serve it (no /dev/udmabuf) cang logs why and the guest runs the copy path; guest RAM stays anonymous, so the virtio-balloon keeps reclaiming host memory. On fast-path runs the balloon has nothing to reclaim: guest RAM is file-backed and shared."
+        long_help = "Ask the virtio-gpu device for the udmabuf zero-copy shared-memory fast path (wl_shm pools imported as guest blobs with host handles). Requires --gpu=drm. When the host cannot serve it (no /dev/udmabuf) cang logs why and the guest runs the copy path; guest RAM stays anonymous, so the virtio-balloon reclaims host memory with MADV_DONTNEED. On fast-path runs guest RAM is file-backed and shared, and the balloon reclaims it with MADV_REMOVE."
     )]
     zero_copy_shm: bool,
 

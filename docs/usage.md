@@ -797,10 +797,12 @@ or chmod the task-rootfs `/nix/store` file.
 Automatic guest memory inflation is on by default for a new launch. `--balloon=auto`
 is accepted explicitly and `--balloon=off` opts out; omission means `--balloon=auto`.
 Other values are rejected, there is no environment alias, and `attach` or `exec`
-cannot change the mode. Cache reclaim always runs first. Automatic inflation considers only private anonymous guest RAM on Linux
-x86_64 with 4 KiB pages and the pinned balloon protection features; shared,
-unknown or device-window layouts fall back to cache reclaim without failing the
-boot.
+cannot change the mode. Cache reclaim always runs first. Automatic inflation
+considers private anonymous guest RAM and VMM-created shared memfd RAM on Linux
+x86_64 with 4 KiB pages and the pinned balloon protection features. It excludes
+device shared-memory windows and reserved ranges, so `--gpu=drm` and
+workspace-relay launches are supported. Layouts that fail page-size, alignment,
+or range checks fall back to cache reclaim without failing the boot.
 
 cang prints one host stderr notice before attaching and keeps the
 host-only state and fallback reason in `<task-dir>/balloon.status`. Described

@@ -72,8 +72,6 @@ pub(crate) fn run_helper_process(
     if config.balloon.is_auto() && !diagnostic_launch {
         if global_reclaim_disabled() {
             balloon_known_fallback = Some(FallbackReason::GlobalOptOut);
-        } else if config.gpu_mode != GpuMode::Off || config.workspace_relay.is_some() {
-            balloon_known_fallback = Some(FallbackReason::UnsupportedRam);
         } else if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
             || unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096
         {

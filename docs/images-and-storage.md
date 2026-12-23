@@ -339,15 +339,17 @@ that everything routed through the daemon is confined, including `nix eval` and
 `nix develop`; a build run without the daemon (local store) was already confined,
 because then the builders are the client's children.
 
-cang also attaches the virtio-balloon device. libkrun implements only the
-balloon's free-page-reporting queue - the inflate/deflate queues are stubs that
-log and drop - so this does not make `--mem` elastic: the guest still sees the
-memory it was configured with, and the guest kernel's virtio-mem is off. What it
-buys is host-side reclamation. When the guest reports pages it has freed, the
-VMM `madvise`s that part of the guest RAM mapping, so the host gets those
-physical pages back instead of holding every page the guest has ever touched
-until the VM exits. This is visible on the host as the VM worker's RSS dropping
-while the guest runs on, and in the guest as a bound driver under
+cang also attaches the virtio-balloon device. libkrun implements free-page
+reporting and host-driven inflation, but this does not make `--mem` elastic:
+the guest still sees the memory it was configured with, and the guest kernel's
+virtio-mem is off. What it buys is host-side reclamation. When the guest reports
+or inflates pages it has freed, the VMM discards that part of the guest RAM
+mapping with `madvise(MADV_DONTNEED)` for anonymous RAM or `madvise(MADV_REMOVE)`
+for shared memfd RAM, so the host gets those physical pages back instead of
+holding every page the guest has ever touched until the VM exits. Device
+shared-memory windows stay excluded from the balloon ranges. This is visible on
+the host as the VM worker's RSS dropping while the guest runs on, and in the
+guest as a bound driver under
 `/sys/bus/virtio/drivers/virtio_balloon/` (the pinned kernel builds the driver
 in).
 
@@ -397,9 +399,9 @@ visible rather than assumed:
 host memory pressure: released guest and image page cache triggers=["swap-out"] deficit_before_kib=2097152 deficit_after_kib=0 image_files=3 image_freed_kib=1048576 guest_freed_kib=412320 host_available_delta_kib=2097196 worker_swap_delta_kib=-402944
 ```
 
-The guest kernel's free-page reporting then hands those pages back, which is the
-same `madvise(MADV_DONTNEED)` path as above, so the VM worker's RSS drops while
-the guest keeps running. The guest pays for it by re-reading whatever it had
+The guest kernel's free-page reporting then hands those pages back through the
+same mapping-aware discard path as above, so the VM worker's RSS drops while the
+guest keeps running. The guest pays for it by re-reading whatever it had
 cached: `drop_caches` never discards dirty pages, so a guest in the middle of a
 write keeps its data, and only the page cache goes, not the dentry and inode
 slabs. A release is rate-limited to one per 30 seconds plus a per-launch offset
