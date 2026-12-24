@@ -16,12 +16,15 @@
 //! yet, and the driver drops what arrives then.
 //!
 //! See the crate documentation for why this runs outside cang's
-//! Landlock/seccomp and for the death contract (`-EIO`, never an unmount).
+//! Landlock/seccomp and for the default death contract (`-EIO`, never an
+//! unmount). With `CANG_WORKSPACE_RELAY_RECOVER=1` the pump serves a sequence of
+//! socket epochs, answers `-EIO` between them and remounts a fresh FUSE
+//! connection on the next guest relay epoch.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -83,12 +86,232 @@ struct Args {
     stats: Option<PathBuf>,
 }
 
-/// Decide whether a finished relay session should be replaced on a fresh
-/// `/dev/fuse` mount. Only a clean recovery request (never a stop signal or a
-/// device/FUSE failure) remounts, and only the reopen of the current epoch
-/// requests it.
-fn session_needs_remount(outcome: &anyhow::Result<pump::RelayOutcome>, stop: bool) -> bool {
-    !stop && matches!(outcome, Ok(o) if o.remount_for_recovery && !o.stopped && !o.fuse_closed)
+/// A recover-mode session is finished for good (stop signal or `/dev/fuse`
+/// removed externally). A transport-only failure is recoverable and the outer
+/// loop remounts on the next guest relay epoch instead.
+fn session_finished_cleanly(outcome: &anyhow::Result<pump::RelayOutcome>, stop: bool) -> bool {
+    stop || matches!(outcome, Ok(o) if o.stopped || o.fuse_closed)
+}
+
+const RECOVER_EPOCH_TIMEOUT: Duration = Duration::from_secs(120);
+const RETIRE_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn next_epoch_transport(
+    rx: &std::sync::mpsc::Receiver<vhu_console::RelayTransport>,
+    timeout: Duration,
+) -> Result<vhu_console::RelayTransport> {
+    let started = Instant::now();
+    loop {
+        if pump::stop_requested() {
+            bail!("stop requested while waiting for guest relay transport");
+        }
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            bail!(
+                "no guest relay transport epoch became ready within {}s",
+                timeout.as_secs()
+            );
+        };
+        match rx.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            Ok(transport) => return Ok(transport),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("console device epoch server stopped")
+            }
+        }
+    }
+}
+
+/// Unmount any FUSE mount already on `mountpoint` (a retired session's mount or
+/// an aborted mount left by a SIGKILLed pump). Verify from mountinfo and real
+/// directory metadata, never `statfs` on an aborted FUSE connection.
+fn retire_stale_mount(mountpoint: &Path, fusermount_program: &std::ffi::OsString) -> Result<()> {
+    let start = Instant::now();
+    while start.elapsed() < RETIRE_SETTLE_TIMEOUT {
+        if !mount::is_mounted(mountpoint) && mountpoint.is_dir() {
+            return Ok(());
+        }
+        if mount::is_mounted(mountpoint)
+            && fusermount::unmount(fusermount_program, mountpoint).is_err()
+        {
+            let _ = fusermount::detach(fusermount_program, mountpoint);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    bail!(
+        "failed to retire previous FUSE mount at '{}' before remount",
+        mountpoint.display()
+    )
+}
+
+fn run_recover_mode(
+    args: &Args,
+    fusermount_program: &std::ffi::OsString,
+    diagnostics: bool,
+) -> Result<()> {
+    let epoch_rx = match vhu_console::start_epoch_server(&args.socket, &args.port_name, diagnostics)
+    {
+        Ok(rx) => rx,
+        Err(err) => {
+            report(&args.state_file, &format!("error device {err:#}"));
+            bail!("failed to start the workspace relay's console epoch server: {err:#}");
+        }
+    };
+    let pump_progress = std::sync::Arc::new(pump::PumpProgress::default());
+    let mut stats = match &args.stats {
+        Some(path) => Stats::enabled(path)?,
+        None => Stats::disabled(),
+    };
+    let mut accumulated_requests = 0u64;
+    let mut first_timeout = Duration::from_secs(args.connect_timeout_secs);
+    let mut stall_monitor: Option<pump::StallMonitor> = None;
+
+    loop {
+        let mut transport = match next_epoch_transport(&epoch_rx, first_timeout) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = fusermount::unmount(fusermount_program, &args.mountpoint);
+                let _ = fusermount::detach(fusermount_program, &args.mountpoint);
+                if pump::stop_requested() {
+                    report(&args.state_file, "unmounted");
+                    return Ok(());
+                }
+                report(&args.state_file, &format!("error connect {err:#}"));
+                return Err(err);
+            }
+        };
+        first_timeout = RECOVER_EPOCH_TIMEOUT;
+        if stall_monitor.is_none() {
+            stall_monitor = Some(pump::spawn_stall_monitor(
+                std::sync::Arc::clone(&pump_progress),
+                transport.health(),
+            ));
+        }
+
+        if let Err(err) = retire_stale_mount(&args.mountpoint, fusermount_program) {
+            let _ = fusermount::detach(fusermount_program, &args.mountpoint);
+            report(&args.state_file, &format!("error remount {err:#}"));
+            return Err(err);
+        }
+        let mut mounted = None;
+        let mut last_mount_err: Option<anyhow::Error> = None;
+        for attempt in 0..3 {
+            match mount::mount(fusermount_program, &args.mountpoint, &args.options) {
+                Ok(m) => {
+                    mounted = Some(m);
+                    break;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "relay-pump: mount attempt {} failed on '{}': {err:#}",
+                        attempt + 1,
+                        args.mountpoint.display()
+                    );
+                    last_mount_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+        let Some(mount) = mounted else {
+            let err = last_mount_err.unwrap_or_else(|| anyhow::anyhow!("unknown mount error"));
+            report(&args.state_file, &format!("error mount {err:#}"));
+            return Err(err).context("failed to mount the workspace relay");
+        };
+        report(
+            &args.state_file,
+            &format!("ready {}", args.mountpoint.display()),
+        );
+        eprintln!(
+            "relay-pump: workspace relay mounted on epoch at '{}' (fuse_fd={})",
+            args.mountpoint.display(),
+            mount.fd()
+        );
+        let fuse_fd = mount.into_fd();
+        let log: std::sync::Arc<dyn Fn(&str) + Send + Sync> =
+            std::sync::Arc::new(move |line: &str| {
+                if diagnostics {
+                    eprintln!("{line}");
+                }
+            });
+        let outcome = pump::relay_session_with_progress(
+            fuse_fd,
+            &mut transport,
+            &mut stats,
+            log,
+            &pump_progress,
+        )
+        .context("workspace relay session stopped");
+        stats.flush();
+        if let Ok(ref o) = outcome {
+            accumulated_requests += o.requests;
+        }
+
+        if session_finished_cleanly(&outcome, pump::stop_requested()) {
+            let result = finish_teardown(
+                args,
+                fusermount_program,
+                diagnostics,
+                &mut transport,
+                outcome,
+                fuse_fd,
+                accumulated_requests,
+            );
+            drop(stall_monitor);
+            return result;
+        }
+        let _ = unsafe { libc::close(fuse_fd) };
+        eprintln!(
+            "relay-pump: transport epoch ended; mount answers EIO until the next guest relay epoch remounts it"
+        );
+        drop(transport);
+    }
+}
+
+fn finish_teardown(
+    args: &Args,
+    fusermount_program: &std::ffi::OsString,
+    diagnostics: bool,
+    transport: &mut vhu_console::RelayTransport,
+    outcome: Result<pump::RelayOutcome>,
+    fuse_fd: std::os::fd::RawFd,
+    requests: u64,
+) -> Result<()> {
+    let _ = transport.flush();
+    if matches!(&outcome, Ok(outcome) if outcome.fuse_closed && !outcome.stopped) {
+        report(&args.state_file, "closed");
+        eprintln!(
+            "relay-pump: /dev/fuse closed after {requests} requests (the mount was removed elsewhere)"
+        );
+        if fuse_fd >= 0 {
+            let _ = unsafe { libc::close(fuse_fd) };
+        }
+        return Ok(());
+    }
+    match fusermount::unmount(fusermount_program, &args.mountpoint) {
+        Ok(()) => {
+            report(&args.state_file, "unmounted");
+            if diagnostics {
+                eprintln!(
+                    "relay-pump: unmounted '{}' after {requests} requests",
+                    args.mountpoint.display()
+                );
+            }
+        }
+        Err(err) => {
+            report(&args.state_file, &format!("error unmount {err:#}"));
+            eprintln!(
+                "relay-pump: could not unmount '{}' (a host process still holds it): {err:#}",
+                args.mountpoint.display()
+            );
+            let _ = unsafe { libc::close(fuse_fd) };
+            if outcome.is_ok() {
+                std::process::exit(1);
+            }
+        }
+    }
+    if fuse_fd >= 0 {
+        let _ = unsafe { libc::close(fuse_fd) };
+    }
+    outcome.map(|_| ())
 }
 
 fn main() -> Result<()> {
@@ -101,19 +324,20 @@ fn main() -> Result<()> {
     let recover = diagnostics_enabled(std::env::var(RECOVER_ENV).ok().as_deref());
     if recover {
         eprintln!("relay-pump: workspace relay recovery enabled ({RECOVER_ENV})");
+        return run_recover_mode(&args, &fusermount_program, diagnostics);
     }
-    let mut transport =
-        match vhu_console::start(&args.socket, &args.port_name, diagnostics, recover) {
-            Ok(transport) => transport,
-            Err(err) => {
-                report(&args.state_file, &format!("error device {err:#}"));
-                eprintln!(
-                    "relay-pump: failed to start the console device on '{}': {err:#}",
-                    args.socket.display()
-                );
-                bail!("failed to start the workspace relay's console device");
-            }
-        };
+    let mut transport = match vhu_console::start(&args.socket, &args.port_name, diagnostics, false)
+    {
+        Ok(transport) => transport,
+        Err(err) => {
+            report(&args.state_file, &format!("error device {err:#}"));
+            eprintln!(
+                "relay-pump: failed to start the console device on '{}': {err:#}",
+                args.socket.display()
+            );
+            bail!("failed to start the workspace relay's console device");
+        }
+    };
     let pump_progress = std::sync::Arc::new(pump::PumpProgress::default());
     // Lives until `main` returns. Runs on its own thread and touches only
     // atomics and a short queue lock, so it keeps reporting while pump's main
@@ -141,14 +365,12 @@ fn main() -> Result<()> {
         );
     }
 
-    let recovery = recover.then(|| transport.recovery_handle());
-
     let mut stats = match &args.stats {
         Some(path) => Stats::enabled(path)?,
         None => Stats::disabled(),
     };
     let mut accumulated_requests = 0u64;
-    let (outcome, fuse_fd) = loop {
+    let (outcome, fuse_fd) = {
         transport.reset_for_new_session();
         let mount = match mount::mount(&fusermount_program, &args.mountpoint, &args.options) {
             Ok(mount) => mount,
@@ -189,16 +411,7 @@ fn main() -> Result<()> {
             // `CANG_RELAY_PUMP_SERIAL=1` drops the transport from the poll set
             // while the transport is healthy; in recovery mode the transport is
             // still polled while in EIO so a guest reopen wakes the session.
-            let relayed = if let Some(recovery) = &recovery {
-                pump::relay_recoverable_with_progress(
-                    fuse_fd,
-                    &mut transport,
-                    &mut stats,
-                    log,
-                    &pump_progress,
-                    recovery,
-                )
-            } else if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
+            let relayed = if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
                 pump::relay_serial_control(fuse_fd, &mut transport, &mut stats, log)
             } else {
                 pump::relay_with_progress(fuse_fd, &mut transport, &mut stats, log, &pump_progress)
@@ -213,57 +426,7 @@ fn main() -> Result<()> {
             .map(|outcome| outcome.requests)
             .unwrap_or(0);
 
-        if session_needs_remount(&outcome, pump::stop_requested()) {
-            // relay_inner's notification writer was joined on return, so
-            // closing our last fd aborts the retired FUSE connection and wakes
-            // old holders with EIO. Remove the retired mount before mounting
-            // the new one so host opens land on the new inode namespace.
-            let _ = unsafe { libc::close(fuse_fd) };
-            eprintln!(
-                "relay-pump: guest relay reopened; retiring old host mount and mounting a fresh one"
-            );
-            // Do not gate on `is_fuse_mount` here: `statfs` on the just-aborted
-            // FUSE connection fails with ENOTCONN/EIO, which looks like "not
-            // mounted" while the dead mount is still attached in our namespace.
-            // Unmount by command and verify from mountinfo, not `stat`/`statfs`.
-            let mut detached_attempted = false;
-            let mut retired_gone = false;
-            let settle_start = std::time::Instant::now();
-            while settle_start.elapsed() < std::time::Duration::from_secs(8) {
-                if !mount::is_mounted(&args.mountpoint) && args.mountpoint.is_dir() {
-                    retired_gone = true;
-                    break;
-                }
-                if mount::is_mounted(&args.mountpoint)
-                    && fusermount::unmount(&fusermount_program, &args.mountpoint).is_err()
-                {
-                    let _ = fusermount::detach(&fusermount_program, &args.mountpoint);
-                    detached_attempted = true;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(80));
-            }
-            if !retired_gone {
-                report(
-                    &args.state_file,
-                    "error remount unmount retired mount stayed mounted",
-                );
-                eprintln!(
-                    "relay-pump: could not retire old mount at '{}' (lazy detach attempted: {detached_attempted})",
-                    args.mountpoint.display()
-                );
-                bail!(
-                    "failed to unmount retired relay mount at '{}' before remount",
-                    args.mountpoint.display()
-                );
-            }
-            report(
-                &args.state_file,
-                &format!("remounting {}", args.mountpoint.display()),
-            );
-            continue;
-        }
-
-        break (outcome, fuse_fd);
+        (outcome, fuse_fd)
     };
     let requests = accumulated_requests;
     let _ = transport.flush();
@@ -450,27 +613,28 @@ mod tests {
         assert!(diagnostics_enabled(Some(" ON ")));
     }
     #[test]
-    fn only_a_reopened_epoch_requests_a_remount_not_a_stop_or_failure() {
-        let remount = pump::RelayOutcome {
+    fn transport_loss_remounts_but_stop_or_fuse_close_exits_cleanly() {
+        let dead_session = pump::RelayOutcome {
             requests: 3,
             dead: true,
             stopped: false,
             fuse_closed: false,
-            remount_for_recovery: true,
         };
-        assert!(session_needs_remount(&Ok(remount), false));
-        assert!(
-            !session_needs_remount(&Ok(remount), true),
-            "SIGTERM never remounts"
-        );
-        assert!(!session_needs_remount(
-            &Err(anyhow::anyhow!("mount failed")),
+        assert!(!session_finished_cleanly(&Ok(dead_session), false));
+        assert!(session_finished_cleanly(&Ok(dead_session), true));
+        assert!(!session_finished_cleanly(
+            &Err(anyhow::anyhow!("transport broken")),
             false
         ));
+        let fuse_closed = pump::RelayOutcome {
+            fuse_closed: true,
+            ..dead_session
+        };
+        assert!(session_finished_cleanly(&Ok(fuse_closed), false));
         let stopped = pump::RelayOutcome {
             stopped: true,
-            ..remount
+            ..dead_session
         };
-        assert!(!session_needs_remount(&Ok(stopped), false));
+        assert!(session_finished_cleanly(&Ok(stopped), false));
     }
 }

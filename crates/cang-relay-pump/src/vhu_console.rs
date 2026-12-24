@@ -58,8 +58,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use vhost::vhost_user::Listener;
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost_user_backend::{VhostUserBackendMut, VhostUserDaemon, VringRwLock, VringT};
 use virtio_queue::QueueT;
@@ -67,6 +69,9 @@ use vm_memory::{
     ByteValued, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryLoadGuard, GuestMemoryMmap,
 };
 use vmm_sys_util::epoll::EventSet;
+use vmm_sys_util::event::{
+    EventConsumer, EventFlag, EventNotifier, new_event_consumer_and_notifier,
+};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 /// Virtio device type of a console (`VIRTIO_ID_CONSOLE`). The frontend builder
@@ -156,6 +161,8 @@ struct GuestQueue {
 /// kick that wakes the worker for it. The guest->host side is deliberately *not*
 /// here - it lives in `GuestQueue`, whose lock is what makes the wake-up exact.
 struct Shared {
+    /// Handle to shut down the current epoch daemon (recover mode).
+    daemon_shutdown: Arc<Mutex<Option<vhost_user_backend::ShutdownHandle>>>,
     /// FUSE requests, from the pump.
     to_guest: Receiver<Vec<u8>>,
     /// The pump's kick eventfd, registered with the epoll handler. The backend
@@ -202,6 +209,10 @@ pub struct ConsoleBackend {
     ctrl_rx_written: Arc<AtomicU64>,
     ctrl_pending: Arc<AtomicUsize>,
     steps: Arc<AtomicU64>,
+    /// Exit event pair for `vhost-user-backend` worker threads. Without this,
+    /// `exit_event` defaults to `None`, so dropping a `VhostUserDaemon` cannot
+    /// stop its vring worker threads and joins them forever.
+    exit_event: (EventConsumer, EventNotifier),
 }
 
 impl ConsoleBackend {
@@ -234,6 +245,8 @@ impl ConsoleBackend {
             ctrl_rx_written: Arc::new(AtomicU64::new(0)),
             ctrl_pending: Arc::new(AtomicUsize::new(0)),
             steps: Arc::new(AtomicU64::new(0)),
+            exit_event: new_event_consumer_and_notifier(EventFlag::NONBLOCK | EventFlag::CLOEXEC)
+                .expect("console exit eventfd"),
         }
     }
 
@@ -340,10 +353,28 @@ impl ConsoleBackend {
             VIRTIO_CONSOLE_PORT_OPEN => {
                 if cmd.value == 0 {
                     self.close_transport_epoch();
-                } else if self.recover && self.dead.load(Ordering::SeqCst) {
-                    self.open_transport_epoch();
+                    if self.recover {
+                        // One daemon = at most one handoff: end this daemon's
+                        // connection on guest port close so recovery always
+                        // proceeds on a fresh socket, daemon and FUSE mount.
+                        let shared = self.shared.lock().unwrap();
+                        if let Ok(g) = shared.daemon_shutdown.lock()
+                            && let Some(h) = &*g
+                        {
+                            h.shutdown();
+                        }
+                    }
                 } else {
-                    self.guest_open.store(true, Ordering::SeqCst);
+                    if self.recover && self.dead.load(Ordering::SeqCst) {
+                        self.open_transport_epoch();
+                    } else {
+                        self.guest_open.store(true, Ordering::SeqCst);
+                    }
+                    if self.recover {
+                        // Ack back to guest so its driver sets host_connected
+                        // (the initial announce_port only runs once per driver).
+                        self.push_ctrl(cmd.id, VIRTIO_CONSOLE_PORT_OPEN, 1, &[]);
+                    }
                 }
             }
             _ => {}
@@ -657,6 +688,12 @@ impl ConsoleBackend {
         if self.debug {
             eprintln!("relay-pump: vhu-console step event={event}");
         }
+        // A kick or control event can arrive before SET_MEM_TABLE installs
+        // guest memory (e.g. right after a frontend reconnect). Never touch
+        // rings before memory exists, or `mem()` panics and poisons backend.
+        if self.mem.is_none() {
+            return false;
+        }
         match event as usize {
             QUEUE_RX => self.flush_rx(&vrings[QUEUE_RX]),
             QUEUE_TX => self.flush_tx(&vrings[QUEUE_TX]),
@@ -751,6 +788,11 @@ impl VhostUserBackendMut for ConsoleBackend {
         out
     }
 
+    fn exit_event(&self, _thread_index: usize) -> Option<(EventConsumer, EventNotifier)> {
+        let (consumer, notifier) = &self.exit_event;
+        Some((consumer.try_clone().ok()?, notifier.try_clone().ok()?))
+    }
+
     fn set_event_idx(&mut self, _enabled: bool) {
         // Requested only when EVENT_IDX is negotiated, which this device does not
         // advertise; recorded nowhere on purpose, see `handle_event`.
@@ -795,7 +837,6 @@ pub struct RelayTransport {
     kick: Arc<EventFd>,
     dead: Arc<AtomicBool>,
     guest_open: Arc<AtomicBool>,
-    epoch: Arc<AtomicU64>,
     pending: Vec<u8>,
     pending_pos: usize,
     /// Narrate each blocking wait. A wait entered with an empty queue is the
@@ -869,44 +910,7 @@ impl TransportHealth {
     }
 }
 
-/// Shared epoch handles for pump recovery after a guest relay restart.
-#[derive(Clone)]
-pub struct RecoveryHandle {
-    epoch: Arc<AtomicU64>,
-    dead: Arc<AtomicBool>,
-    guest_open: Arc<AtomicBool>,
-    signal: Arc<EventFd>,
-    from_guest: Arc<Mutex<GuestQueue>>,
-}
-
-impl RecoveryHandle {
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
-    }
-
-    pub fn reopened_since(&self, epoch: u64) -> bool {
-        self.epoch.load(Ordering::SeqCst) != epoch
-            && !self.dead.load(Ordering::SeqCst)
-            && self.guest_open.load(Ordering::SeqCst)
-    }
-
-    pub fn drain_signal(&self) {
-        let _queue = self.from_guest.lock().unwrap();
-        while self.signal.read().unwrap_or(0) != 0 {}
-    }
-}
-
 impl RelayTransport {
-    pub fn recovery_handle(&self) -> RecoveryHandle {
-        RecoveryHandle {
-            epoch: Arc::clone(&self.epoch),
-            dead: Arc::clone(&self.dead),
-            guest_open: Arc::clone(&self.guest_open),
-            signal: Arc::clone(&self.signal),
-            from_guest: Arc::clone(&self.from_guest),
-        }
-    }
-
     /// Clear partial read state and pending wake-ups before a fresh FUSE session
     /// on a newly mounted `/dev/fuse` connection.
     pub fn reset_for_new_session(&mut self) {
@@ -1051,6 +1055,7 @@ impl AsRawFd for RelayTransport {
 /// `socket` to exist before it lets the VM attach the device: the frontend
 /// dials, it does not listen.
 pub fn start(socket: &Path, port_name: &str, debug: bool, recover: bool) -> Result<RelayTransport> {
+    let fault_slot = setup_test_fault_hook()?;
     let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let kick = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the rx eventfd")?);
     let signal = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the wake eventfd")?);
@@ -1062,6 +1067,7 @@ pub fn start(socket: &Path, port_name: &str, debug: bool, recover: bool) -> Resu
     let shared = Arc::new(Mutex::new(Shared {
         to_guest: to_guest_rx,
         kick: Arc::clone(&kick),
+        daemon_shutdown: Arc::new(Mutex::new(None)),
     }));
     let mut console = ConsoleBackend::new(
         Arc::clone(&shared),
@@ -1115,15 +1121,68 @@ pub fn start(socket: &Path, port_name: &str, debug: bool, recover: bool) -> Resu
             // frontend hung up, and that is indistinguishable from a stall unless
             // it is named - the pump then sees EOF on the transport and answers
             // every later request with EIO.
-            match daemon.serve(&socket) {
-                Ok(()) => eprintln!(
-                    "relay-pump: the console device's serve loop ended on '{}' (the frontend hung up)",
-                    socket.display()
-                ),
-                Err(err) => eprintln!(
-                    "relay-pump: the console device stopped on '{}': {err}",
-                    socket.display()
-                ),
+            if let Some(slot) = &fault_slot {
+                // Same lifecycle as `VhostUserDaemon::serve`, on an explicit
+                // Listener with shutdown handle registered for the fault hook.
+                let mut listener = match Listener::new(&socket, true) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        eprintln!(
+                            "relay-pump: failed to bind listener '{}': {err}",
+                            socket.display()
+                        );
+                        thread_dead.store(true, Ordering::SeqCst);
+                        close_guest_queue(&thread_queue, &thread_signal);
+                        return;
+                    }
+                };
+                let run_res = match daemon.start(&mut listener) {
+                    Ok(()) => {
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = daemon.shutdown_handle();
+                        }
+                        let res = daemon.wait();
+                        if let Ok(mut guard) = slot.lock() {
+                            *guard = None;
+                        }
+                        drop(daemon);
+                        res
+                    }
+                    Err(err) => Err(err),
+                };
+                let clean = match &run_res {
+                    Ok(()) => true,
+                    Err(vhost_user_backend::Error::HandleRequest(e)) => matches!(
+                        e,
+                        vhost::vhost_user::Error::Disconnected
+                            | vhost::vhost_user::Error::PartialMessage
+                            | vhost::vhost_user::Error::SocketBroken(_)
+                    ),
+                    _ => false,
+                };
+                if clean {
+                    eprintln!(
+                        "relay-pump: the console device's serve loop ended on '{}' (the frontend hung up)",
+                        socket.display()
+                    );
+                } else {
+                    eprintln!(
+                        "relay-pump: the console device stopped on '{}': {:?}",
+                        socket.display(),
+                        run_res.err()
+                    );
+                }
+            } else {
+                match daemon.serve(&socket) {
+                    Ok(()) => eprintln!(
+                        "relay-pump: the console device's serve loop ended on '{}' (the frontend hung up)",
+                        socket.display()
+                    ),
+                    Err(err) => eprintln!(
+                        "relay-pump: the console device stopped on '{}': {err}",
+                        socket.display()
+                    ),
+                }
             }
             thread_dead.store(true, Ordering::SeqCst);
             close_guest_queue(&thread_queue, &thread_signal);
@@ -1151,7 +1210,6 @@ pub fn start(socket: &Path, port_name: &str, debug: bool, recover: bool) -> Resu
         kick,
         dead,
         guest_open,
-        epoch,
         pending: Vec::new(),
         pending_pos: 0,
         block_log: debug,
@@ -1174,6 +1232,366 @@ fn close_guest_queue(queue: &Arc<Mutex<GuestQueue>>, signal: &Arc<EventFd>) {
     }
     let _ = signal.write(1);
 }
+/// Test-only fault hook env: when set, connecting to this unix socket path
+/// shuts down the currently connected vhost-user daemon socket so the serve
+/// loop ends with pump and listener still alive, matching a frontend hangup.
+const TEST_FAULT_SOCKET_ENV: &str = "CANG_RELAY_PUMP_TEST_FAULT_SOCKET";
+
+/// Start the test fault listener when `TEST_FAULT_SOCKET_ENV` is set. Returns
+/// `None` when unset so normal launches never create a hook.
+fn setup_test_fault_hook() -> Result<Option<Arc<Mutex<Option<vhost_user_backend::ShutdownHandle>>>>>
+{
+    let Ok(fault_path) = std::env::var(TEST_FAULT_SOCKET_ENV) else {
+        return Ok(None);
+    };
+    if fault_path.trim().is_empty() {
+        return Ok(None);
+    }
+    let fault_path = std::path::PathBuf::from(fault_path);
+    let _ = std::fs::remove_file(&fault_path);
+    let fault_listener = std::os::unix::net::UnixListener::bind(&fault_path)
+        .with_context(|| format!("failed to bind test fault socket {}", fault_path.display()))?;
+    let slot: Arc<Mutex<Option<vhost_user_backend::ShutdownHandle>>> = Arc::new(Mutex::new(None));
+    let thread_slot = Arc::clone(&slot);
+    thread::Builder::new()
+        .name("relay-pump-test-fault".to_owned())
+        .spawn(move || {
+            for stream in fault_listener.incoming() {
+                if stream.is_err() {
+                    continue;
+                }
+                drop(stream);
+                let handle = thread_slot.lock().ok().and_then(|slot| slot.clone());
+                if let Some(handle) = handle {
+                    eprintln!(
+                        "relay-pump: test fault hook shutting down current vhost-user connection"
+                    );
+                    handle.shutdown();
+                }
+            }
+        })
+        .context("failed to spawn test fault thread")?;
+    Ok(Some(slot))
+}
+
+#[derive(Clone)]
+struct SessionChannels {
+    from_guest: Arc<Mutex<GuestQueue>>,
+    signal: Arc<EventFd>,
+    kick: Arc<EventFd>,
+    dead: Arc<AtomicBool>,
+    guest_open: Arc<AtomicBool>,
+}
+
+fn make_session_transport(
+    to_guest: SyncSender<Vec<u8>>,
+    ch: &SessionChannels,
+    debug: bool,
+    backend: &Arc<RwLock<ConsoleBackend>>,
+) -> Result<RelayTransport> {
+    let (ctrl_tx_done, ctrl_rx_written, ctrl_pending, steps) = {
+        let b = backend
+            .read()
+            .map_err(|_| anyhow::anyhow!("console backend lock poisoned"))?;
+        (
+            Arc::clone(&b.ctrl_tx_done),
+            Arc::clone(&b.ctrl_rx_written),
+            Arc::clone(&b.ctrl_pending),
+            Arc::clone(&b.steps),
+        )
+    };
+    Ok(RelayTransport {
+        to_guest,
+        from_guest: Arc::clone(&ch.from_guest),
+        signal: Arc::clone(&ch.signal),
+        kick: Arc::clone(&ch.kick),
+        dead: Arc::clone(&ch.dead),
+        guest_open: Arc::clone(&ch.guest_open),
+        pending: Vec::new(),
+        pending_pos: 0,
+        block_log: debug,
+        ctrl_tx_done,
+        ctrl_rx_written,
+        ctrl_pending,
+        steps,
+    })
+}
+
+/// Start a persistent vhost-user console server that can serve successive
+/// frontend connections in the same pump process.
+///
+/// The unix socket listener is bound once and stays bound across epochs. Each
+/// accepted frontend connection gets a fresh `VhostUserDaemon`, fresh
+/// `ConsoleBackend` and fresh `RelayTransport`, and every `RelayTransport` is
+/// handed to the pump loop over the returned channel once the guest's relay has
+/// opened the port on that epoch. A closed frontend connection ends only the
+/// current epoch; the listener and pump process stay alive.
+pub fn start_epoch_server(
+    socket: &Path,
+    port_name: &str,
+    debug: bool,
+) -> Result<Receiver<RelayTransport>> {
+    let listener = Listener::new(socket, true)
+        .map_err(|e| anyhow::anyhow!("failed to bind {}: {e:?}", socket.display()))?;
+    let (epoch_tx, epoch_rx) = std::sync::mpsc::channel::<RelayTransport>();
+
+    let fault_slot = setup_test_fault_hook()?;
+
+    let socket = socket.to_path_buf();
+    let port_name = port_name.to_owned();
+    thread::Builder::new()
+        .name("relay-vhu-console".to_owned())
+        .spawn(move || {
+            let mut listener = listener;
+            let mut epoch_index = 0u64;
+            while !crate::pump::stop_requested() {
+                epoch_index += 1;
+                let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+                let kick = Arc::new(match EventFd::new(EFD_NONBLOCK) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        eprintln!("relay-pump: epoch eventfd failed: {err}");
+                        return;
+                    }
+                });
+                let signal = Arc::new(match EventFd::new(EFD_NONBLOCK) {
+                    Ok(fd) => fd,
+                    Err(err) => {
+                        eprintln!("relay-pump: epoch signal eventfd failed: {err}");
+                        return;
+                    }
+                });
+                let dead = Arc::new(AtomicBool::new(false));
+                let guest_open = Arc::new(AtomicBool::new(false));
+                let epoch_atomic = Arc::new(AtomicU64::new(epoch_index));
+                let from_guest = Arc::new(Mutex::new(GuestQueue::default()));
+                let shared = Arc::new(Mutex::new(Shared {
+                    to_guest: to_guest_rx,
+                    kick: Arc::clone(&kick),
+                    daemon_shutdown: Arc::new(Mutex::new(None)),
+                }));
+                let session_ch = SessionChannels {
+                    from_guest: Arc::clone(&from_guest),
+                    signal: Arc::clone(&signal),
+                    kick: Arc::clone(&kick),
+                    dead: Arc::clone(&dead),
+                    guest_open: Arc::clone(&guest_open),
+                };
+
+                let mut console = ConsoleBackend::new(
+                    Arc::clone(&shared),
+                    Arc::clone(&guest_open),
+                    Arc::clone(&from_guest),
+                    Arc::clone(&signal),
+                    port_name.clone(),
+                    debug,
+                );
+                console.recover = true;
+                console.dead = Arc::clone(&dead);
+                console.epoch = Arc::clone(&epoch_atomic);
+                let backend = Arc::new(RwLock::new(console));
+
+                let mut daemon = match VhostUserDaemon::new(
+                    "cang-workspace-relay".to_owned(),
+                    Arc::clone(&backend),
+                    GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+                ) {
+                    Ok(daemon) => daemon,
+                    Err(err) => {
+                        eprintln!("relay-pump: failed to create epoch console daemon: {err}");
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                };
+                for handler in daemon.get_epoll_handlers() {
+                    if let Err(err) = handler.register_listener(
+                        kick.as_raw_fd(),
+                        EventSet::IN,
+                        u64::from(BACKEND_RX_EVENT),
+                    ) {
+                        eprintln!("relay-pump: failed to register epoch kick: {err}");
+                    }
+                }
+                if let Err(err) = daemon.start(&mut listener) {
+                    eprintln!("relay-pump: failed to start epoch vhost-user daemon: {err}");
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                let shutdown_handle = daemon.shutdown_handle();
+                if let Ok(sg) = shared.lock()
+                    && let Ok(mut dg) = sg.daemon_shutdown.lock()
+                {
+                    *dg = shutdown_handle.clone();
+                }
+                if let Some(slot) = &fault_slot
+                    && let Ok(mut guard) = slot.lock() {
+                        *guard = shutdown_handle.clone();
+                    }
+
+                let runner = match thread::Builder::new()
+                    .name("relay-vhu-daemon-wait".to_owned())
+                    .spawn(move || {
+                        let res = daemon.wait();
+                        drop(daemon);
+                        res
+                    })
+                {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        eprintln!("relay-pump: failed to spawn daemon waiter: {err}");
+                        if let Some(sh) = &shutdown_handle {
+                            sh.shutdown();
+                        }
+                        continue;
+                    }
+                };
+
+                let epoch_start = std::time::Instant::now();
+                let mut bounce_attempts = 0u32;
+                let mut handed_off = false;
+                let mut stop_daemon = false;
+
+                loop {
+                    if crate::pump::stop_requested() {
+                        if let Some(sh) = &shutdown_handle {
+                            sh.shutdown();
+                        }
+                        stop_daemon = true;
+                        let _ = runner.join();
+                        if let Ok(mut b) = backend.write() {
+                            b.close_transport_epoch();
+                        }
+                        break;
+                    }
+                    if runner.is_finished() {
+                        let _ = runner.join();
+                        if let Ok(mut b) = backend.write() {
+                            b.close_transport_epoch();
+                        }
+                        eprintln!(
+                            "relay-pump: the console device's serve loop ended on '{}' (the frontend hung up); listening for a replacement connection",
+                            socket.display()
+                        );
+                        break;
+                    }
+
+                    let elapsed_ms = epoch_start.elapsed().as_millis();
+                    let due_ms = if bounce_attempts < 10 {
+                        Some(750 + (bounce_attempts as u128 * 1500))
+                    } else {
+                        None
+                    };
+                    if let Some(due) = due_ms && elapsed_ms >= due
+                        && !guest_open.load(Ordering::SeqCst)
+                            && let Ok(mut b) = backend.write()
+                            && b.mem.is_some()
+                        {
+                            b.push_ctrl(0, VIRTIO_CONSOLE_PORT_OPEN, 0, &[]);
+                            drop(b);
+                            let _ = kick.write(1);
+                            eprintln!(
+                                "relay-pump: queued host PORT_OPEN 0 bounce {} on epoch {epoch_index} while guest port stayed unopened",
+                                bounce_attempts + 1
+                            );
+                            bounce_attempts += 1;
+                        }
+                    if !handed_off
+                        && guest_open.load(Ordering::SeqCst) && !dead.load(Ordering::SeqCst) {
+                            let transport = match make_session_transport(
+                                to_guest_tx.clone(),
+                                &session_ch,
+                                debug,
+                                &backend,
+                            ) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    eprintln!("relay-pump: transport build failed: {err:#}");
+                                    break;
+                                }
+                            };
+                            if epoch_tx.send(transport).is_err() {
+                                stop_daemon = true;
+                                if let Some(sh) = &shutdown_handle {
+                                    sh.shutdown();
+                                }
+                                let _ = runner.join();
+                                break;
+                            }
+                            handed_off = true;
+                        }
+
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+
+                if let Some(slot) = &fault_slot
+                    && let Ok(mut guard) = slot.lock() {
+                        *guard = None;
+                    }
+                if stop_daemon || crate::pump::stop_requested() {
+                    break;
+                }
+            }
+        })
+        .context("failed to start epoch console device thread")?;
+
+    Ok(epoch_rx)
+}
+
+#[cfg(test)]
+#[test]
+fn an_epoch_daemon_drops_and_joins_its_workers_when_the_frontend_closes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ep.sock");
+    let mut listener = Listener::new(&sock, true).expect("listener");
+    let (_to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    let kick = Arc::new(EventFd::new(EFD_NONBLOCK).expect("kick"));
+    let signal = Arc::new(EventFd::new(EFD_NONBLOCK).expect("signal"));
+    let from_guest = Arc::new(Mutex::new(GuestQueue::default()));
+    let shared = Arc::new(Mutex::new(Shared {
+        to_guest: to_guest_rx,
+        kick: Arc::clone(&kick),
+        daemon_shutdown: Arc::new(Mutex::new(None)),
+    }));
+    let mut console = ConsoleBackend::new(
+        shared,
+        Arc::new(AtomicBool::new(false)),
+        from_guest,
+        signal,
+        PORT_NAME.to_owned(),
+        false,
+    );
+    console.recover = true;
+    let backend = Arc::new(RwLock::new(console));
+    let mut daemon = VhostUserDaemon::new(
+        "drop-test".to_owned(),
+        Arc::clone(&backend),
+        GuestMemoryAtomic::new(GuestMemoryMmap::new()),
+    )
+    .expect("daemon");
+    for handler in daemon.get_epoll_handlers() {
+        handler
+            .register_listener(kick.as_raw_fd(), EventSet::IN, u64::from(BACKEND_RX_EVENT))
+            .expect("register kick");
+    }
+    let _client = std::os::unix::net::UnixStream::connect(&sock).expect("client connect");
+    daemon.start(&mut listener).expect("daemon start");
+    let shutdown = daemon.shutdown_handle();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let res = daemon.wait();
+        drop(daemon);
+        let _ = done_tx.send(res);
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    if let Some(sh) = shutdown {
+        sh.shutdown();
+    }
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("daemon wait and drop must join worker threads within 5s")
+        .expect("clean shutdown wait result");
+}
+
 #[cfg(test)]
 pub(crate) struct TransportControlForTest {
     backend: ConsoleBackend,
@@ -1237,6 +1655,7 @@ pub(crate) fn transport_and_control_for_test_with(
     let shared = Arc::new(Mutex::new(Shared {
         to_guest: to_guest_rx,
         kick: Arc::clone(&kick),
+        daemon_shutdown: Arc::new(Mutex::new(None)),
     }));
     let mut console = ConsoleBackend::new(
         Arc::clone(&shared),
@@ -1256,7 +1675,6 @@ pub(crate) fn transport_and_control_for_test_with(
         kick,
         dead,
         guest_open,
-        epoch,
         pending: Vec::new(),
         pending_pos: 0,
         block_log: false,
@@ -1301,7 +1719,6 @@ mod tests {
             kick,
             dead: Arc::new(AtomicBool::new(false)),
             guest_open: Arc::new(AtomicBool::new(false)),
-            epoch: Arc::new(AtomicU64::new(1)),
             pending: Vec::new(),
             pending_pos: 0,
             block_log: false,
@@ -1415,6 +1832,7 @@ mod tests {
             let shared = Arc::new(Mutex::new(Shared {
                 to_guest: to_guest_rx,
                 kick: Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd")),
+                daemon_shutdown: Arc::new(Mutex::new(None)),
             }));
             let mut backend = ConsoleBackend::new(
                 shared,

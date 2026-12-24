@@ -12,8 +12,10 @@
 //! * watch for the mount to appear, and report readiness or a named failure
 //!   while the task runs (cang is blocked in the supervisor by then, so the
 //!   report comes from a watcher thread reading the pump's state file);
-//! * unmount when cang exits, and only then: a serving guest's death keeps the
-//!   mount, answering `EIO` (ticket 23 decision 4(a));
+//! * unmount when cang exits: a serving guest's death keeps the mount answering
+//!   `EIO` (ticket 23 decision 4(a)), except under `CANG_WORKSPACE_RELAY_RECOVER=1`
+//!   where this guard also respawns an exited pump (bounded restarts) and the
+//!   pump remounts a fresh FUSE connection once the guest relay reopens;
 //! * at that exit, repeat a refused unmount lazily, so a host process that holds
 //!   the mount cannot leave the launch directory unusable - see [`detach`].
 //!
@@ -23,14 +25,16 @@
 //! removed by the process that owns it.
 
 use anyhow::{Context, Result, bail};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::logging::LogLevel;
@@ -111,6 +115,11 @@ const READY_POLL: Duration = Duration::from_millis(20);
 /// leaves the mount dead - one `waitid` per poll: a workspace server runs for
 /// hours and this must stay invisible.
 const LIVENESS_POLL: Duration = Duration::from_millis(500);
+/// Bounded pump respawn policy when recovery is enabled: a crash loop cannot
+/// spawn pumps forever, and stopping supervision never touches the guest VM.
+const PUMP_SUPERVISE_POLL: Duration = Duration::from_millis(200);
+const PUMP_RESTART_WINDOW: Duration = Duration::from_secs(60);
+const MAX_PUMP_RESTARTS: usize = 5;
 /// How long the pump gets to unmount itself after `SIGTERM`.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -140,9 +149,67 @@ impl RelayMountOutcome {
 }
 
 /// A started pump plus the report its watcher thread fills in.
+#[derive(Clone)]
+struct PumpLaunchSpec {
+    program: OsString,
+    task_dir: PathBuf,
+    mountpoint: PathBuf,
+    socket: PathBuf,
+    port_name: String,
+    want_stats: bool,
+    log_level: LogLevel,
+}
+
+impl PumpLaunchSpec {
+    fn state_file(&self) -> PathBuf {
+        self.task_dir.join(PUMP_STATE_FILE)
+    }
+
+    fn spawn(&self) -> Result<Child> {
+        let _ = std::fs::remove_file(self.state_file());
+        let mut command = pump_command(
+            &self.program,
+            &self.task_dir,
+            &self.mountpoint,
+            &self.socket,
+            &self.port_name,
+            self.want_stats,
+            self.log_level,
+        );
+        // SAFETY: `prctl` is async-signal-safe and only sets the parent-death
+        // signal for the child that is about to exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
+                Ok(())
+            });
+        }
+        command.spawn().with_context(|| {
+            format!(
+                "failed to start the cang workspace relay pump '{:?}'                  (CANG_RELAY_PUMP overrides the helper, package builds resolve it                  from $out/libexec/cang-helpers/relay-pump)",
+                self.program
+            )
+        })
+    }
+}
+
+fn allow_pump_restart(history: &mut VecDeque<Instant>, now: Instant) -> bool {
+    while history
+        .front()
+        .is_some_and(|t| now.duration_since(*t) > PUMP_RESTART_WINDOW)
+    {
+        history.pop_front();
+    }
+    if history.len() >= MAX_PUMP_RESTARTS {
+        return false;
+    }
+    history.push_back(now);
+    true
+}
+
 pub(crate) struct WorkspaceRelayGuard {
-    child: Child,
-    pid: i32,
+    child: Arc<Mutex<Child>>,
+    pid: Arc<AtomicI32>,
     mountpoint: PathBuf,
     fusermount: OsString,
     outcome: Arc<Mutex<RelayMountOutcome>>,
@@ -157,13 +224,14 @@ pub(crate) struct WorkspaceRelayGuard {
     tearing_down: Arc<AtomicBool>,
     /// What [`WorkspaceRelayGuard::shutdown`] found, once it has run.
     teardown: Option<RelayTeardown>,
+    supervisor: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for WorkspaceRelayGuard {
     /// The `Child` is not `Debug`, and a test only needs to name the value.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceRelayGuard")
-            .field("pid", &self.pid)
+            .field("pid", &self.pid.load(Ordering::SeqCst))
             .field("mountpoint", &self.mountpoint)
             .finish_non_exhaustive()
     }
@@ -184,34 +252,25 @@ impl WorkspaceRelayGuard {
         want_stats: bool,
         log_level: LogLevel,
     ) -> Result<Self> {
-        let state_file = task_dir.join(PUMP_STATE_FILE);
-        let _ = std::fs::remove_file(&state_file);
-        let mut command = pump_command(
-            &program, task_dir, mountpoint, socket, port_name, want_stats, log_level,
-        );
-        // SAFETY: `prctl` is async-signal-safe and only sets the parent-death
-        // signal for the child that is about to exec.
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
-                Ok(())
-            });
-        }
-        let mut child = command.spawn().with_context(|| {
-            format!(
-                "failed to start the cang workspace relay pump '{program:?}' \
-                 (CANG_RELAY_PUMP overrides the helper, package builds resolve it \
-                 from $out/libexec/cang-helpers/relay-pump)"
-            )
-        })?;
-        let pid = child.id() as i32;
+        let spec = PumpLaunchSpec {
+            program,
+            task_dir: task_dir.to_path_buf(),
+            mountpoint: mountpoint.to_path_buf(),
+            socket: socket.to_path_buf(),
+            port_name: port_name.to_owned(),
+            want_stats,
+            log_level,
+        };
+        let state_file = spec.state_file();
+        let mut initial_child = spec.spawn()?;
+        let pid = initial_child.id() as i32;
         // The worker's console frontend dials this path when it attaches the
         // device, so it has to exist before the VM starts. The pump binds it
         // itself (it is the device's backend), which is also why no identity
         // repair is needed: the pump runs as the caller.
         if let Err(err) = wait_for_device_socket(socket, DEVICE_SOCKET_TIMEOUT) {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = initial_child.kill();
+            let _ = initial_child.wait();
             return Err(err).context(format!(
                 "the workspace relay's console device never bound '{}'",
                 socket.display()
@@ -229,18 +288,53 @@ impl WorkspaceRelayGuard {
         let reported = Arc::new(Mutex::new(false));
         let mount_lost = Arc::new(Mutex::new(None));
         let tearing_down = Arc::new(AtomicBool::new(false));
+        let recover =
+            recover_guest_env_pair_from_value(std::env::var(RECOVER_ENV).ok().as_deref()).is_some();
+        let child = Arc::new(Mutex::new(initial_child));
+        let pid_shared = Arc::new(AtomicI32::new(pid));
+        let supervisor_gave_up = Arc::new(AtomicBool::new(false));
+        let mut supervisor = None;
+        if recover {
+            let spec = spec.clone();
+            let child_sup = Arc::clone(&child);
+            let pid_sup = Arc::clone(&pid_shared);
+            let tearing_down_sup = Arc::clone(&tearing_down);
+            let gave_up_sup = Arc::clone(&supervisor_gave_up);
+            let mount_lost_sup = Arc::clone(&mount_lost);
+            supervisor = Some(
+                std::thread::Builder::new()
+                    .name("cang-workspace-relay-pump-sup".to_owned())
+                    .spawn(move || {
+                        pump_supervisor_loop(
+                            spec,
+                            child_sup,
+                            pid_sup,
+                            tearing_down_sup,
+                            gave_up_sup,
+                            mount_lost_sup,
+                        );
+                    })
+                    .context("failed to start the workspace relay pump supervisor")?,
+            );
+        }
         {
             let outcome = Arc::clone(&outcome);
             let reported = Arc::clone(&reported);
             let mount_lost = Arc::clone(&mount_lost);
             let tearing_down = Arc::clone(&tearing_down);
             let mountpoint = mountpoint.to_path_buf();
+            let pid_watch = Arc::clone(&pid_shared);
+            let gave_up_watch = Arc::clone(&supervisor_gave_up);
             std::thread::Builder::new()
                 .name("cang-workspace-relay-watch".to_owned())
                 .spawn(move || {
                     watch(
                         &state_file,
-                        pid,
+                        SupervisedPumpState {
+                            pid: pid_watch,
+                            supervised: recover,
+                            gave_up: gave_up_watch,
+                        },
                         &mountpoint,
                         &outcome,
                         &reported,
@@ -252,7 +346,7 @@ impl WorkspaceRelayGuard {
         }
         Ok(Self {
             child,
-            pid,
+            pid: pid_shared,
             mountpoint: mountpoint.to_path_buf(),
             fusermount: fusermount_program(),
             outcome,
@@ -260,6 +354,7 @@ impl WorkspaceRelayGuard {
             mount_lost,
             tearing_down,
             teardown: None,
+            supervisor,
         })
     }
 
@@ -427,17 +522,24 @@ impl WorkspaceRelayGuard {
         // *because cang is leaving* from one that died on its own, and only the
         // second is a lost host view.
         self.tearing_down.store(true, Ordering::SeqCst);
-        // The pump unmounts the mount it owns on `SIGTERM`; what it could not
-        // remove is repeated below, by cang.
-        unsafe { libc::kill(self.pid, libc::SIGTERM) };
-        if !wait_for_exit(&mut self.child, TEARDOWN_TIMEOUT) {
+        if let Some(handle) = self.supervisor.take() {
+            let _ = handle.join();
+        }
+        // Join the supervisor before signaling so it cannot respawn the pump
+        // out from under teardown.
+        let mut child_guard = self.child.lock().expect("pump child lock");
+        let current_pid = child_guard.id() as i32;
+        self.pid.store(current_pid, Ordering::SeqCst);
+        unsafe { libc::kill(current_pid, libc::SIGTERM) };
+        if !wait_for_exit(&mut child_guard, TEARDOWN_TIMEOUT) {
             eprintln!(
                 "cang: the workspace relay pump did not exit within {}s; killing it",
                 TEARDOWN_TIMEOUT.as_secs()
             );
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
-            let _ = wait_for_exit(&mut self.child, KILL_TIMEOUT);
+            unsafe { libc::kill(current_pid, libc::SIGKILL) };
+            let _ = wait_for_exit(&mut child_guard, KILL_TIMEOUT);
         }
+        drop(child_guard);
         let teardown = if !is_mountpoint(&self.mountpoint) {
             RelayTeardown::PumpUnmounted
         } else {
@@ -491,9 +593,15 @@ impl Drop for WorkspaceRelayGuard {
     }
 }
 
+struct SupervisedPumpState {
+    pid: Arc<AtomicI32>,
+    supervised: bool,
+    gave_up: Arc<AtomicBool>,
+}
+
 fn watch(
     state_file: &Path,
-    pid: i32,
+    sup: SupervisedPumpState,
     mountpoint: &Path,
     outcome: &Arc<Mutex<RelayMountOutcome>>,
     reported: &Arc<Mutex<bool>>,
@@ -508,7 +616,7 @@ fn watch(
                     mountpoint: PathBuf::from(path),
                 }),
                 Some(("error", reason)) => Some(RelayMountOutcome::Error(reason.to_owned())),
-                Some(("unmounted", _)) => Some(RelayMountOutcome::Error(
+                Some(("unmounted", _)) if !sup.supervised => Some(RelayMountOutcome::Error(
                     "the mount was unmounted before the task started".to_owned(),
                 )),
                 _ => None,
@@ -530,16 +638,21 @@ fn watch(
                 if !ready {
                     return;
                 }
-                // Reported `ready` is not the end of the watch: the pump is now
-                // the only thing serving this mount, so its death is the one
-                // event left to name.
-                watch_liveness(pid, mountpoint, mount_lost, tearing_down);
+                watch_liveness(&sup, mountpoint, mount_lost, tearing_down);
                 return;
             }
         }
-        if process_is_gone(pid) {
-            // The pump exited without ever reporting a mount.
-            let reason = read_state(state_file).unwrap_or_else(|| "the pump exited".to_owned());
+        let current_pid = sup.pid.load(Ordering::SeqCst);
+        if process_is_gone(current_pid) && (!sup.supervised || sup.gave_up.load(Ordering::SeqCst)) {
+            let reason = if sup.supervised {
+                mount_lost
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .unwrap_or_else(|| "the workspace relay pump supervision gave up".to_owned())
+            } else {
+                read_state(state_file).unwrap_or_else(|| "the pump exited".to_owned())
+            };
             if let Ok(mut slot) = outcome.lock() {
                 *slot = RelayMountOutcome::Error(reason);
             }
@@ -557,36 +670,35 @@ fn watch(
     }
 }
 
-/// Watch a pump that has already reported its mount.
-///
-/// The mount's own state cannot report this: a pump that exits leaves the
-/// superblock mounted, so `/proc/self/mountinfo` still lists it while every
-/// access answers `Transport endpoint is not connected`. cang is blocked in the
-/// supervisor by now, which makes this thread the only place the loss can be
-/// said out loud - once, before the launch's own output moves on.
 fn watch_liveness(
-    pid: i32,
+    sup: &SupervisedPumpState,
     mountpoint: &Path,
     mount_lost: &Arc<Mutex<Option<String>>>,
     tearing_down: &Arc<AtomicBool>,
 ) {
     loop {
-        if process_is_gone(pid) {
+        if sup.supervised {
+            if tearing_down.load(Ordering::SeqCst) || sup.gave_up.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(LIVENESS_POLL);
+            continue;
+        }
+        let current_pid = sup.pid.load(Ordering::SeqCst);
+        if process_is_gone(current_pid) {
             if tearing_down.load(Ordering::SeqCst) {
-                // cang is exiting and took the pump with it, which is the
-                // documented end of the mount.
                 return;
             }
             let reason = if is_mountpoint(mountpoint) {
                 format!(
-                    "the workspace relay pump (pid {pid}) exited while its mount at '{}' was \
+                    "the workspace relay pump (pid {current_pid}) exited while its mount at '{}' was \
                      still mounted, so the host view there is dead: every access now fails \
                      'Transport endpoint is not connected' until the mount is unmounted",
                     mountpoint.display()
                 )
             } else {
                 format!(
-                    "the workspace relay pump (pid {pid}) exited and its mount at '{}' is gone; \
+                    "the workspace relay pump (pid {current_pid}) exited and its mount at '{}' is gone; \
                      the host has no view of the guest workspace for the rest of this launch",
                     mountpoint.display()
                 )
@@ -598,6 +710,73 @@ fn watch_liveness(
             return;
         }
         std::thread::sleep(LIVENESS_POLL);
+    }
+}
+
+fn pump_supervisor_loop(
+    spec: PumpLaunchSpec,
+    child: Arc<Mutex<Child>>,
+    pid: Arc<AtomicI32>,
+    tearing_down: Arc<AtomicBool>,
+    supervisor_gave_up: Arc<AtomicBool>,
+    mount_lost: Arc<Mutex<Option<String>>>,
+) {
+    let mut restarts: VecDeque<Instant> = VecDeque::new();
+    loop {
+        if tearing_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let exited = {
+            let mut guard = match child.lock() {
+                Ok(guard) => guard,
+                Err(_) => return,
+            };
+            match guard.try_wait() {
+                Ok(Some(status)) => Some(format!("{status}")),
+                Ok(None) => None,
+                Err(err) => Some(format!("try_wait failed: {err}")),
+            }
+        };
+        let Some(why) = exited else {
+            std::thread::sleep(PUMP_SUPERVISE_POLL);
+            continue;
+        };
+        if tearing_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if !allow_pump_restart(&mut restarts, Instant::now()) {
+            let reason = format!(
+                "the workspace relay pump exited repeatedly ({why}); giving up pump restarts. \
+                 The guest VM is left running; mount at '{}' is not being served until cleanup",
+                spec.mountpoint.display()
+            );
+            eprintln!("cang: {reason}");
+            if let Ok(mut slot) = mount_lost.lock() {
+                *slot = Some(reason);
+            }
+            supervisor_gave_up.store(true, Ordering::SeqCst);
+            return;
+        }
+        let old_pid = pid.load(Ordering::SeqCst);
+        match spec.spawn() {
+            Ok(new_child) => {
+                let new_pid = new_child.id() as i32;
+                pid.store(new_pid, Ordering::SeqCst);
+                if let Ok(mut guard) = child.lock() {
+                    *guard = new_child;
+                }
+                eprintln!(
+                    "cang: workspace relay pump (pid {old_pid}) exited ({why}); restarted pump as pid {new_pid}"
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "cang: workspace relay pump (pid {old_pid}) exited ({why}); respawn failed: {err:#}"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        std::thread::sleep(PUMP_SUPERVISE_POLL);
     }
 }
 
@@ -889,7 +1068,7 @@ sleep 1
 exit 0"#,
         );
 
-        let mut guard = WorkspaceRelayGuard::start(
+        let guard = WorkspaceRelayGuard::start(
             OsString::from(pump.to_str().expect("utf8")),
             &task,
             &mountpoint,
@@ -899,7 +1078,7 @@ exit 0"#,
             LogLevel::Off,
         )
         .expect("guard");
-        let _ = guard.child.try_wait();
+        let _ = guard.child.lock().unwrap().try_wait();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut lost = guard.mount_lost();
         while Instant::now() < deadline {
@@ -990,7 +1169,7 @@ echo "error connect refused by the guest" > "$state"
 exit 1"#,
         );
 
-        let mut guard = WorkspaceRelayGuard::start(
+        let guard = WorkspaceRelayGuard::start(
             OsString::from(pump.to_str().expect("utf8")),
             &task,
             &mountpoint,
@@ -1000,7 +1179,7 @@ exit 1"#,
             LogLevel::Off,
         )
         .expect("guard");
-        let _ = guard.child.try_wait();
+        let _ = guard.child.lock().unwrap().try_wait();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut outcome = guard.outcome();
         while Instant::now() < deadline {
@@ -1234,5 +1413,47 @@ exit 1"#,
         // The resolver is pure enough to check through the environment variable
         // the pump also honours; an override always wins over the wrapper.
         assert!(!fusermount_program().to_string_lossy().is_empty());
+    }
+    #[test]
+    fn the_pump_restart_budget_bounds_crash_loops() {
+        let base = Instant::now();
+        let mut history = VecDeque::new();
+        for i in 0..MAX_PUMP_RESTARTS {
+            assert!(allow_pump_restart(
+                &mut history,
+                base + Duration::from_millis(i as u64 * 100)
+            ));
+        }
+        let sixth = base + Duration::from_secs(1);
+        assert!(!allow_pump_restart(&mut history, sixth));
+        let after_window = sixth + PUMP_RESTART_WINDOW + Duration::from_secs(1);
+        assert!(allow_pump_restart(&mut history, after_window));
+    }
+
+    #[test]
+    fn supervised_liveness_ignores_transient_pump_exit_until_teardown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid = Arc::new(AtomicI32::new(999_999_999));
+        let mount_lost = Arc::new(Mutex::new(None));
+        let tearing_down = Arc::new(AtomicBool::new(false));
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let mount_lost = Arc::clone(&mount_lost);
+            let tearing_down = Arc::clone(&tearing_down);
+            let path = dir.path().to_path_buf();
+            std::thread::spawn(move || {
+                let sup = SupervisedPumpState {
+                    pid,
+                    supervised: true,
+                    gave_up,
+                };
+                watch_liveness(&sup, &path, &mount_lost, &tearing_down);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(mount_lost.lock().unwrap().is_none());
+        tearing_down.store(true, Ordering::SeqCst);
+        handle.join().expect("liveness thread exits on teardown");
+        assert!(mount_lost.lock().unwrap().is_none());
     }
 }

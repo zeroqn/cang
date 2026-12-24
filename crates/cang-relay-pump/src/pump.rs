@@ -69,8 +69,6 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, mpsc};
 
-use crate::vhu_console::RecoveryHandle;
-
 /// The largest message the relay carries: the 1 MiB `max_write` the guest's
 /// INIT reply advertises plus a page of headers.
 pub const MAX_MSG: usize = (1 << 20) + 0x1000;
@@ -406,10 +404,6 @@ pub struct RelayOutcome {
     /// `/dev/fuse` reported the connection gone (`ENODEV`, or EOF): something
     /// else already unmounted the mount.
     pub fuse_closed: bool,
-    /// Recovery mode: the guest relay reopened its console port after dying, so
-    /// this session ended to be replaced by a fresh `/dev/fuse` mount whose
-    /// inode namespace belongs to one new guest server.
-    pub remount_for_recovery: bool,
 }
 
 /// Optional per-frame TSV, the same shape the spike used
@@ -673,7 +667,7 @@ pub fn relay<T: Read + Write + std::os::unix::io::AsRawFd>(
         true,
         log,
         &PumpProgress::default(),
-        None,
+        false,
     )
 }
 
@@ -686,32 +680,9 @@ pub fn relay_with_progress<T: Read + Write + std::os::unix::io::AsRawFd>(
     log: RelayLog,
     progress: &PumpProgress,
 ) -> Result<RelayOutcome> {
-    relay_inner(fuse_fd, transport, stats, true, log, progress, None)
+    relay_inner(fuse_fd, transport, stats, true, log, progress, false)
 }
 
-/// Recovery arm: a guest transport loss enters `-EIO` for the current epoch and
-/// ends the session for remount once the guest relay reopens its port.
-pub fn relay_recoverable_with_progress<T: Read + Write + std::os::unix::io::AsRawFd>(
-    fuse_fd: RawFd,
-    transport: &mut T,
-    stats: &mut Stats,
-    log: RelayLog,
-    progress: &PumpProgress,
-    recover: &RecoveryHandle,
-) -> Result<RelayOutcome> {
-    relay_inner(
-        fuse_fd,
-        transport,
-        stats,
-        true,
-        log,
-        progress,
-        Some(recover),
-    )
-}
-
-/// The reply-path-only control arm: the same relay with the transport **not**
-/// in the poll set while healthy.
 pub fn relay_serial_control<T: Read + Write + std::os::unix::io::AsRawFd>(
     fuse_fd: RawFd,
     transport: &mut T,
@@ -725,8 +696,22 @@ pub fn relay_serial_control<T: Read + Write + std::os::unix::io::AsRawFd>(
         false,
         log,
         &PumpProgress::default(),
-        None,
+        false,
     )
+}
+
+/// One mount session bound to one guest relay epoch: transport failure ends
+/// the session (after answering `-EIO` to any request already in flight) so the
+/// caller can retire the FUSE mount and start a clean session on a fresh epoch
+/// and fresh `/dev/fuse` connection.
+pub fn relay_session_with_progress<T: Read + Write + std::os::unix::io::AsRawFd>(
+    fuse_fd: RawFd,
+    transport: &mut T,
+    stats: &mut Stats,
+    log: RelayLog,
+    progress: &PumpProgress,
+) -> Result<RelayOutcome> {
+    relay_inner(fuse_fd, transport, stats, true, log, progress, true)
 }
 
 fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
@@ -736,7 +721,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
     poll_idle_transport: bool,
     log: RelayLog,
     progress: &PumpProgress,
-    recover: Option<&RecoveryHandle>,
+    exit_on_dead: bool,
 ) -> Result<RelayOutcome> {
     let notifications = Notifications::start(fuse_fd, Arc::clone(&log))?;
     let mut request = vec![0u8; MAX_MSG];
@@ -746,30 +731,18 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
         dead: false,
         stopped: false,
         fuse_closed: false,
-        remount_for_recovery: false,
     };
-    let recover_epoch = recover.map(|handle| handle.epoch());
-    // The transport is polled while live (when `poll_idle_transport`), and in
-    // recovery mode also while in EIO so a guest reopen wakes the pump to remount.
     let mut idle_transport = true;
     loop {
         if stop_requested() {
             outcome.stopped = true;
             break;
         }
-        if let (Some(handle), Some(from_epoch)) = (recover, recover_epoch)
-            && outcome.dead
-            && handle.reopened_since(from_epoch)
-        {
-            outcome.remount_for_recovery = true;
-            break;
-        }
-        let transport_fd =
-            if (idle_transport && poll_idle_transport) || (recover.is_some() && outcome.dead) {
-                transport.as_raw_fd()
-            } else {
-                -1
-            };
+        let transport_fd = if idle_transport && poll_idle_transport {
+            transport.as_raw_fd()
+        } else {
+            -1
+        };
         match wait_for_request(fuse_fd, transport_fd)? {
             Ready::Request => {}
             Ready::Stop => {
@@ -781,18 +754,6 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 break;
             }
             Ready::Transport => {
-                if outcome.dead {
-                    if let (Some(handle), Some(from_epoch)) = (recover, recover_epoch)
-                        && handle.reopened_since(from_epoch)
-                    {
-                        outcome.remount_for_recovery = true;
-                        break;
-                    }
-                    if let Some(handle) = recover {
-                        handle.drain_signal();
-                    }
-                    continue;
-                }
                 // Nothing is in flight, so a message here is the guest speaking
                 // on its own: deliver it to /dev/fuse or end the run.
                 let _guard = ProgressGuard::new(progress, STAGE_IDLE_MSG, 0, 0);
@@ -804,6 +765,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                         ));
                         outcome.dead = true;
                         idle_transport = false;
+                        if exit_on_dead {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -874,6 +838,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 ));
                 outcome.dead = true;
                 idle_transport = false;
+                if exit_on_dead {
+                    break;
+                }
             }
             stats.record(
                 opcode,
@@ -895,6 +862,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             idle_transport = false;
             guard.set(STAGE_WRITE_FUSE, opcode, unique);
             deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
+            if exit_on_dead {
+                break;
+            }
             stats.record(
                 opcode,
                 unique,
@@ -915,6 +885,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 idle_transport = false;
                 guard.set(STAGE_WRITE_FUSE, opcode, unique);
                 deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
+                if exit_on_dead {
+                    break;
+                }
                 stats.record(
                     opcode,
                     unique,
@@ -933,6 +906,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 idle_transport = false;
                 guard.set(STAGE_WRITE_FUSE, opcode, unique);
                 deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
+                if exit_on_dead {
+                    break;
+                }
                 stats.record(
                     opcode,
                     unique,
@@ -1924,7 +1900,7 @@ mod tests {
                 true,
                 log,
                 &pump_progress,
-                None,
+                false,
             )
             .expect("relay runs")
         });
@@ -2014,77 +1990,6 @@ mod tests {
         assert!(outcome.stopped);
     }
     #[test]
-    fn a_reopened_guest_relay_ends_session_for_remount_after_serving_eio_while_down() {
-        struct ClearOnDrop;
-        impl Drop for ClearOnDrop {
-            fn drop(&mut self) {
-                clear_stop();
-            }
-        }
-        let _clear = ClearOnDrop;
-        let _guard = stop_test_guard();
-        clear_stop();
-        install_stop_channel().expect("stop channel");
-        let (fuse_side, fuse_pump) = UnixStream::pair().expect("fuse pair");
-        let mut fuse_side = fuse_side;
-        fuse_side
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .expect("timeout");
-
-        let (mut transport, mut device) =
-            crate::vhu_console::transport_and_control_for_test_with(true);
-        device.guest_port_open();
-        let recovery = transport.recovery_handle();
-        let pump_fd = fuse_pump.as_raw_fd();
-        let handle = thread::spawn(move || {
-            let mut stats = Stats::disabled();
-            relay_recoverable_with_progress(
-                pump_fd,
-                &mut transport,
-                &mut stats,
-                Arc::new(|_: &str| {}),
-                &PumpProgress::default(),
-                &recovery,
-            )
-            .expect("recoverable relay")
-        });
-
-        // Close the guest port: while guest is down, requests get prompt EIO
-        // instead of ending the session immediately or hanging.
-        device.guest_port_close();
-        fuse_side
-            .write_all(&request(3, 71, &[0u8; 8]))
-            .expect("write EIO request");
-        let eio = read_reply(&mut fuse_side);
-        assert_eq!(u64::from_le_bytes(eio[8..16].try_into().unwrap()), 71);
-        assert_eq!(
-            i32::from_le_bytes(eio[4..8].try_into().unwrap()),
-            -libc::EIO
-        );
-
-        // Reopen guest port (new epoch): the session must end cleanly with
-        // remount_for_recovery and without needing a stop signal.
-        device.guest_port_open();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let outcome = loop {
-            if handle.is_finished() {
-                break handle.join().expect("relay joins");
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "session ends on reopen"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(outcome.remount_for_recovery, "{outcome:?}");
-        assert!(!outcome.stopped);
-        assert!(!outcome.fuse_closed);
-        assert_eq!(
-            outcome.requests, 1,
-            "only the EIO request was served by session"
-        );
-    }
-    #[test]
     fn reset_for_new_session_drops_partial_reply_bytes_from_previous_epoch() {
         use std::io::Read as _;
         let (mut transport, mut device) =
@@ -2108,5 +2013,68 @@ mod tests {
             .read_exact(&mut got)
             .expect("clean reply after reset");
         assert_eq!(got.as_slice(), clean.as_slice());
+    }
+    #[test]
+    fn an_exit_on_dead_session_delivers_one_eio_and_ends_when_port_closes() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_stop();
+            }
+        }
+        let _clear = ClearOnDrop;
+        let _guard = stop_test_guard();
+        clear_stop();
+        install_stop_channel().expect("stop channel");
+        let (fuse_side, fuse_pump) = UnixStream::pair().expect("fuse pair");
+        let mut fuse_side = fuse_side;
+        fuse_side
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+
+        let (mut transport, mut device) =
+            crate::vhu_console::transport_and_control_for_test_with(true);
+        device.guest_port_open();
+        let pump_fd = fuse_pump.as_raw_fd();
+        let handle = thread::spawn(move || {
+            let mut stats = Stats::disabled();
+            relay_session_with_progress(
+                pump_fd,
+                &mut transport,
+                &mut stats,
+                Arc::new(|_: &str| {}),
+                &PumpProgress::default(),
+            )
+            .expect("session relay")
+        });
+
+        fuse_side
+            .write_all(&request(3, 91, &[0u8; 8]))
+            .expect("write in-flight request");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while device.drain_requests().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "request forwarded");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        device.guest_port_close();
+
+        let eio = read_reply(&mut fuse_side);
+        assert_eq!(u64::from_le_bytes(eio[8..16].try_into().unwrap()), 91);
+        assert_eq!(
+            i32::from_le_bytes(eio[4..8].try_into().unwrap()),
+            -libc::EIO
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !handle.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session exits on port close"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let outcome = handle.join().expect("join session");
+        assert!(outcome.dead);
+        assert!(!outcome.stopped);
     }
 }

@@ -601,12 +601,16 @@ before the mount can appear. `cang workspace serve PATH` keeps that view
 up between launches from a long-lived workspace server VM that holds the image
 exclusively, and `cang exec` is how commands run inside it (a second guest that
 names the same image is refused by name). A relay or pump failure only drops
-that host view; it never stops the workspace server's guest VM. While the guest's
-relay is down its mount answers `EIO` rather than hanging. Setting
-`CANG_WORKSPACE_RELAY_RECOVER=1` opts in to restarting a crashed guest relay and
-remounting the host view on a fresh FUSE connection once it reopens (open host
-descriptors on the old mount still fail `EIO`; re-open by path). A `SIGKILL`ed
-pump process or a dead frontend connection is not recovered.
+that host view; it never stops the workspace server's guest VM. While
+the view is down its requests fail `EIO` rather than hanging. Setting
+`CANG_WORKSPACE_RELAY_RECOVER=1` opts in to recovering the view in place:
+a dead guest relay or a dead (`SIGKILL`ed) pump process is restarted and
+a dropped vhost-user console connection (frontend socket close /
+`serve loop ended`) is redialed and reactivated by the guest frontend,
+with the host view remounted on a fresh FUSE connection per epoch.
+Old open host descriptors from before the remount must be re-opened by
+path. Pump respawns are capped at 5 per 60 s; a dead guest VM or an
+exhausted restart budget still just drops the view and leaves the VM up.
 `docs/usage.md` states what the view promises; the pump's own progress lines are
 debug-only diagnostics
 (`--log-level debug` or `CANG_RELAY_PUMP_DEBUG=1`, `docs/diagnostics.md`).
