@@ -524,9 +524,9 @@ disk" describes, and a relative disk path resolves against the directory the
 server mounts on - `--mount-at PATH`, or the current directory by default - so
 under `--mount-at` it lands *inside* that directory: prefer an absolute path
 there. The mount appears only once the guest relay is *listening* - the pump
-proves the transport before it calls `mount(2)` - and the server stops itself
-with a named reason if it never appears, rather than leaving a VM whose tree
-nobody can see.
+proves the transport before it calls `mount(2)` - and if it never appears the
+server names the reason and keeps the guest VM running: losing the host's view
+never kills the guest.
 
 **One writer, enforced.** A workspace server holds an exclusive lease on the
 image for its whole lifetime (a `flock` keyed on the disk path, in cang's
@@ -546,12 +546,14 @@ place: the pump is the backend of one virtio-console device, libkrun dials that
 backend once when the VM is built, and the guest relay exits with its transport.
 So a pump that dies leaves a mount whose every access answers `Transport endpoint
 is not connected` until it is cleared, and the server cannot grow a new one. The
-pump unmounts when it exits now, and a pump that stops after reporting its mount
-is reported on one line, which also stops the server: a VM whose tree nobody can
-see is not a server. To recover by hand, `fusermount3 -u -z <dir>` (a shell trapped
-in the old mount must `cd` out by an absolute path, because `cd ..` does not
-escape it), then `cang workspace stop PATH` and `cang workspace serve PATH`.
-Nothing in the image is lost: the tree lives on the btrfs image, not in the VM.
+pump unmounts when it exits; a pump that fails before mounting or stops after
+reporting its mount is reported on one line, and a leftover dead mount is
+unmounted by the server. Neither failure stops the guest: the VM keeps running,
+and an explicit `cang workspace stop PATH` (or `SIGINT`/`SIGTERM`) still flushes
+the guest's `/workspace`, unmounts the mount and stops the VM in that order, then
+exits non-zero naming the earlier relay failure. To start a fresh server after
+the old one has stopped, run `cang workspace serve PATH`. Nothing in the image is
+lost: the tree lives on the btrfs image, not in the VM.
 
 **Ordering, enforced.** On `^C`/`SIGTERM`/`SIGHUP` the guest is first asked to
 flush `/workspace` to its disk (`sync -f /workspace` in the guest, over the exec

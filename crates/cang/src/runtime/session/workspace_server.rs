@@ -781,78 +781,109 @@ fn monitor(
     task_dir: PathBuf,
     task_id: String,
 ) -> Option<ShutdownReport> {
+    let outcome = guard.outcome_handle();
+    let mount_lost = guard.mount_lost_handle();
     let mut ops = HostTeardown {
         guard,
         task_dir,
         task_id,
         mountpoint: mountpoint.clone(),
     };
+    monitor_loop(
+        &mut |timeout| signals.wait(timeout),
+        finished,
+        &mut ops,
+        &outcome,
+        &mount_lost,
+        &mountpoint,
+        READY_DEADLINE,
+    )
+}
 
-    // 1. The mount may only be announced as up once it is actually there: the
-    //    server's whole product is the host's continuous view, so a relay that
-    //    never mounts stops the server instead of leaving a VM nobody can see.
-    let deadline = Instant::now() + READY_DEADLINE;
-    let readiness_failure = loop {
-        if signals.wait(POLL) {
-            break None;
+/// Wait until an explicit stop or the VM's own end, then stop the VM in order.
+///
+/// Losing the host view - a relay that never mounts, or a pump that dies after
+/// mounting - only degrades the mount on the host. It is never a reason to kill
+/// the guest: the VM keeps running, a dead mount left by an exited pump is
+/// unmounted, and the relay failure is still reported when the server is
+/// eventually stopped.
+fn monitor_loop(
+    wait_stop: &mut dyn FnMut(Duration) -> bool,
+    finished: &AtomicBool,
+    ops: &mut impl ServerTeardown,
+    outcome: &Arc<Mutex<RelayMountOutcome>>,
+    mount_lost: &Arc<Mutex<Option<String>>>,
+    mountpoint: &Path,
+    ready_deadline: Duration,
+) -> Option<ShutdownReport> {
+    let deadline = Instant::now() + ready_deadline;
+    let mut ready = false;
+    let mut relay_failure: Option<String> = None;
+    let mut announced_failure = false;
+    loop {
+        if wait_stop(POLL) {
+            eprintln!(
+                "cang: stopping the workspace server: flushing the guest's filesystem, unmounting '{}', \
+                 then stopping the VM",
+                mountpoint.display()
+            );
+            return Some(teardown_in_order(ops, relay_failure));
         }
         if finished.load(Ordering::SeqCst) {
             return None;
         }
-        match ops.guard.outcome() {
-            RelayMountOutcome::Ready { .. } => break None,
-            RelayMountOutcome::Error(reason) => {
-                break Some(format!(
-                    "the cang workspace server has no host view: the guest relay did not mount '{}': {reason}",
+        if !ready {
+            let current = outcome
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or(RelayMountOutcome::Unobserved);
+            let failure = match current {
+                RelayMountOutcome::Ready { .. } => {
+                    ready = true;
+                    None
+                }
+                RelayMountOutcome::Error(reason) => Some(format!(
+                    "the cang workspace server has no host view: the guest relay did not mount \
+                     '{}': {reason}",
                     mountpoint.display()
-                ));
-            }
-            RelayMountOutcome::Timed { seconds } => {
-                break Some(format!(
-                    "the cang workspace server has no host view: the guest relay did not appear at '{}' within {seconds}s",
+                )),
+                RelayMountOutcome::Timed { seconds } => Some(format!(
+                    "the cang workspace server has no host view: the guest relay did not appear at \
+                     '{}' within {seconds}s",
                     mountpoint.display()
-                ));
+                )),
+                RelayMountOutcome::Unobserved if Instant::now() >= deadline => Some(format!(
+                    "the cang workspace server has no host view: the guest relay did not appear at \
+                     '{}' within {}s",
+                    mountpoint.display(),
+                    ready_deadline.as_secs()
+                )),
+                RelayMountOutcome::Unobserved => None,
+            };
+            if failure.is_some() {
+                ready = true;
+                relay_failure = failure;
             }
-            RelayMountOutcome::Unobserved => {}
         }
-        if Instant::now() >= deadline {
-            break Some(format!(
-                "the cang workspace server has no host view: the guest relay did not appear at '{}' within {}s",
-                mountpoint.display(),
-                READY_DEADLINE.as_secs()
-            ));
-        }
-    };
-
-    // 2. Either a stop request (signal, `cang workspace stop`) tears the server
-    //    down in order, or the VM ended on its own and the supervisor's own
-    //    teardown below takes the mount with it.
-    //
-    //    A pump that dies is the third way out, and the server has to take it:
-    //    the mount it left behind is still mounted and dead, so the server would
-    //    otherwise keep a VM whose host view nobody can use for the rest of its
-    //    life - and report itself as running while doing it.
-    let lost = loop {
-        if signals.wait(POLL) {
-            break None;
-        }
-        if finished.load(Ordering::SeqCst) {
-            return None;
-        }
-        if let Some(reason) = ops.guard.mount_lost() {
-            break Some(format!(
+        if ready
+            && relay_failure.is_none()
+            && let Some(reason) = mount_lost.lock().ok().and_then(|slot| slot.clone())
+        {
+            // The pump is gone, so a mount it left behind can never be served
+            // again. Clear that dead mount now; guest teardown still flushes and
+            // unmounts in order on an explicit stop.
+            let _ = ops.unmount();
+            relay_failure = Some(format!(
                 "the cang workspace server lost its host view: {reason}"
             ));
         }
-    };
-    // Named, and before the VM is signalled: the log of a server stopping has to
-    // read in the order the guarantee is made in.
-    eprintln!(
-        "cang: stopping the workspace server: flushing the guest's filesystem, unmounting '{}', \
-         then stopping the VM",
-        mountpoint.display()
-    );
-    Some(teardown_in_order(&mut ops, readiness_failure.or(lost)))
+        if !announced_failure && let Some(failure) = &relay_failure {
+            eprintln!(
+                "cang: {failure}; the guest VM keeps running (stop the workspace server to stop the VM)"
+            );
+            announced_failure = true;
+        }
+    }
 }
 
 /// `cang workspace stop <disk>`: ask the recorded server to shut down and wait
@@ -1329,7 +1360,7 @@ mod tests {
         assert!(failure.contains("fusermount3 -u"), "{failure}");
     }
 
-    /// A server that never gets a host view stops itself and says why.
+    /// An explicit stop after a failed readiness still reports that failure.
     #[test]
     fn a_readiness_failure_is_the_reported_failure() {
         struct Quiet;
@@ -1358,6 +1389,122 @@ mod tests {
         // The mount and the VM are still handled even when the mount never came.
         assert!(report.mount_failure.is_none());
         assert!(report.vm_failure.is_none());
+    }
+
+    struct SharedCalls {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl ServerTeardown for SharedCalls {
+        fn flush_guest(&mut self) -> Result<()> {
+            self.calls.lock().unwrap().push("flush");
+            Ok(())
+        }
+
+        fn unmount(&mut self) -> Result<()> {
+            self.calls.lock().unwrap().push("unmount");
+            Ok(())
+        }
+
+        fn stop_vm(&mut self) -> Result<()> {
+            self.calls.lock().unwrap().push("stop-vm");
+            Ok(())
+        }
+    }
+
+    fn run_monitor_until_stopped(
+        outcome_value: RelayMountOutcome,
+        lost_after_start: bool,
+    ) -> (Vec<&'static str>, Option<ShutdownReport>) {
+        let outcome = Arc::new(Mutex::new(outcome_value));
+        let mount_lost = Arc::new(Mutex::new(None));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = AtomicBool::new(false);
+
+        let mut ops = SharedCalls {
+            calls: Arc::clone(&calls),
+        };
+        let (report, before_stop_calls) = std::thread::scope(|scope| {
+            let stop_flag = Arc::clone(&stop);
+            let thread_mount_lost = Arc::clone(&mount_lost);
+            let handle = scope.spawn(move || {
+                monitor_loop(
+                    &mut |timeout| {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            true
+                        } else {
+                            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                            stop_flag.load(Ordering::SeqCst)
+                        }
+                    },
+                    &finished,
+                    &mut ops,
+                    &outcome,
+                    &thread_mount_lost,
+                    Path::new("/mnt/workspace"),
+                    Duration::from_millis(30),
+                )
+            });
+
+            if lost_after_start {
+                *mount_lost.lock().unwrap() = Some("the relay pump exited".to_owned());
+            }
+            // Let the monitor observe readiness/loss and run several polls while
+            // no stop has been requested.
+            std::thread::sleep(Duration::from_millis(150));
+            let before_stop = calls.lock().unwrap().clone();
+            stop.store(true, Ordering::SeqCst);
+            (handle.join().expect("monitor thread"), before_stop)
+        });
+        (before_stop_calls, report)
+    }
+
+    #[test]
+    fn a_lost_mount_keeps_the_guest_vm_running_until_an_explicit_stop() {
+        let (before_stop, report) = run_monitor_until_stopped(
+            RelayMountOutcome::Ready {
+                mountpoint: PathBuf::from("/mnt/workspace"),
+            },
+            true,
+        );
+        assert!(
+            !before_stop.contains(&"stop-vm") && !before_stop.contains(&"flush"),
+            "a lost host view must not stop or flush-kill the guest: {before_stop:?}"
+        );
+        assert!(
+            before_stop.contains(&"unmount"),
+            "the dead host mount is cleaned up once: {before_stop:?}"
+        );
+
+        let report = report.expect("an explicit stop tears down the server");
+        assert!(
+            report
+                .readiness_failure
+                .as_deref()
+                .is_some_and(|reason| reason.contains("lost its host view")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_mount_never_stops_the_guest_vm_on_its_own() {
+        let (before_stop, report) = run_monitor_until_stopped(
+            RelayMountOutcome::Error("the frontend hung up".to_owned()),
+            false,
+        );
+        assert!(
+            !before_stop.contains(&"stop-vm") && !before_stop.contains(&"flush"),
+            "a mount failure before ready must leave the guest running: {before_stop:?}"
+        );
+        let report = report.expect("an explicit stop tears down the server");
+        assert!(
+            report
+                .readiness_failure
+                .as_deref()
+                .is_some_and(|reason| reason.contains("the frontend hung up")),
+            "{report:?}"
+        );
     }
 
     /// A stop that cannot flush the guest says so: the writes made through the

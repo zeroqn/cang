@@ -250,8 +250,9 @@ impl WorkspaceRelayGuard {
     /// its FUSE connection closed, so the directory answers `Transport endpoint is
     /// not connected` to every host access. Nothing else in the launch would say
     /// so - the mount still looks mounted to `/proc/self/mountinfo` - which is why
-    /// the watcher keeps a thread on it and why the workspace server stops on this
-    /// report instead of serving a VM nobody can see.
+    /// the watcher keeps a thread on it and why the workspace server unmounts the
+    /// dead mount on this report while leaving its guest VM running.
+    #[cfg(test)]
     pub(crate) fn mount_lost(&self) -> Option<String> {
         self.mount_lost
             .lock()
@@ -263,6 +264,12 @@ impl WorkspaceRelayGuard {
     /// guard (the workspace server) and still wants to report what it saw.
     pub(crate) fn outcome_handle(&self) -> Arc<Mutex<RelayMountOutcome>> {
         Arc::clone(&self.outcome)
+    }
+
+    /// The lost-mount slot itself, so the workspace server monitor can watch it
+    /// without borrowing the guard it owns.
+    pub(crate) fn mount_lost_handle(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.mount_lost)
     }
 
     /// The outcome the watcher has reached so far.
