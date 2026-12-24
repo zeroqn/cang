@@ -704,6 +704,66 @@ the launch path still consumes the encoded private handoff format.
   escape hatch: `SIOCSIFADDR` answers `ENOTTY`) is in
   `docs/wayfinder/guest-service-discovery/notes/03-tsi-fix.md`.
 
+### Recording a host-wide freeze without SSH (`--freeze-record`)
+
+When the **entire target machine** freezes (SSH dead, console dead, guest PTY
+dead), no diagnostic command can be started during the freeze. Pass
+`--freeze-record` on the `cang` launch itself:
+
+```bash
+cang --preserve-debug --freeze-record [your usual flags]
+```
+
+`cang` prints `cang: freeze recorder writing '<path>' every 1s (synced)` on
+stderr. The recorder runs on its own thread inside the `cang` parent from VM
+start until launch end:
+
+- It writes one `SAMPLE` line per second to `<task_dir>/freeze-record.log` and
+  calls `fdatasync` (`sync_data`) after every sample (`sync_all` once at file
+  create), so each sample is on storage before the next one. A hard target
+  freeze or reset runs no cleanup, so the file and all samples up to the freeze
+  stay in `<task_dir>` even without `--preserve-debug` (`--preserve-debug` is
+  for keeping clean-exit runs too).
+- Sampling spawns **no child processes** (no `ps` or `sh` per tick) and takes
+  no VM locks. On exit `Drop` signals the thread and detaches it without
+  `join`, so a stuck storage sync can never hang launch teardown.
+- Before `sync_data`, each tick also mirrors new kernel/guest-relay alert lines
+  from `helper.stderr.log` into `freeze-record.log` as `KMSG ...` lines. Kernel
+  OOM, lockup, stall and relay `STALL` lines are therefore persisted even when
+  `journald` never flushes its buffer.
+
+What the fields mean (`?` means unavailable, never `0`; counters are cumulative
+so subtract two rows for a window rate):
+
+- `up_s`: host `/proc/uptime` seconds — comparable to host kernel printk
+  timestamps and to sample gaps (a gap before the last row is when sampling
+  itself stopped).
+- `avail_mib`, `free_mib`, `swap_total_mib`, `swap_free_mib`, `dirty_mib`,
+  `wb_mib`: host `/proc/meminfo` in MiB. Watch `avail_mib` and
+  `swap_free_mib` together: high `buff/cache` can hide guest memfd RAM, which
+  is not ordinary reclaimable file cache.
+- `psi_mem_some`/`psi_mem_full`, `psi_cpu_some`, `psi_io_some`: host PSI
+  `avg10` values.
+- `scan_d` (`pgscan_direct`), `steal_d` (`pgsteal_direct`), `swpin`, `swpout`,
+  `astall` (`allocstall_normal`), `cstall` (`compact_stall`), `oom_kill`:
+  host `/proc/vmstat` counters. Rising `cstall` or `astall` with flat `swpout`
+  points at host reclaim/THP compaction stalls rather than swap I/O. Any
+  increase in `oom_kill` timestamps a host OOM kill to within one second.
+- `w_rss_mib`, `w_anon_mib`, `w_swap_mib`, `w_huge_mib` and `th_n`/`th_D`/`th_R`:
+  VM worker `smaps_rollup` memory and thread-state counts once the task record
+  exists (`w_pid=?` before that). `th_D` climbing is a host-side `D`-state
+  pileup inside the VM worker.
+- `balloon=...` and `pump_state=...` appear only when those status files
+  change. `HEADER` at the top records host `panic`, `hung_task_timeout_secs`,
+  `panic_on_oom`, `swappiness`, THP and zram limits at launch start.
+
+After rebooting the target, read the file directly from the path printed at
+launch (`tail -n 100 <path>` and `cat <path>` alongside the same task
+directory's `helper.stderr.log`). `cang doctor TASK` only resolves currently
+active tasks, so it is not the post-reboot reader. While a task is still active
+and reachable, `cang doctor TASK` also prints the last 20 lines of
+`freeze-record.log` when it exists.
+
 ## Guest freeze triage (`cang doctor TASK`)
 
 `cang doctor` with no argument runs the GPU library check below. `cang doctor

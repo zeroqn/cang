@@ -86,6 +86,7 @@ pub(crate) struct LaunchPlan {
     pub(crate) landlock: LandlockMode,
     pub(crate) allocator: AllocatorMode,
     pub(crate) preserve_debug: bool,
+    pub(crate) freeze_record: bool,
     /// Whether the guest's `/` is composed over a read-only btrfs image of the
     /// image's farm. On by default; `--no-block-root` or `[root] block = false`
     /// turns it off, and the flag wins over the config.
@@ -220,6 +221,7 @@ impl LaunchPlan {
             landlock,
             allocator: options.allocator,
             preserve_debug: options.preserve_debug,
+            freeze_record: options.freeze_record,
             // The guest root's block image is the default composition. The only
             // flag is the opt-out, so it wins over the config key, which can only
             // say the same thing more permanently.
@@ -590,6 +592,7 @@ mod tests {
             container_store_backend: None,
             guest_init: None,
             preserve_debug: false,
+            freeze_record: false,
             workspace_disk: None,
             workspace_size: None,
             workspace_format: false,

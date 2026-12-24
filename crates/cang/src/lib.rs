@@ -19,6 +19,7 @@ mod cli;
 mod config;
 mod doctor;
 mod freeze_doctor;
+mod freeze_record;
 mod logging;
 mod naming;
 mod runtime;

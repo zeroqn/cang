@@ -953,6 +953,22 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                     None => launch_relay_guard = Some(guard),
                                 }
                             }
+                            let freeze_recorder = if plan.freeze_record {
+                                let recorder = crate::freeze_record::FreezeRecorder::start(
+                                    lease.handle().task_dir(),
+                                );
+                                eprintln!(
+                                    "cang: freeze recorder writing '{}' every 1s (synced)",
+                                    lease
+                                        .handle()
+                                        .task_dir()
+                                        .join("freeze-record.log")
+                                        .display()
+                                );
+                                Some(recorder)
+                            } else {
+                                None
+                            };
                             let helper_result =
                                 profiler.measure_result_with("helper_session", |profiler| {
                                     HostSupervisor.run(
@@ -964,6 +980,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                         attach_input_policy,
                                     )
                                 });
+                            drop(freeze_recorder);
                             let relay_outcome = launch_relay_guard
                                 .as_ref()
                                 .map(workspace_relay::WorkspaceRelayGuard::outcome)
@@ -1292,6 +1309,7 @@ mod tests {
             container_store_backend: None,
             guest_init: None,
             preserve_debug: false,
+            freeze_record: false,
             workspace_disk: None,
             workspace_relay: None,
             workspace_size: None,

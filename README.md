@@ -536,7 +536,9 @@ live in the topic docs:
   virtio-balloon, zram swap, and launch config keys.
 - [Diagnostics](docs/diagnostics.md) — log levels, fd-pressure reports,
   profiling, terminal tracing, the PTY benchmark, guest freeze triage
-  (`cang doctor <task-id-or-handle-selector>`), and troubleshooting.
+  (`cang doctor <task-id-or-handle-selector>`, or `--freeze-record` to keep a
+  synced per-second log on disk when the whole target machine freezes), and
+  troubleshooting.
 - [Internals](docs/internals.md) — libkrun and host-tool lookup, the prepared
   root, and the guest entry contract.
 

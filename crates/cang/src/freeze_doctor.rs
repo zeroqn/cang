@@ -164,6 +164,21 @@ fn run_triage(task_selector: &str, timeout_secs: u64) -> anyhow::Result<()> {
         }
     };
 
+    let record_log = record.task_dir.join("freeze-record.log");
+    if record_log.exists() {
+        println!("\n== freeze-record.log tail ==");
+        match tail_of_file(&record_log, 32 * 1024) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                let start = lines.len().saturating_sub(20);
+                for line in &lines[start..] {
+                    println!("{line}");
+                }
+            }
+            Err(err) => println!("could not read '{}': {err}", record_log.display()),
+        }
+    }
+
     println!("\n== host process thread states ==");
     let worker_threads = read_threads(proc_root, record.process.pid);
     if worker_threads.is_empty() {

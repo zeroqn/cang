@@ -291,6 +291,12 @@ pub(crate) struct Cli {
     preserve_debug: bool,
 
     #[arg(
+        long = "freeze-record",
+        help = "Write and fsync host memory/PSI/vmstat, worker RSS/swap and kernel alert samples every second to <task_dir>/freeze-record.log for post-reboot diagnosis of a host-wide freeze"
+    )]
+    freeze_record: bool,
+
+    #[arg(
         long = "mem",
         value_name = "GiB",
         value_parser = parse_mem_gib_arg,
@@ -1109,6 +1115,7 @@ impl Cli {
             container_store_backend: self.container_store_backend,
             guest_init: self.guest_init,
             preserve_debug: self.preserve_debug,
+            freeze_record: self.freeze_record,
             workspace_disk: self.workspace_disk.or(self.workspace_disk_path),
             workspace_relay: if self.no_workspace_relay {
                 Some(false)
@@ -1183,6 +1190,7 @@ pub(crate) struct RuntimeOptions {
     pub(crate) container_store_backend: Option<ContainerStoreBackend>,
     pub(crate) guest_init: Option<PathBuf>,
     pub(crate) preserve_debug: bool,
+    pub(crate) freeze_record: bool,
     pub(crate) workspace_disk: Option<PathBuf>,
     /// `--workspace-relay` (`Some(true)`), `--no-workspace-relay`
     /// (`Some(false)`), or cang's default (`None`): mount the launch directory on
@@ -1785,6 +1793,7 @@ mod tests {
             Some("./cang-guest-init".as_ref())
         );
         assert!(options.preserve_debug);
+        assert!(!options.freeze_record);
         assert!(options.root);
         assert!(!options.daemon);
         assert_eq!(options.seccomp, None);
@@ -3630,4 +3639,18 @@ fn balloon_flag_has_no_environment_alias() {
         arg.get_env().is_none(),
         "no environment alias may activate automatic balloon inflation"
     );
+}
+
+#[cfg(test)]
+mod freeze_record_cli_tests {
+    use super::*;
+
+    #[test]
+    fn freeze_record_flag_parses_into_runtime_options() {
+        let cli = Cli::try_parse_from(["cang", "--freeze-record", "--preserve-debug"])
+            .expect("freeze-record flag parses");
+        let options = cli.try_into_runtime_options().expect("valid options");
+        assert!(options.freeze_record);
+        assert!(options.preserve_debug);
+    }
 }
