@@ -54,6 +54,23 @@ pub(in crate::runtime::session) fn guest_env_pair_from_value(
         })
         .map(|_| (WATCH_ENV.to_owned(), "1".to_owned()))
 }
+pub(in crate::runtime::session) fn recover_guest_env_pair_from_process_env()
+-> Option<(String, String)> {
+    recover_guest_env_pair_from_value(std::env::var(RECOVER_ENV).ok().as_deref())
+}
+
+pub(in crate::runtime::session) fn recover_guest_env_pair_from_value(
+    value: Option<&str>,
+) -> Option<(String, String)> {
+    value
+        .filter(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .map(|_| (RECOVER_ENV.to_owned(), "1".to_owned()))
+}
 
 /// Where the pump reports its state, inside the task directory.
 pub(crate) const PUMP_STATE_FILE: &str = "relay-pump.state";
@@ -75,6 +92,7 @@ pub(crate) const PUMP_DEBUG_ENV: &str = "CANG_RELAY_PUMP_DEBUG";
 /// the relay it spawns, and the relay's `--watch` flag reads it. That keeps the
 /// OFF and ON arms of the measurement the same image and the same binary.
 pub(in crate::runtime::session) const WATCH_ENV: &str = "CANG_WORKSPACE_RELAY_WATCH";
+pub(in crate::runtime::session) const RECOVER_ENV: &str = "CANG_WORKSPACE_RELAY_RECOVER";
 
 /// The `fusermount3 -o` options for the workspace mount. No
 /// `default_permissions` (the kernel would check mode bits against the host
@@ -88,9 +106,10 @@ const DEVICE_SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_POLL: Duration = Duration::from_millis(20);
 /// How often the watcher re-checks a pump that has already reported its mount.
 ///
-/// The pump answers `EIO` while it lives, so its *death* is the only thing that
-/// changes the mount's meaning, and that is one `waitid` per poll: a workspace
-/// server runs for hours and this must stay invisible.
+/// While it lives the pump answers `EIO` and, with recovery enabled, remounts
+/// the guest's restarted relay on its own, so its *death* is the only thing that
+/// leaves the mount dead - one `waitid` per poll: a workspace server runs for
+/// hours and this must stay invisible.
 const LIVENESS_POLL: Duration = Duration::from_millis(500);
 /// How long the pump gets to unmount itself after `SIGTERM`.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1135,6 +1154,17 @@ exit 1"#,
     /// The pump's own progress lines are diagnostics: the switch reaches the
     /// pump only when cang's log level asks for debug, so a plain launch's
     /// output carries none of its lines.
+
+    #[test]
+    fn the_recover_knob_is_only_forwarded_for_a_truthy_value() {
+        assert_eq!(
+            recover_guest_env_pair_from_value(Some("1")),
+            Some((RECOVER_ENV.to_owned(), "1".to_owned()))
+        );
+        assert_eq!(recover_guest_env_pair_from_value(Some("0")), None);
+        assert_eq!(recover_guest_env_pair_from_value(None), None);
+    }
+
     #[test]
     fn the_pump_progress_lines_follow_cang_log_level() {
         let program = OsString::from("/libexec/cang-helpers/relay-pump");

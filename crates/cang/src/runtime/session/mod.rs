@@ -818,6 +818,11 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                                 {
                                     env.push(pair);
                                 }
+                                if let Some(pair) =
+                                    workspace_relay::recover_guest_env_pair_from_process_env()
+                                {
+                                    env.push(pair);
+                                }
                                 if let Some(pair) = scx::guest_env_pair(plan.scx_enabled) {
                                     env.push(pair);
                                 }
