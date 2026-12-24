@@ -625,7 +625,7 @@ impl LibkrunApi for LinkedLibkrunApi {
         num_queues: u16,
         queue_sizes: &[u16],
     ) -> Result<Handle> {
-        let device = VhostUserDevice::new(
+        let mut device = VhostUserDevice::new(
             device_type,
             &socket.to_string_lossy(),
             name,
@@ -633,6 +633,12 @@ impl LibkrunApi for LinkedLibkrunApi {
             queue_sizes,
         )
         .map_err(|err| anyhow!("krun vhost-user device: {err:?}"))?;
+        // cang uses `vhost_user_device_new` only for the workspace relay's
+        // virtio-console device (device_type 3). Allow its frontend to redial
+        // the pump socket after a pump restart or dropped serve connection.
+        if device_type == 3 {
+            device.set_reconnect(true);
+        }
         Ok(self.push(Slot::VhostUserDevice(device)))
     }
 

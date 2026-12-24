@@ -386,27 +386,45 @@ What it promises, and what it does not:
   hanging. A guest `PORT_OPEN` close wakes the pump straight into `-EIO`, and it
   names the transition only in its debug output (`--log-level debug`, or
   `CANG_RELAY_PUMP_DEBUG=1`; `docs/diagnostics.md`);
-- `CANG_WORKSPACE_RELAY_RECOVER=1` opts in to recovering the mount when the
-  guest's `cang-guest-relay` process restarts (for example after a guest relay
-  crash or `kill`). `cang-guest-init` starts the guest relay under a detached
-  supervisor (`internal relay-supervise`) that respawns it after exit. The pump
-  answers `-EIO` while the relay is down, and once the new relay has reopened its
-  console port the pump unmounts the retired `/dev/fuse` mount and mounts a fresh
-  one on the same mountpoint, so the new server gets its own real `FUSE_INIT` and
-  its own inode and open-handle tables (no stale nodeid reuse). A host shell or
-  process pinned to the retired mount (an open descriptor or current working
-  directory inside it) gets `EIO` on that old superblock; leave with `cd` to an
-  absolute path outside and come back to reach the fresh mount. Recovery does not
-  apply when the pump itself is `SIGKILL`ed or OOM-killed, nor when the VM or the
-  vhost-user frontend socket goes away;
+- `CANG_WORKSPACE_RELAY_RECOVER=1` opts in to recovering the host view when
+  the guest's relay, the pump process or the pump's vhost-user connection
+  fails. Three pieces cooperate while the guest VM keeps running:
+
+  * `cang-guest-init` runs `cang-guest-relay` under a detached supervisor
+    (`internal relay-supervise`, own session) that respawns a dead relay;
+  * `cang` runs a bounded pump supervisor that respawns an exited or
+    `SIGKILL`ed `relay-pump` process (at most 5 restarts per 60 s; when the
+    budget is exhausted the mount is reported lost and the guest VM still
+    keeps running);
+  * the libkrun vhost-user console frontend reconnects to the relay
+    socket when its connection closes (for example on
+    `serve loop ended (the frontend hung up)`), re-sends owner, memory
+    table, features and vrings and resumes ring indices from guest
+    `used.idx`; each pump socket epoch serves at most one FUSE session
+    and, once the guest relay reopens its port (the pump nudges a stuck
+    port with `PORT_OPEN 0` when needed), mounts a fresh `/dev/fuse`
+    connection on the same mountpoint. That gives each epoch its own
+    `FUSE_INIT` and its own inode and open-handle tables (no stale
+    nodeid reuse).
+
+  While an epoch is being rebuilt, old or unmounted requests fail
+  `-EIO` / `ENOTCONN` rather than hanging forever. Host open file
+  descriptors and shells whose working directory is on the retired
+  mount do not move to the new mount: re-open files by path, and `cd`
+  to an absolute path outside and back. Requests in flight at the moment
+  of a `SIGKILL` are not replayed. Recovery covers a dead guest relay, a
+  dead pump process and a closed vhost-user connection; it does not
+  recover a crashed guest VM, a dead `cang` CLI or a pump supervisor
+  restart budget already exhausted.
 - the two sides of the mount are independent. The guest's `/workspace` is its own
   btrfs mount inside the VM; the host's directory is a FUSE mount the pump serves
   in a host process. A pump that is killed outright (a `kill -9`, the OOM killer)
   is the one state with no graceful answer: the mount stays with its connection
   gone, so every access answers `Transport endpoint is not connected` and cang
-  says so on one line when it happens. Once the pump process itself is gone the
-  mount cannot be revived for that launch, so the way back is
-  `fusermount3 -u -z <dir>` and a new launch. The
+  says so on one line when it happens. Without `CANG_WORKSPACE_RELAY_RECOVER=1`
+  a dead pump cannot be revived for that launch, so the way back is
+  `fusermount3 -u -z <dir>` and a new launch (with recovery enabled a fresh
+  pump replaces it as described above). The
   tree itself is on the image (or on the host), never only in the view.
 
 The mount does not arbitrate a concurrent host write and guest write to one
