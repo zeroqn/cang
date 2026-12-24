@@ -187,6 +187,7 @@ impl LaunchConfig {
             managed_session: spec.managed_session,
             workspace_relay: spec.workspace_relay,
             balloon: spec.balloon,
+            console_backpressure: spec.console_backpressure,
             seccomp: Default::default(),
             landlock: Default::default(),
         })

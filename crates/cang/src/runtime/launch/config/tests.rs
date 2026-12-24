@@ -79,6 +79,7 @@ fn launch_config_defaults_to_guest_init_enter_fish_shell() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -169,6 +170,7 @@ fn launch_config_uses_explicit_guest_command() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -247,6 +249,7 @@ fn launch_config_round_trips_through_hex_line_format() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -329,6 +332,7 @@ fn launch_config_round_trips_pulse_bridge_and_exports_guest_port() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -378,6 +382,7 @@ fn launch_config_round_trips_managed_session_contract() {
         disks: Vec::new(),
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
         extra_env: Vec::new(),
         host_nix_overlay: None,
         pulse_bridge: None,
@@ -460,6 +465,7 @@ fn managed_session_extra_env_terminal_vars_are_guest_visible() {
         disks: Vec::new(),
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
         extra_env: vec![
             ("TERM".to_owned(), "xterm-kitty".to_owned()),
             ("COLORTERM".to_owned(), "truecolor".to_owned()),
@@ -545,6 +551,7 @@ fn non_managed_launch_does_not_allow_terminal_identity_from_image_env() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -594,6 +601,7 @@ fn launch_config_round_trips_seccomp_modes() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
     config.seccomp = SeccompMode::Audit(AuditMode::Full {
@@ -658,6 +666,7 @@ fn launch_config_round_trips_landlock_modes() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -714,6 +723,7 @@ fn launch_config_legacy_missing_landlock_mode_defaults_to_relax() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build")
     .serialize();
@@ -771,6 +781,7 @@ fn launch_config_legacy_missing_perf_defaults_to_false() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build")
     .serialize()
@@ -823,6 +834,7 @@ fn launch_config_rejects_legacy_enforce_landlock_mode() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build")
     .serialize();
@@ -873,6 +885,7 @@ fn launch_config_refuses_to_serialize_unresolved_default_gap_audit() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
     config.seccomp = SeccompMode::Audit(AuditMode::DefaultGap {
@@ -928,6 +941,7 @@ fn launch_config_rejects_inconsistent_seccomp_fields() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -1019,6 +1033,7 @@ fn launch_config_round_trips_volume_source_kind_and_access_mode() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -1085,6 +1100,7 @@ fn launch_config_carries_host_nix_overlay_and_adds_reserved_nix_mount() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("host nix overlay config should build");
 
@@ -1153,6 +1169,7 @@ fn launch_config_rejects_user_mount_that_collides_with_host_nix_overlay() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect_err("duplicate /nix mount should fail");
 
@@ -1211,6 +1228,7 @@ fn launch_config_rejects_noncanonical_reserved_target_aliases() {
             managed_session: None,
             workspace_relay: None,
             balloon: BalloonMode::Off,
+            console_backpressure: false,
         })
         .expect_err("target aliases should fail before prepared-root normalization");
 
@@ -1262,6 +1280,7 @@ fn launch_config_carries_publish_specs_from_launch_spec() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -1410,6 +1429,7 @@ fn launch_config_rejects_config_codex_mounts() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect_err("config codex source should be rejected");
 
@@ -1461,6 +1481,7 @@ fn launch_config_requires_guest_init_override_to_be_read_only() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect_err("guest-init override bind must be read-only");
 
@@ -1626,6 +1647,7 @@ fn libkrun_envp_stays_tiny_while_guest_config_env_is_allowlisted() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -1741,6 +1763,7 @@ fn launch_config_emits_allocator_selector() {
             managed_session: None,
             workspace_relay: None,
             balloon: BalloonMode::Off,
+            console_backpressure: false,
         })
         .expect("launch config should build");
 
@@ -1799,6 +1822,7 @@ fn guest_debug_env_follows_effective_log_level() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
     assert!(!config.guest_config_env_contains("CANG_GUEST_DEBUG", "1"));
@@ -1840,6 +1864,7 @@ fn guest_debug_env_follows_effective_log_level() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
     assert!(config.guest_config_env_contains("CANG_GUEST_DEBUG", "1"));
@@ -1885,6 +1910,7 @@ fn profile_env_does_not_raise_guest_debug_level() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -1932,6 +1958,7 @@ fn passt_mode_sets_guest_passt_dns_gate() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -1986,6 +2013,7 @@ fn writes_cang_config_json_under_task_rootfs() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -2051,6 +2079,7 @@ fn malformed_image_env_is_rejected() {
             managed_session: None,
             workspace_relay: None,
             balloon: BalloonMode::Off,
+            console_backpressure: false,
         })
         .expect_err("malformed image env should fail");
         assert!(err.to_string().contains("cang image env entry"));
@@ -2100,6 +2129,7 @@ fn image_cmd_is_used_before_default_shell_when_guest_command_is_empty() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("launch config should build");
 
@@ -2148,6 +2178,7 @@ fn launch_config_writes_balloon_only_for_auto_and_defaults_missing_to_off() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("off config builds");
     assert_eq!(off.balloon, BalloonMode::Off);
@@ -2196,6 +2227,7 @@ fn launch_config_writes_balloon_only_for_auto_and_defaults_missing_to_off() {
         managed_session: None,
         workspace_relay: None,
         balloon: BalloonMode::Auto,
+        console_backpressure: false,
     })
     .expect("auto config builds");
     assert_eq!(auto.balloon, BalloonMode::Auto);
@@ -2209,4 +2241,78 @@ fn launch_config_writes_balloon_only_for_auto_and_defaults_missing_to_off() {
     replace_field_value(&mut bad, "balloon", "on");
     let err = LaunchConfig::parse(&bad).expect_err("invalid balloon mode rejected");
     assert!(format!("{err:#}").contains("balloon"));
+}
+
+#[test]
+fn launch_config_writes_console_backpressure_only_when_on_and_defaults_missing_to_off() {
+    let image_process_config = OciProcessConfig::default();
+    let mounts = test_mounts();
+    let spec = |console_backpressure: bool| LaunchSpec {
+        task_rootfs: Path::new("/state/task/rootfs"),
+        hostname: "cang-workspace",
+        mounts: &mounts,
+        guest_init_override: None,
+        guest_init_exec: "/nix/store/hash-cang/bin/cang-guest-init",
+        guest_command: &[],
+        image_process_config: &image_process_config,
+        mem_gib: Some(2),
+        log_level: LogLevel::Off,
+        network_mode: NetworkMode::Tsi,
+        pulse: None,
+        gpu_mode: GpuMode::Off,
+        gpu_shm_bytes: None,
+        zero_copy_shm: false,
+        zero_message_open: None,
+        no_flush: None,
+        cache_symlinks: None,
+        negative_entry_millis: None,
+        wayland: false,
+        new_perms: GuestPermissions::default(),
+        publish: &[],
+        profile: false,
+        root: false,
+        allocator: AllocatorMode::Mimalloc,
+        host_uid: 1000,
+        host_gid: 1001,
+        vcpus: 2,
+        disks: Vec::new(),
+        extra_env: Vec::new(),
+        host_nix_overlay: None,
+        pulse_bridge: None,
+        waypipe: None,
+        exec: None,
+        managed_session: None,
+        workspace_relay: None,
+        balloon: BalloonMode::Off,
+        console_backpressure,
+    };
+
+    let off = LaunchConfig::build_for_task(spec(false)).expect("off config builds");
+    assert!(!off.console_backpressure);
+    let text = off.serialize();
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("console_backpressure=")),
+        "off must be omitted"
+    );
+    assert!(
+        !LaunchConfig::parse(&text)
+            .expect("off parses")
+            .console_backpressure
+    );
+
+    let on = LaunchConfig::build_for_task(spec(true)).expect("on config builds");
+    assert!(on.console_backpressure);
+    let text = on.serialize();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("console_backpressure=")),
+        "on must be serialized"
+    );
+    assert!(
+        LaunchConfig::parse(&text)
+            .expect("on parses")
+            .console_backpressure
+    );
 }

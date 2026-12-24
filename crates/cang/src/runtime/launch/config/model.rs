@@ -492,6 +492,7 @@ pub(crate) struct LaunchSpec<'a> {
     pub(crate) managed_session: Option<ManagedSessionConfig>,
     pub(crate) workspace_relay: Option<WorkspaceRelayConfig>,
     pub(crate) balloon: BalloonMode,
+    pub(crate) console_backpressure: bool,
 }
 
 /// Serialized helper/libkrun execution contract.
@@ -587,6 +588,7 @@ pub(crate) struct LaunchConfig {
     pub(crate) managed_session: Option<ManagedSessionConfig>,
     pub(crate) workspace_relay: Option<WorkspaceRelayConfig>,
     pub(crate) balloon: BalloonMode,
+    pub(crate) console_backpressure: bool,
     pub(crate) seccomp: SeccompMode,
     pub(crate) landlock: LandlockMode,
 }

@@ -907,6 +907,7 @@ mod tests {
             },
             landlock: crate::runtime::landlock::LandlockMode::All,
             balloon: crate::runtime::session::balloon::BalloonMode::Off,
+            console_backpressure: false,
         };
 
         assert_eq!(

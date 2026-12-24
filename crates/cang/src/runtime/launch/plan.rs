@@ -68,6 +68,9 @@ pub(crate) struct LaunchPlan {
     /// Whether this launch asks the guest for a sched_ext scheduler (`--scx`).
     /// The guest starts one by default; only `--scx=off` changes its environment.
     pub(crate) scx_enabled: bool,
+    /// `--console-backpressure`: experimental bounded virtio-console TX
+    /// backpressure (default off).
+    pub(crate) console_backpressure: bool,
     /// `--balloon`: automatic balloon inflation for this launch (default auto, off opt-out).
     pub(crate) balloon: BalloonMode,
     /// `--registry`: what this launch may do about the service registry.
@@ -205,6 +208,7 @@ impl LaunchPlan {
             negative_entry_millis: options.negative_entry_millis,
             wayland: options.wayland,
             scx_enabled: options.scx_enabled,
+            console_backpressure: options.console_backpressure,
             balloon: options.balloon,
             registry: crate::runtime::registry::RegistryMode::parse(options.registry.as_deref())?,
             waypipe,
@@ -611,6 +615,7 @@ mod tests {
             negative_entry_millis: None,
             wayland: false,
             scx_enabled: true,
+            console_backpressure: false,
             balloon: BalloonMode::Off,
             registry: None,
             workspace: None,

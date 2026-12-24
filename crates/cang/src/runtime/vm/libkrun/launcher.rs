@@ -39,6 +39,11 @@ pub(in crate::runtime::vm::libkrun) const PROFILE_KERNEL_CMDLINE_APPEND: &str =
 /// wants its old behaviour back can still call `madvise(MADV_NOHUGEPAGE)`.
 pub(in crate::runtime::vm::libkrun) const GUEST_KERNEL_CMDLINE_APPEND: &str =
     "transparent_hugepage=always";
+/// Experimental bounded virtio-console TX backpressure, read by the patched
+/// guest kernel's `virtio_console` module parameter. Appended only when
+/// `--console-backpressure=on` requested it.
+pub(in crate::runtime::vm::libkrun) const CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND: &str =
+    "virtio_console.console_backpressure=on";
 /// `KRUN_TSI_FLAGS_HIJACK_INET`: the guest's TCP/UDP traffic is hijacked to the
 /// host when no virtio-net device is configured.
 const CANG_TSI_FLAG_HIJACK_INET: u32 = 1;
@@ -499,6 +504,19 @@ impl<A: LibkrunApi> DirectLibkrunLauncher<A> {
                 .payload_append_cmdline(payload, GUEST_KERNEL_CMDLINE_APPEND),
         )?;
         tracing::debug!(payload, "krun_payload_append_cmdline: complete");
+        if config.console_backpressure {
+            tracing::debug!(
+                payload,
+                fragment = CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND,
+                "krun_payload_append_cmdline: begin"
+            );
+            setup(
+                "krun_payload_append_cmdline",
+                self.api
+                    .payload_append_cmdline(payload, CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND),
+            )?;
+            tracing::debug!(payload, "krun_payload_append_cmdline: complete");
+        }
         self.configure_init_config(overlay, payload, config, host_nofile_hard_limit)?;
 
         tracing::debug!(

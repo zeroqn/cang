@@ -391,6 +391,7 @@ fn maintenance_launch_config(
         seccomp: Default::default(),
         landlock: crate::runtime::landlock::LandlockMode::Off,
         balloon: crate::runtime::session::balloon::BalloonMode::Off,
+        console_backpressure: false,
     })
 }
 

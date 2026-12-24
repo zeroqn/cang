@@ -861,6 +861,7 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             managed_session: Some(managed_session.clone()),
                             workspace_relay: workspace_relay.clone(),
                             balloon: plan.balloon,
+                            console_backpressure: plan.console_backpressure,
                         })
                     }) {
                         Ok(mut config) => {
@@ -1330,6 +1331,7 @@ mod tests {
             zero_message_open: None,
             no_flush: None,
             scx_enabled: true,
+            console_backpressure: false,
             balloon: crate::runtime::launch::config::BalloonMode::Off,
             cache_symlinks: None,
             negative_entry_millis: None,

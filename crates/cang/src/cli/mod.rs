@@ -369,6 +369,15 @@ pub(crate) struct Cli {
     balloon: Option<BalloonMode>,
 
     #[arg(
+        long = "console-backpressure",
+        value_name = "MODE",
+        value_parser = parse_console_backpressure_arg,
+        help = "Experimental bounded virtio-console TX backpressure (on or off, default off)",
+        long_help = "Experimental bounded virtio-console TX backpressure. Allowed values are on and off; omission means off. With off, the guest kernel keeps its synchronous put_chars wait. With on, cang appends virtio_console.console_backpressure=on to the guest kernel command line when the matching firmware is used: TTY output returns -EAGAIN on a full TX ring and stays in the bounded HVC outbuf, while kernel-console output drops and counts bytes. Only a new launch accepts this flag; attach and exec reject it. There is no environment alias."
+    )]
+    console_backpressure: Option<bool>,
+
+    #[arg(
         long,
         value_name = "WORKSPACE",
         value_parser = parse_workspace_arg,
@@ -903,6 +912,11 @@ impl Cli {
                     "--balloon is only valid for a new launch, not subcommand `{command:?}`"
                 ));
             }
+            if self.console_backpressure.is_some() {
+                return Err(anyhow::anyhow!(
+                    "--console-backpressure is only valid for a new launch, not subcommand `{command:?}`"
+                ));
+            }
             Ok(match command {
                 CliCommand::Disk { command } => {
                     command.validate()?;
@@ -1149,6 +1163,7 @@ impl Cli {
             negative_entry_millis: virtiofs_negative_entry(&self.virtiofs),
             wayland: self.wayland,
             scx_enabled: self.scx.unwrap_or(true),
+            console_backpressure: self.console_backpressure.unwrap_or(false),
             balloon: self.balloon.unwrap_or(BalloonMode::Auto),
             workspace: self.workspace,
             waypipe: self.waypipe,
@@ -1219,6 +1234,9 @@ pub(crate) struct RuntimeOptions {
     pub(crate) wayland: bool,
     /// `--scx`: whether the guest is asked for a sched_ext scheduler.
     pub(crate) scx_enabled: bool,
+    /// `--console-backpressure`: experimental bounded virtio-console TX
+    /// backpressure (default off).
+    pub(crate) console_backpressure: bool,
     /// `--balloon`: automatic balloon inflation for this launch (default auto, --balloon=off opt-out).
     pub(crate) balloon: BalloonMode,
     pub(crate) workspace: Option<PathBuf>,
@@ -1361,6 +1379,16 @@ fn parse_scx_arg(value: &str) -> Result<bool, String> {
         "on" | "1" | "true" | "yes" => Ok(true),
         "off" | "0" | "false" | "no" => Ok(false),
         other => Err(format!("scx mode '{other}' is invalid; use on or off")),
+    }
+}
+
+fn parse_console_backpressure_arg(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        other => Err(format!(
+            "console-backpressure mode '{other}' is invalid; use on or off"
+        )),
     }
 }
 
@@ -1739,6 +1767,73 @@ mod tests {
         let options = cli.try_into_runtime_options().expect("valid options");
         assert_eq!(options.gpu_mode, crate::runtime::vm::gpu::GpuMode::Drm);
         assert_eq!(options.gpu_shm_bytes, Some(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn parses_console_backpressure_mode_and_defaults_off() {
+        use crate::cli::parse_console_backpressure_arg;
+
+        assert!(parse_console_backpressure_arg("on").unwrap());
+        assert!(parse_console_backpressure_arg(" ON ").unwrap());
+        assert!(!parse_console_backpressure_arg("off").unwrap());
+        assert!(!parse_console_backpressure_arg("0").unwrap());
+        assert!(parse_console_backpressure_arg("maybe").is_err());
+        assert!(parse_console_backpressure_arg("").is_err());
+
+        let default = Cli::try_parse_from(["cang"]).expect("a bare launch parses");
+        assert!(
+            !default
+                .try_into_runtime_options()
+                .expect("valid options")
+                .console_backpressure,
+            "the experiment is off unless the caller says on"
+        );
+        let on = Cli::try_parse_from(["cang", "--console-backpressure=on", "--", "true"])
+            .expect("on parses");
+        assert!(
+            on.try_into_runtime_options()
+                .expect("valid options")
+                .console_backpressure
+        );
+        let off = Cli::try_parse_from(["cang", "--console-backpressure=off", "--", "true"])
+            .expect("off parses");
+        assert!(
+            !off.try_into_runtime_options()
+                .expect("valid options")
+                .console_backpressure
+        );
+        for bad in ["maybe", ""] {
+            assert!(
+                Cli::try_parse_from([
+                    "cang",
+                    &format!("--console-backpressure={bad}"),
+                    "--",
+                    "true"
+                ])
+                .is_err(),
+                "console-backpressure mode {bad:?} must be rejected"
+            );
+        }
+        let pre = Cli::try_parse_from(["cang", "--console-backpressure=on", "attach", "task-a"])
+            .expect("global parse succeeds");
+        assert!(
+            pre.try_into_action().is_err(),
+            "attach cannot select the experiment"
+        );
+    }
+
+    #[test]
+    fn console_backpressure_flag_has_no_environment_alias() {
+        use clap::CommandFactory;
+        let command = Cli::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("console-backpressure"))
+            .expect("console-backpressure flag exists");
+        assert!(
+            arg.get_env().is_none(),
+            "no environment alias may enable the experimental policy"
+        );
     }
 
     #[test]

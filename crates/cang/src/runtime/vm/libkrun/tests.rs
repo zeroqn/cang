@@ -8,8 +8,9 @@ use crate::runtime::seccomp::{AuditMode, SeccompMode};
 use crate::runtime::vm::gpu::GpuMode;
 use crate::runtime::vm::libkrun::DirectLibkrunLauncher;
 use crate::runtime::vm::libkrun::launcher::{
-    GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND, PROFILE_KERNEL_CMDLINE_APPEND,
-    guest_nofile_rlimit_entry, root_bind_targets, with_audit_start_marker_hook_for_test,
+    CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND, GPU_SHM_SIZE_BYTES, GUEST_KERNEL_CMDLINE_APPEND,
+    PROFILE_KERNEL_CMDLINE_APPEND, guest_nofile_rlimit_entry, root_bind_targets,
+    with_audit_start_marker_hook_for_test,
 };
 use anyhow::{Result, anyhow, bail};
 use cang_libkrun::{CANG_LIBKRUN_COMPAT_NET_FEATURES, LibkrunApi};
@@ -620,6 +621,7 @@ fn config() -> LaunchConfig {
         managed_session: None,
         workspace_relay: None,
         balloon: crate::runtime::session::balloon::BalloonMode::Off,
+        console_backpressure: false,
     })
     .expect("config should build")
 }
@@ -1554,6 +1556,46 @@ fn every_launch_asks_the_guest_kernel_for_always_transparent_hugepages() {
         .expect("the init config should be applied");
     assert!(payload_index < append_index);
     assert!(append_index < apply_index);
+}
+
+#[test]
+fn console_backpressure_flag_appends_the_kernel_parameter() {
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut backpressure = config();
+    backpressure.console_backpressure = true;
+    DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
+        .start_enter(&backpressure)
+        .expect("launch should succeed");
+
+    let calls = calls.borrow();
+    let fragments: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::PayloadAppendCmdline(PAYLOAD, fragment) => Some(fragment.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        fragments,
+        vec![
+            GUEST_KERNEL_CMDLINE_APPEND,
+            CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND
+        ],
+        "the experiment flag must append its kernel parameter after the THP fragment"
+    );
+    assert_eq!(
+        CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND,
+        "virtio_console.console_backpressure=on"
+    );
+    let last_append = calls
+        .iter()
+        .rposition(|call| matches!(call, Call::PayloadAppendCmdline(..)))
+        .expect("both fragments are appended");
+    let apply_index = calls
+        .iter()
+        .position(|call| matches!(call, Call::InitConfigApplyIn(..)))
+        .expect("the init config should be applied");
+    assert!(last_append < apply_index);
 }
 
 #[test]

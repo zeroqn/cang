@@ -1023,6 +1023,7 @@ mod tests {
             seccomp: SeccompMode::Off,
             landlock: LandlockMode::Relax,
             balloon: crate::runtime::session::balloon::BalloonMode::Off,
+            console_backpressure: false,
         }
     }
 

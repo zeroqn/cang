@@ -6,6 +6,12 @@ backpressure policy in
 
 ## Policy under test
 
+The policy is opt-in in the guest kernel. The default (`console_backpressure`
+module parameter false) keeps the original synchronous wait. Passing
+`virtio_console.console_backpressure=on` on the guest kernel command line
+enables it; `--console-backpressure=on` makes cang append that fragment on a
+new launch.
+
 - `__send_to_port()` no longer waits for host completion while holding
   `outvq_lock` with local interrupts disabled.
 - `put_chars()` (TTY path) returns `-EAGAIN` when the 32-slot output ring is

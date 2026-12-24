@@ -279,6 +279,9 @@ impl LaunchConfig {
         if self.balloon == BalloonMode::Auto {
             push_field(&mut out, "balloon", self.balloon.as_config_value());
         }
+        if self.console_backpressure {
+            push_field(&mut out, "console_backpressure", "1");
+        }
         push_field(&mut out, "seccomp.mode", self.seccomp.as_config_value());
         push_field(&mut out, "landlock.mode", self.landlock.as_config_value());
         if let Some(path) = self.seccomp.audit_trace_path() {
@@ -452,6 +455,7 @@ impl LaunchConfig {
                     | "managed_session.cleanup_task_rootfs_on_exit"
                     | "managed_session.guest_kernel_console_log"
                     | "balloon"
+                    | "console_backpressure"
                     | "seccomp.mode"
                     | "landlock.mode"
                     | "seccomp.audit_trace_path"
@@ -512,6 +516,8 @@ impl LaunchConfig {
                 .map_err(|err| anyhow!("cang launch config balloon is invalid: {err}"))?,
             None => BalloonMode::Off,
         };
+        let console_backpressure =
+            fields.get("console_backpressure").map(String::as_str) == Some("1");
         let new_perms = fields
             .get("permissions")
             .map_or(
@@ -588,6 +594,7 @@ impl LaunchConfig {
             managed_session,
             workspace_relay,
             balloon,
+            console_backpressure,
             seccomp,
             landlock,
         })
