@@ -182,14 +182,10 @@ pub(crate) fn run_task_control_command(command: TaskControlCommand) -> Result<St
     task_control::run_task_control_command(command, state_layout.app_dir())
 }
 
-pub(crate) fn run_exec_command(
-    task_id: String,
-    command: Vec<String>,
-    waypipe: Option<Option<PathBuf>>,
-) -> Result<ExitCode> {
+pub(crate) fn app_dir_for_current_workspace() -> Result<PathBuf> {
     let cwd = env::current_dir()?
         .canonicalize()
-        .context("failed to canonicalize current directory for cang exec command")?;
+        .context("failed to canonicalize current directory for workspace state lookup")?;
     let xdg_state_home = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
     let xdg_config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let home_dir = env::var_os("HOME").map(PathBuf::from);
@@ -201,8 +197,17 @@ pub(crate) fn run_exec_command(
         home_dir.as_deref(),
         config.state_location_override(),
     )?;
+    Ok(state_layout.app_dir().to_path_buf())
+}
+
+pub(crate) fn run_exec_command(
+    task_id: String,
+    command: Vec<String>,
+    waypipe: Option<Option<PathBuf>>,
+) -> Result<ExitCode> {
+    let app_dir = app_dir_for_current_workspace()?;
     exec::exec_in_task_with_procfs(
-        state_layout.app_dir(),
+        &app_dir,
         &task_id,
         command,
         waypipe.as_ref().map(|target| target.as_deref()),

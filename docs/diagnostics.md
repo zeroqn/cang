@@ -25,7 +25,61 @@ a launch prints none of them unless the level is `debug` or `trace`. cang sets
 `CANG_RELAY_PUMP_DEBUG=1` on the pump for those levels, and the pump also reads
 that variable from its inherited environment, so
 `CANG_RELAY_PUMP_DEBUG=1 cang ...` shows the relay's lines alone without turning
-on everything cang logs.
+on everything cang logs. The stall lines below are the exception: they are
+fault reports, so they always print on stderr even at the default log level.
+
+### Workspace relay stall and port-open lines
+
+These lines exist for a freeze where the host FUSE mount or the guest PTY stops
+answering. Neither side's report takes a lock that the serving thread holds
+while it blocks, so a wedged pump or relay still prints.
+
+Host pump (`relay-pump`, on the launch's stderr):
+
+- `relay-pump: PORT-OPEN-WAIT` — the guest has not opened the relay console
+  port within 5 s of pump start (before the mount exists). Repeats every 15 s.
+  `steps` counts device event passes, `d_steps` and `d_ctrl_tx_done` count
+  progress since the first report (`window_ms`), and `ctrl_pending` is the
+  host's unsent control-message backlog. If `steps` and `ctrl_tx_done` stop
+  moving, the `relay-vhu-console` device thread is wedged or gone (also check
+  `device_dead`).
+- `relay-pump: STALL stage=... op=... unique=...` — the pump has spent 5 s in
+  one non-idle stage, repeating every 15 s per stage:
+  - `write-guest`: pump cannot write the request to the console transport.
+  - `read-reply`: pump is waiting for the guest's reply. Pair it with
+    `relay: STALL` from the guest to see what the serve thread is doing.
+  - `write-fuse`: pump is writing a reply (or a `-EIO`) to `/dev/fuse`. The
+    host kernel's mount side is blocked, not the guest's server.
+  - `read-fuse` / `idle-message`: reading from `/dev/fuse` or reading a
+    guest-initiated message on the idle transport.
+
+Guest relay (`cang-guest-relay`, on stderr — which is the guest console, so it
+reaches the host's console/`helper.stderr.log` capture and bypasses the piped
+relay stdout):
+
+- `relay: calling open(2) on /dev/vport...` without a later
+  `relay: console port '...' is ...` — `open(2)` itself has not returned.
+  The kernel's `port_fops_open` sends `PORT_OPEN` and busy-spins on the
+  control virtqueue waiting for the device backend.
+- `relay: STALL stage=handle|write op=... unique=...` — one FUSE frame has been
+  in `handle` (`PassthroughFs`/btrfs) or `write` (port write) for 5 s. The
+  window fields span `base` to this sample over `window_ms`:
+  - Memory pressure: large `d_pgscan_direct` and `d_pswpout` and a high
+    `psi_full_avg10`, alongside kernel `Write-error on swap-device` or OOM
+    lines.
+  - Spin versus sleep: `d_pgscan_direct` and `d_pswpout` near zero with
+    `thread_state=R` and a rising `d_ticks` points at CPU spinning;
+    `thread_state=D` with near-zero `d_ticks` is an uninterruptible kernel
+    sleep (`wchan` names the wait site).
+- `relay: closing console port handles` without a following
+  `relay: console port closed` — `close(2)` (`port_fops_release`) has not
+  returned. Like `open(2)`, `port_fops_release` busy-spins on the control
+  queue if the backend is no longer consuming it.
+
+Use `--preserve-debug` to keep `*.helper.stderr.log` and the pump state files
+after exit: a normal launch deletes the task directory. The host pump's lines
+go straight to the launch's stderr either way. `cang doctor <task>` collects
+the host-side half of this evidence in one bounded run (next section).
 
 ## File-descriptor pressure
 
@@ -649,6 +703,54 @@ the launch path still consumes the encoded private handoff format.
   not have, and the fix's evidence (including why an `AF_UNIX` socket is not an
   escape hatch: `SIOCSIFADDR` answers `ENOTTY`) is in
   `docs/wayfinder/guest-service-discovery/notes/03-tsi-fix.md`.
+
+## Guest freeze triage (`cang doctor TASK`)
+
+`cang doctor` with no argument runs the GPU library check below. `cang doctor
+TASK` runs read-only freeze triage on one active task instead. It resolves
+`TASK` (task id, handle or handle prefix) against the current workspace state
+layout by the same rule as `cang exec`, so run it from the launch directory (or
+where `cang exec TASK` resolves that task). It never launches a VM, changes mount
+state or kills guest processes itself.
+
+```bash
+cang doctor <task-id-or-handle-selector>
+cang doctor <task-id-or-handle-selector> --timeout-secs 30
+```
+
+Sections printed, in order:
+
+- `task status files` — `relay-pump.state` and `balloon.status` from the task
+  directory (or `absent` when not present).
+- `kernel console log` — tail scan of the newest `helper.stderr.log` in the task
+  directory (up to 512 KiB read). Prints per-kind counts and the last 12 matching
+  lines for `Kernel panic`, `soft lockup`, `hard lockup`, `rcu` stalls,
+  `hung task` / `blocked for more than`, OOM / `Killed process`,
+  `Write-error on swap` and `bug:`, plus the last 12 non-empty log lines. This is
+  kernel `dmesg` content forwarded over `console=hvc0`, so it needs no guest
+  `dmesg` syscall (which `dev` is denied by `dmesg_restrict=1`). If no helper
+  log exists, the section says why and reminds you to pass `--preserve-debug`.
+- `host process thread states` — thread groups by `(state, wchan)` for the VM
+  worker pid, and per-thread `comm`, `state`, `wchan` and ticks for each
+  `relay-pump` process matched by its exact `--state-file
+  <task_dir>/relay-pump.state` argument. Host `/proc/<pid>/wchan` is readable
+  for same-uid processes, unlike root-owned guest `/proc` files from a `dev`
+  `cang exec`.
+- `guest exec probe` — one `cang exec`-protocol session on the task's exec
+  socket with `poll` and read/write timeouts capped by `--timeout-secs`
+  (default 20 s, range 3..120). It sends `StdinEof` immediately, wraps the
+  guest command in `timeout -k 2 <inner>`, reads only `/proc` and `/sys` (never
+  `/workspace`), samples PSI/vmstat/zram and relay thread ticks twice 5 s apart,
+  and lists `D`-state tasks. Captured stdout/stderr are capped at 256 KiB and
+  marked `truncated=true` if cut. On timeout the exec socket closes and the
+  section reports `status=timed-out` with elapsed milliseconds and any partial
+  output. Exit status of `cang doctor TASK` is still 0 once the report is
+  printed; 1 means the task selector or state layout failed.
+- `triage hints` — labelled `hint:` lines only. They flag kernel log
+  lockup/panic/BUG or OOM/zram evidence first, note that an exec timeout alone
+  does not prove a guest kernel freeze (the host exec transport can also
+  stall), and distinguish a probe with reclaim/zram evidence or `D`-state tasks
+  from a responsive guest with none (which points at the PTY/attach path).
 
 ## Host GPU runtime (`cang doctor`)
 

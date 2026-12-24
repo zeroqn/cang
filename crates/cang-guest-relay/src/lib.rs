@@ -46,6 +46,7 @@ pub mod inval;
 pub mod nodeids;
 pub mod server;
 pub mod watch;
+pub mod watchdog;
 
 /// Marker the relay prints once its listener is bound, so `cang-guest-init`
 /// can hold the task command until the host's mount has something to talk to.

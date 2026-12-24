@@ -64,7 +64,9 @@
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, mpsc};
 
 /// The largest message the relay carries: the 1 MiB `max_write` the guest's
@@ -153,6 +155,240 @@ pub fn install_stop_handler() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Pump loop stages, for the stall monitor. `STAGE_IDLE` means the pump is
+/// parked in `poll(2)` with no request in flight — a normal state, never a stall.
+pub const STAGE_IDLE: u8 = 0;
+pub const STAGE_READ_FUSE: u8 = 1;
+pub const STAGE_WRITE_GUEST: u8 = 2;
+pub const STAGE_READ_REPLY: u8 = 3;
+pub const STAGE_WRITE_FUSE: u8 = 4;
+pub const STAGE_IDLE_MSG: u8 = 5;
+
+/// First stall report after this many milliseconds in one non-idle stage.
+pub const STALL_FIRST_MS: i64 = 5_000;
+/// Minimum gap between two stall reports.
+pub const STALL_REPEAT_MS: i64 = 15_000;
+
+/// Atomic snapshot of what the pump's serving thread is doing right now.
+///
+/// Every field is atomic and `progress` updates are plain stores: the monitor
+/// never takes a lock the pump holds while it blocks, so a wedged pump cannot
+/// silence its own watchdog.
+#[derive(Default)]
+pub struct PumpProgress {
+    stage: AtomicU8,
+    opcode: AtomicU32,
+    unique: AtomicU64,
+    since_ms: AtomicI64,
+}
+
+/// One copy of [`PumpProgress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    pub stage: u8,
+    pub opcode: u32,
+    pub unique: u64,
+    pub since_ms: i64,
+}
+
+impl ProgressSnapshot {
+    pub fn elapsed_ms(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_sub(self.since_ms)
+    }
+}
+
+impl PumpProgress {
+    fn set(&self, stage: u8, opcode: u32, unique: u64) {
+        self.since_ms.store(monotonic_ms(), Ordering::Relaxed);
+        self.opcode.store(opcode, Ordering::Relaxed);
+        self.unique.store(unique, Ordering::Relaxed);
+        self.stage.store(stage, Ordering::SeqCst);
+    }
+
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        let stage = self.stage.load(Ordering::SeqCst);
+        ProgressSnapshot {
+            stage,
+            opcode: self.opcode.load(Ordering::Relaxed),
+            unique: self.unique.load(Ordering::Relaxed),
+            since_ms: self.since_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct ProgressGuard<'a> {
+    progress: &'a PumpProgress,
+}
+
+impl<'a> ProgressGuard<'a> {
+    fn new(progress: &'a PumpProgress, stage: u8, opcode: u32, unique: u64) -> Self {
+        progress.set(stage, opcode, unique);
+        Self { progress }
+    }
+
+    fn set(&self, stage: u8, opcode: u32, unique: u64) {
+        self.progress.set(stage, opcode, unique);
+    }
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.progress.stage.store(STAGE_IDLE, Ordering::SeqCst);
+    }
+}
+
+fn monotonic_ms() -> i64 {
+    (monotonic_nanos() / 1_000_000) as i64
+}
+
+fn stage_name(stage: u8) -> &'static str {
+    match stage {
+        STAGE_IDLE => "idle",
+        STAGE_READ_FUSE => "read-fuse",
+        STAGE_WRITE_GUEST => "write-guest",
+        STAGE_READ_REPLY => "read-reply",
+        STAGE_WRITE_FUSE => "write-fuse",
+        STAGE_IDLE_MSG => "idle-message",
+        _ => "unknown",
+    }
+}
+
+fn should_report_progress(
+    snap: &ProgressSnapshot,
+    now_ms: i64,
+    reported_since: Option<i64>,
+    last_report_ms: i64,
+) -> bool {
+    if snap.stage == STAGE_IDLE || snap.elapsed_ms(now_ms) < STALL_FIRST_MS {
+        return false;
+    }
+    reported_since != Some(snap.since_ms)
+        || now_ms.saturating_sub(last_report_ms) >= STALL_REPEAT_MS
+}
+
+fn should_report_open(
+    snap: &crate::vhu_console::TransportSnapshot,
+    started_ms: i64,
+    now_ms: i64,
+    saw_guest_open: bool,
+    last_report_ms: Option<i64>,
+) -> bool {
+    if saw_guest_open || snap.guest_open || now_ms.saturating_sub(started_ms) < STALL_FIRST_MS {
+        return false;
+    }
+    match last_report_ms {
+        None => true,
+        Some(prev) => now_ms.saturating_sub(prev) >= STALL_REPEAT_MS,
+    }
+}
+
+/// Runs the stall monitor thread until dropped, then joins it.
+///
+/// Started by `main` before it waits for the guest to open the port, so it also
+/// witnesses a guest stuck inside `open(2)` of the relay console port (before
+/// `guest_open` ever becomes true). All output goes straight to stderr, outside
+/// any pump log-level switch and outside `/dev/fuse`.
+pub struct StallMonitor {
+    stop: Option<mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for StallMonitor {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawn the host-side stall monitor. Reports go to stderr after
+/// [`STALL_FIRST_MS`] and at most once per [`STALL_REPEAT_MS`] per stage.
+pub fn spawn_stall_monitor(
+    progress: Arc<PumpProgress>,
+    health: crate::vhu_console::TransportHealth,
+) -> StallMonitor {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let handle = std::thread::Builder::new()
+        .name("relay-pump-stall-monitor".to_owned())
+        .spawn(move || {
+            let started_ms = monotonic_ms();
+            let mut saw_guest_open = false;
+            let mut last_open_report: Option<i64> = None;
+            let mut open_base: Option<(i64, crate::vhu_console::TransportSnapshot)> = None;
+            let mut reported_stage_since: Option<i64> = None;
+            let mut last_stage_report_ms: i64 = 0;
+
+            loop {
+                match stop_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let now_ms = monotonic_ms();
+                let hs = health.snapshot();
+                if hs.guest_open {
+                    saw_guest_open = true;
+                }
+                if should_report_open(&hs, started_ms, now_ms, saw_guest_open, last_open_report) {
+                    if open_base.is_none() {
+                        open_base = Some((now_ms, hs));
+                    }
+                    let (base_ms, base) = open_base.expect("just set above");
+                    let window_ms = now_ms.saturating_sub(base_ms).max(1);
+                    eprintln!(
+                        "relay-pump: PORT-OPEN-WAIT elapsed_ms={} window_ms={window_ms}                          device_dead={} queue_chunks={} queue_bytes={} queue_closed={}                          ctrl_pending={} steps={} d_steps={} ctrl_tx_done={} d_ctrl_tx_done={}                          ctrl_rx_written={} d_ctrl_rx_written={}",
+                        now_ms.saturating_sub(started_ms),
+                        hs.dead,
+                        hs.queue_chunks,
+                        hs.queue_bytes,
+                        hs.queue_closed,
+                        hs.ctrl_pending,
+                        hs.steps,
+                        hs.steps.saturating_sub(base.steps),
+                        hs.ctrl_tx_done,
+                        hs.ctrl_tx_done.saturating_sub(base.ctrl_tx_done),
+                        hs.ctrl_rx_written,
+                        hs.ctrl_rx_written.saturating_sub(base.ctrl_rx_written),
+                    );
+                    last_open_report = Some(now_ms);
+                }
+
+                let ps = progress.snapshot();
+                if should_report_progress(&ps, now_ms, reported_stage_since, last_stage_report_ms) {
+                    eprintln!(
+                        "relay-pump: STALL stage={} op={} unique={} stage_ms={} device_dead={}                          guest_open={} queue_chunks={} queue_bytes={} queue_closed={}                          ctrl_pending={} steps={} ctrl_tx_done={} ctrl_rx_written={}",
+                        stage_name(ps.stage),
+                        ps.opcode,
+                        ps.unique,
+                        ps.elapsed_ms(now_ms),
+                        hs.dead,
+                        hs.guest_open,
+                        hs.queue_chunks,
+                        hs.queue_bytes,
+                        hs.queue_closed,
+                        hs.ctrl_pending,
+                        hs.steps,
+                        hs.ctrl_tx_done,
+                        hs.ctrl_rx_written,
+                    );
+                    reported_stage_since = Some(ps.since_ms);
+                    last_stage_report_ms = now_ms;
+                }
+            }
+        });
+    let handle = match handle {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("relay-pump: stall monitor thread did not start: {err}");
+            None
+        }
+    };
+    StallMonitor {
+        stop: Some(stop_tx),
+        handle,
+    }
 }
 
 /// What one pump run did.
@@ -409,7 +645,26 @@ pub fn relay<T: Read + Write + std::os::unix::io::AsRawFd>(
     stats: &mut Stats,
     log: RelayLog,
 ) -> Result<RelayOutcome> {
-    relay_inner(fuse_fd, transport, stats, true, log)
+    relay_inner(
+        fuse_fd,
+        transport,
+        stats,
+        true,
+        log,
+        &PumpProgress::default(),
+    )
+}
+
+/// Like [`relay`], recording stage progress into caller-owned atomics so a
+/// [`spawn_stall_monitor`] started before mount can watch the serving loop too.
+pub fn relay_with_progress<T: Read + Write + std::os::unix::io::AsRawFd>(
+    fuse_fd: RawFd,
+    transport: &mut T,
+    stats: &mut Stats,
+    log: RelayLog,
+    progress: &PumpProgress,
+) -> Result<RelayOutcome> {
+    relay_inner(fuse_fd, transport, stats, true, log, progress)
 }
 
 /// The reply-path-only control arm: the same relay with the transport **not**
@@ -427,7 +682,14 @@ pub fn relay_serial_control<T: Read + Write + std::os::unix::io::AsRawFd>(
     stats: &mut Stats,
     log: RelayLog,
 ) -> Result<RelayOutcome> {
-    relay_inner(fuse_fd, transport, stats, false, log)
+    relay_inner(
+        fuse_fd,
+        transport,
+        stats,
+        false,
+        log,
+        &PumpProgress::default(),
+    )
 }
 
 fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
@@ -436,6 +698,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
     stats: &mut Stats,
     poll_idle_transport: bool,
     log: RelayLog,
+    progress: &PumpProgress,
 ) -> Result<RelayOutcome> {
     let notifications = Notifications::start(fuse_fd, Arc::clone(&log))?;
     let mut request = vec![0u8; MAX_MSG];
@@ -473,6 +736,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             Ready::Transport => {
                 // Nothing is in flight, so a message here is the guest speaking
                 // on its own: deliver it to /dev/fuse or end the run.
+                let _guard = ProgressGuard::new(progress, STAGE_IDLE_MSG, 0, 0);
                 match read_idle_message(transport, &mut reply, &notifications) {
                     Ok(()) => continue,
                     Err(err) => {
@@ -486,6 +750,9 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 }
             }
         }
+        // Drops to STAGE_IDLE on every `continue`, `break` and `?` below, so
+        // `wait_for_request` itself always runs with STAGE_IDLE.
+        let guard = ProgressGuard::new(progress, STAGE_READ_FUSE, 0, 0);
         let frame = match read_request(fuse_fd, &mut request) {
             Ok(FuseRead::Request(len)) => len,
             Ok(FuseRead::Closed) => {
@@ -522,6 +789,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
         ));
 
         if outcome.dead {
+            guard.set(STAGE_WRITE_FUSE, opcode, unique);
             deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
             stats.record(
                 opcode,
@@ -540,6 +808,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             log(&format!(
                 "relay-pump: req op={opcode} unique={unique} len={total} (no reply expected)"
             ));
+            guard.set(STAGE_WRITE_GUEST, opcode, unique);
             if let Err(err) = transport.write_all(&request[..total]) {
                 log(&format!(
                     "relay-pump: write to guest failed: {err} -> EIO mode"
@@ -557,11 +826,13 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             continue;
         }
 
+        guard.set(STAGE_WRITE_GUEST, opcode, unique);
         if let Err(err) = transport.write_all(&request[..total]) {
             log(&format!(
                 "relay-pump: write to guest failed: {err} -> EIO mode"
             ));
             outcome.dead = true;
+            guard.set(STAGE_WRITE_FUSE, opcode, unique);
             deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
             stats.record(
                 opcode,
@@ -574,11 +845,13 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             continue;
         }
 
+        guard.set(STAGE_READ_REPLY, opcode, unique);
         let reply_len = match read_reply_message(transport, &mut reply, &notifications, &log) {
             Ok(Some(len)) => len,
             Ok(None) => {
                 log("relay-pump: guest transport closed -> EIO mode, mount kept");
                 outcome.dead = true;
+                guard.set(STAGE_WRITE_FUSE, opcode, unique);
                 deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
                 stats.record(
                     opcode,
@@ -595,6 +868,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                     "relay-pump: reading the guest's reply failed: {err}"
                 ));
                 outcome.dead = true;
+                guard.set(STAGE_WRITE_FUSE, opcode, unique);
                 deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
                 stats.record(
                     opcode,
@@ -614,6 +888,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 describe_init(&reply[..reply_len])
             ));
         }
+        guard.set(STAGE_WRITE_FUSE, opcode, unique);
         deliver(fuse_fd, &reply[..reply_len], log.as_ref())?;
         stats.record(
             opcode,
@@ -1412,5 +1687,193 @@ mod tests {
         );
         let _ = unsafe { libc::close(fds[0]) };
         let _ = unsafe { libc::close(fds[1]) };
+    }
+
+    #[test]
+    fn progress_guard_resets_idle_on_every_exit() {
+        let progress = PumpProgress::default();
+        assert_eq!(progress.snapshot().stage, STAGE_IDLE);
+        {
+            let guard = ProgressGuard::new(&progress, STAGE_READ_FUSE, 0, 0);
+            let s = progress.snapshot();
+            assert_eq!(s.stage, STAGE_READ_FUSE);
+            guard.set(STAGE_READ_REPLY, 15, 77);
+            let s = progress.snapshot();
+            assert_eq!(s.stage, STAGE_READ_REPLY);
+            assert_eq!(s.opcode, 15);
+            assert_eq!(s.unique, 77);
+            // `continue` and `?` both drop the guard here.
+        }
+        assert_eq!(progress.snapshot().stage, STAGE_IDLE);
+    }
+
+    #[test]
+    fn stall_rules_ignore_idle_and_rate_limit_one_stage_instance() {
+        let idle = ProgressSnapshot {
+            stage: STAGE_IDLE,
+            opcode: 15,
+            unique: 1,
+            since_ms: 0,
+        };
+        assert!(!should_report_progress(&idle, 60_000, None, 0));
+
+        let busy = ProgressSnapshot {
+            stage: STAGE_READ_REPLY,
+            ..idle
+        };
+        assert!(!should_report_progress(&busy, STALL_FIRST_MS - 1, None, 0));
+        assert!(should_report_progress(&busy, STALL_FIRST_MS, None, 0));
+        // Same stage instance: silent until the repeat window.
+        assert!(!should_report_progress(
+            &busy,
+            STALL_FIRST_MS + STALL_REPEAT_MS - 1,
+            Some(0),
+            STALL_FIRST_MS
+        ));
+        assert!(should_report_progress(
+            &busy,
+            STALL_FIRST_MS + STALL_REPEAT_MS,
+            Some(0),
+            STALL_FIRST_MS
+        ));
+        // A new stage instance reports immediately once past its own threshold.
+        let next_stage = ProgressSnapshot {
+            since_ms: STALL_FIRST_MS + 100,
+            ..busy
+        };
+        assert!(should_report_progress(
+            &next_stage,
+            STALL_FIRST_MS + 100 + STALL_FIRST_MS,
+            Some(0),
+            STALL_FIRST_MS
+        ));
+    }
+
+    #[test]
+    fn open_wait_rules_stop_once_guest_has_opened() {
+        let snap = crate::vhu_console::TransportSnapshot {
+            dead: false,
+            guest_open: false,
+            queue_chunks: 0,
+            queue_bytes: 0,
+            queue_closed: false,
+            ctrl_tx_done: 2,
+            ctrl_rx_written: 3,
+            ctrl_pending: 0,
+            steps: 4,
+        };
+        assert!(!should_report_open(
+            &snap,
+            0,
+            STALL_FIRST_MS - 1,
+            false,
+            None
+        ));
+        assert!(should_report_open(&snap, 0, STALL_FIRST_MS, false, None));
+        assert!(!should_report_open(
+            &snap,
+            0,
+            STALL_FIRST_MS + STALL_REPEAT_MS - 1,
+            false,
+            Some(STALL_FIRST_MS)
+        ));
+        // Once guest_open was ever seen true, a later close never reports open-wait.
+        assert!(!should_report_open(
+            &snap,
+            0,
+            100 * STALL_FIRST_MS,
+            true,
+            None
+        ));
+    }
+
+    #[test]
+    fn stall_monitor_drops_promptly_without_sleeping() {
+        let monitor = spawn_stall_monitor(
+            Arc::new(PumpProgress::default()),
+            crate::vhu_console::TransportHealth::for_test(),
+        );
+        let started = std::time::Instant::now();
+        drop(monitor);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Drop must wake recv_timeout through the dropped sender, not wait out the tick"
+        );
+    }
+
+    #[test]
+    fn relay_records_reply_stage_while_blocked_in_transport_read() {
+        struct InspectTransport {
+            inner: UnixStream,
+            progress: std::sync::Arc<PumpProgress>,
+            stages_seen: std::sync::Arc<Mutex<Vec<u8>>>,
+        }
+        impl Read for InspectTransport {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.stages_seen
+                    .lock()
+                    .expect("stages")
+                    .push(self.progress.snapshot().stage);
+                self.inner.read(buf)
+            }
+        }
+        impl Write for InspectTransport {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.stages_seen
+                    .lock()
+                    .expect("stages")
+                    .push(self.progress.snapshot().stage);
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        impl AsRawFd for InspectTransport {
+            fn as_raw_fd(&self) -> RawFd {
+                self.inner.as_raw_fd()
+            }
+        }
+
+        let _guard = stop_test_guard();
+        clear_stop();
+        install_stop_channel().expect("stop channel");
+        let (fuse_side, fuse_pump) = UnixStream::pair().expect("fuse pair");
+        let (guest_side, pump_guest) = UnixStream::pair().expect("guest pair");
+        let guest = fake_guest(guest_side, 1, mpsc::channel().0);
+
+        let progress = std::sync::Arc::new(PumpProgress::default());
+        let stages_seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut inspect = InspectTransport {
+            inner: pump_guest,
+            progress: std::sync::Arc::clone(&progress),
+            stages_seen: std::sync::Arc::clone(&stages_seen),
+        };
+        let pump_progress = std::sync::Arc::clone(&progress);
+        let pump_fd = fuse_pump.as_raw_fd();
+        let handle = thread::spawn(move || {
+            let mut stats = Stats::disabled();
+            let (log, _rx) = log_channel();
+            relay_inner(pump_fd, &mut inspect, &mut stats, true, log, &pump_progress)
+                .expect("relay runs")
+        });
+        // fuse_pump stays alive for the whole run; raw fd borrows it.
+
+        let mut fuse_side = fuse_side;
+        fuse_side
+            .write_all(&request(15, 77, &[0u8; 40]))
+            .expect("write request");
+        let _ = read_reply(&mut fuse_side);
+        request_stop();
+        let outcome = handle.join().expect("pump thread");
+        drop(fuse_pump);
+        guest.join().expect("guest thread");
+        clear_stop();
+
+        assert!(outcome.stopped || outcome.requests >= 1);
+        assert_eq!(progress.snapshot().stage, STAGE_IDLE);
+        let seen = stages_seen.lock().expect("stages");
+        assert!(seen.contains(&STAGE_WRITE_GUEST), "saw stages: {seen:?}");
+        assert!(seen.contains(&STAGE_READ_REPLY), "saw stages: {seen:?}");
     }
 }

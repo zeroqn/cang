@@ -122,6 +122,7 @@ fn main() -> Result<()> {
         None
     };
 
+    let stall_watchdog = cang_guest_relay::watchdog::spawn(server.progress());
     let mut output = writer.clone();
     let served = server.serve(&mut reader, &mut output, |line| println!("{line}"));
     let _ = output.flush();
@@ -129,6 +130,15 @@ fn main() -> Result<()> {
     if let Some(watcher) = watcher {
         watcher.stop();
     }
+    // Stop the serve-loop watchdog before the deliberate port close below:
+    // close(2) itself can block in the guest's console control queue, and these
+    // two bracket lines are the witness for that exact window.
+    drop(stall_watchdog);
+    let _ = std::io::stdout().flush();
+    eprintln!("relay: closing console port handles");
+    drop(reader);
+    drop(writer);
+    eprintln!("relay: console port closed");
     match served {
         Ok(summary) => println!(
             "relay: connection closed after {} frames{}",

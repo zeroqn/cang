@@ -18,6 +18,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod cli;
 mod config;
 mod doctor;
+mod freeze_doctor;
 mod logging;
 mod naming;
 mod runtime;
@@ -138,12 +139,22 @@ pub fn entrypoint() -> ExitCode {
                 }
             }
         }
-        CliAction::Doctor { log_settings } => {
+        CliAction::Doctor {
+            task,
+            timeout_secs,
+            log_settings,
+        } => {
             if let Err(err) = logging::init_tracing(&log_settings) {
                 eprintln!("cang: {err:#}");
                 return ExitCode::from(1);
             }
-            doctor::run()
+            match task {
+                Some(task) => freeze_doctor::run(
+                    &task,
+                    timeout_secs.unwrap_or(freeze_doctor::DEFAULT_TIMEOUT_SECS),
+                ),
+                None => doctor::run(),
+            }
         }
         CliAction::Ps { log_settings } => {
             if let Err(err) = logging::init_tracing(&log_settings) {

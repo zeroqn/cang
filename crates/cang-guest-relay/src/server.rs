@@ -324,6 +324,7 @@ pub struct RelayServer {
     /// stat'd, and those requests then keep the caller's own identity.
     owner: Option<(u32, u32)>,
     pub ops: OpCounts,
+    progress: std::sync::Arc<crate::watchdog::ServeProgress>,
 }
 
 // SAFETY: the raw descriptor is owned by the struct and only used from the
@@ -363,7 +364,14 @@ impl RelayServer {
             nodeids: NodeIds::new(),
             owner,
             ops: OpCounts::default(),
+            progress: std::sync::Arc::new(crate::watchdog::ServeProgress::default()),
         })
+    }
+
+    /// Shared atomics describing what the serve loop is doing right now, for
+    /// the stall watchdog thread.
+    pub fn progress(&self) -> std::sync::Arc<crate::watchdog::ServeProgress> {
+        std::sync::Arc::clone(&self.progress)
     }
 
     /// The connection's path -> nodeid table, for the invalidation watcher.
@@ -451,11 +459,12 @@ impl RelayServer {
                         break;
                     }
                     frames += 1;
+                    let opcode = u32::from_le_bytes(request[4..8].try_into().unwrap());
                     let unique = u64::from_le_bytes(request[8..16].try_into().unwrap());
+                    let busy = crate::watchdog::BusyGuard::new(&self.progress, opcode, unique);
                     let frame = self.handle_frame(&mut request[..total], &mut reply)?;
-                    if let (26, Frame::Reply(len)) =
-                        (u32::from_le_bytes(request[4..8].try_into().unwrap()), frame)
-                    {
+                    busy.set_stage(crate::watchdog::STAGE_WRITE);
+                    if let (26, Frame::Reply(len)) = (opcode, frame) {
                         init = RelayServer::describe_init(&reply[..len]);
                     }
                     match frame {

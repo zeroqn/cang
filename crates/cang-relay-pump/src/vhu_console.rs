@@ -54,7 +54,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -189,6 +189,14 @@ pub struct ConsoleBackend {
     /// We have answered `PORT_READY` with `PORT_OPEN` and `PORT_NAME`.
     port_announced: bool,
     to_guest_eof: bool,
+    /// Diagnostic counters for the stall monitor: control messages returned to
+    /// the guest, control messages written to the guest, queued control
+    /// messages, and `handle_event` passes. All atomic so a stalled pump can be
+    /// reported without touching the vring locks.
+    ctrl_tx_done: Arc<AtomicU64>,
+    ctrl_rx_written: Arc<AtomicU64>,
+    ctrl_pending: Arc<AtomicUsize>,
+    steps: Arc<AtomicU64>,
 }
 
 impl ConsoleBackend {
@@ -214,6 +222,10 @@ impl ConsoleBackend {
             out_pos: 0,
             port_announced: false,
             to_guest_eof: false,
+            ctrl_tx_done: Arc::new(AtomicU64::new(0)),
+            ctrl_rx_written: Arc::new(AtomicU64::new(0)),
+            ctrl_pending: Arc::new(AtomicUsize::new(0)),
+            steps: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -240,6 +252,8 @@ impl ConsoleBackend {
             );
         }
         self.ctrl_out.push_back((event, buf));
+        self.ctrl_pending
+            .store(self.ctrl_out.len(), Ordering::Relaxed);
     }
 
     /// Make the port visible and writable: its name (so the guest can find the
@@ -378,6 +392,7 @@ impl ConsoleBackend {
             {
                 break;
             }
+            self.ctrl_rx_written.fetch_add(1, Ordering::Relaxed);
             if self.debug {
                 eprintln!(
                     "relay-pump: vhu-console wrote control event={event} len={}",
@@ -386,6 +401,8 @@ impl ConsoleBackend {
             }
             used = true;
         }
+        self.ctrl_pending
+            .store(self.ctrl_out.len(), Ordering::Relaxed);
         if used {
             let _ = vring.signal_used_queue();
         }
@@ -421,6 +438,7 @@ impl ConsoleBackend {
             if vring.add_used(desc_chain.head_index(), consumed).is_err() {
                 break;
             }
+            self.ctrl_tx_done.fetch_add(1, Ordering::Relaxed);
             used = true;
         }
         if used {
@@ -706,6 +724,7 @@ impl VhostUserBackendMut for ConsoleBackend {
         // eight 1 MiB replies. A serial relay pays nothing for a kick per request.
         if device_event == BACKEND_RX_EVENT || (device_event as usize) < NUM_QUEUES {
             self.step(device_event, vrings);
+            self.steps.fetch_add(1, Ordering::Relaxed);
             Ok(())
         } else {
             Err(io::Error::other(format!(
@@ -729,6 +748,72 @@ pub struct RelayTransport {
     /// Narrate each blocking wait. A wait entered with an empty queue is the
     /// shape of the stale-flag deadlock, and it is invisible without this.
     block_log: bool,
+    ctrl_tx_done: Arc<AtomicU64>,
+    ctrl_rx_written: Arc<AtomicU64>,
+    ctrl_pending: Arc<AtomicUsize>,
+    steps: Arc<AtomicU64>,
+}
+
+/// Read-only handles the stall monitor reads without touching pump or vring
+/// locks on the hot path.
+#[derive(Clone)]
+pub struct TransportHealth {
+    dead: Arc<AtomicBool>,
+    guest_open: Arc<AtomicBool>,
+    from_guest: Arc<Mutex<GuestQueue>>,
+    ctrl_tx_done: Arc<AtomicU64>,
+    ctrl_rx_written: Arc<AtomicU64>,
+    ctrl_pending: Arc<AtomicUsize>,
+    steps: Arc<AtomicU64>,
+}
+
+/// One snapshot of the console device's state, for one diagnostic line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportSnapshot {
+    pub dead: bool,
+    pub guest_open: bool,
+    pub queue_chunks: usize,
+    pub queue_bytes: usize,
+    pub queue_closed: bool,
+    pub ctrl_tx_done: u64,
+    pub ctrl_rx_written: u64,
+    pub ctrl_pending: usize,
+    pub steps: u64,
+}
+
+impl TransportHealth {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            dead: Arc::new(AtomicBool::new(false)),
+            guest_open: Arc::new(AtomicBool::new(false)),
+            from_guest: Arc::new(Mutex::new(GuestQueue::default())),
+            ctrl_tx_done: Arc::new(AtomicU64::new(0)),
+            ctrl_rx_written: Arc::new(AtomicU64::new(0)),
+            ctrl_pending: Arc::new(AtomicUsize::new(0)),
+            steps: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn snapshot(&self) -> TransportSnapshot {
+        let (queue_chunks, queue_bytes, queue_closed) = {
+            match self.from_guest.lock() {
+                Ok(queue) => (queue.chunks.len(), queue.bytes, queue.closed),
+                Err(_) => (0, 0, true),
+            }
+        };
+        TransportSnapshot {
+            dead: self.dead.load(Ordering::Relaxed),
+            guest_open: self.guest_open.load(Ordering::Relaxed),
+            queue_chunks,
+            queue_bytes,
+            queue_closed,
+            ctrl_tx_done: self.ctrl_tx_done.load(Ordering::Relaxed),
+            ctrl_rx_written: self.ctrl_rx_written.load(Ordering::Relaxed),
+            ctrl_pending: self.ctrl_pending.load(Ordering::Relaxed),
+            steps: self.steps.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl RelayTransport {
@@ -741,6 +826,19 @@ impl RelayTransport {
     /// Has the frontend or the device thread gone away?
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
+    }
+
+    /// Shared handles for the stall monitor.
+    pub fn health(&self) -> TransportHealth {
+        TransportHealth {
+            dead: Arc::clone(&self.dead),
+            guest_open: Arc::clone(&self.guest_open),
+            from_guest: Arc::clone(&self.from_guest),
+            ctrl_tx_done: Arc::clone(&self.ctrl_tx_done),
+            ctrl_rx_written: Arc::clone(&self.ctrl_rx_written),
+            ctrl_pending: Arc::clone(&self.ctrl_pending),
+            steps: Arc::clone(&self.steps),
+        }
     }
 }
 
@@ -927,6 +1025,17 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
     if debug {
         eprintln!("relay-pump: vhu-console device listening on '{socket_display}'");
     }
+    let (ctrl_tx_done, ctrl_rx_written, ctrl_pending, steps) = {
+        let backend_guard = backend
+            .read()
+            .map_err(|_| anyhow::anyhow!("console backend lock poisoned"))?;
+        (
+            Arc::clone(&backend_guard.ctrl_tx_done),
+            Arc::clone(&backend_guard.ctrl_rx_written),
+            Arc::clone(&backend_guard.ctrl_pending),
+            Arc::clone(&backend_guard.steps),
+        )
+    };
     Ok(RelayTransport {
         to_guest: to_guest_tx,
         from_guest,
@@ -937,6 +1046,10 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
         pending: Vec::new(),
         pending_pos: 0,
         block_log: debug,
+        ctrl_tx_done,
+        ctrl_rx_written,
+        ctrl_pending,
+        steps,
     })
 }
 
@@ -977,6 +1090,10 @@ mod tests {
             pending: Vec::new(),
             pending_pos: 0,
             block_log: false,
+            ctrl_tx_done: Arc::new(AtomicU64::new(0)),
+            ctrl_rx_written: Arc::new(AtomicU64::new(0)),
+            ctrl_pending: Arc::new(AtomicUsize::new(0)),
+            steps: Arc::new(AtomicU64::new(0)),
         };
         (transport, to_guest_rx, from_guest, signal)
     }

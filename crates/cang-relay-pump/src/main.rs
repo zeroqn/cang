@@ -100,6 +100,12 @@ fn main() -> Result<()> {
             bail!("failed to start the workspace relay's console device");
         }
     };
+    let pump_progress = std::sync::Arc::new(pump::PumpProgress::default());
+    // Lives until `main` returns. Runs on its own thread and touches only
+    // atomics and a short queue lock, so it keeps reporting while pump's main
+    // thread or the guest kernel is stuck.
+    let _stall_monitor =
+        pump::spawn_stall_monitor(std::sync::Arc::clone(&pump_progress), transport.health());
     let guest_open = transport.guest_open();
     if let Err(err) = wait_for_guest_open(
         &guest_open,
@@ -172,7 +178,7 @@ fn main() -> Result<()> {
         let relayed = if std::env::var_os("CANG_RELAY_PUMP_SERIAL").is_some_and(|v| v != "0") {
             pump::relay_serial_control(fuse_fd, &mut transport, &mut stats, log)
         } else {
-            pump::relay(fuse_fd, &mut transport, &mut stats, log)
+            pump::relay_with_progress(fuse_fd, &mut transport, &mut stats, log, &pump_progress)
         };
         // Kept, not `?`ed: the unmount below belongs to every way out of the
         // relay, and an early return here used to skip it.

@@ -496,6 +496,7 @@ Run/help:
 ./result/bin/cang --workspace=/home/dev/foo --waypipe
 ./result/bin/cang --workspace=/home/dev/foo --waypipe=/tmp/cang-waypipe.sock -- gui-application
 ./result/bin/cang doctor
+./result/bin/cang doctor <task-id-or-handle-selector>
 ./result/bin/cang ps
 ./result/bin/cang exec <task-id-or-handle-selector> -- bash -lc 'echo ok'
 ./result/bin/cang --waypipe exec <task-id-or-handle-selector> -- gui-application
@@ -534,7 +535,8 @@ live in the topic docs:
   container-store disk, guest memory, host memory reclamation through the
   virtio-balloon, zram swap, and launch config keys.
 - [Diagnostics](docs/diagnostics.md) — log levels, fd-pressure reports,
-  profiling, terminal tracing, the PTY benchmark, and troubleshooting.
+  profiling, terminal tracing, the PTY benchmark, guest freeze triage
+  (`cang doctor <task-id-or-handle-selector>`), and troubleshooting.
 - [Internals](docs/internals.md) — libkrun and host-tool lookup, the prepared
   root, and the guest entry contract.
 

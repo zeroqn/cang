@@ -45,6 +45,7 @@ impl ConsolePort {
             describe_ports()
         );
         let mut next_report = Instant::now() + Duration::from_secs(1);
+        let mut logged_open_attempt = false;
         loop {
             if Instant::now() >= next_report {
                 eprintln!(
@@ -56,6 +57,13 @@ impl ConsolePort {
             match find_node(name) {
                 Ok(Some(node)) => {
                     let path = format!("/dev/{node}");
+                    if !logged_open_attempt {
+                        // `open(2)` sends PORT_OPEN on the control queue and
+                        // busy-waits in the kernel; if `console port ... is ...`
+                        // below never appears, this is the bracket.
+                        eprintln!("relay: calling open(2) on {path}");
+                        logged_open_attempt = true;
+                    }
                     match File::options().read(true).write(true).open(&path) {
                         Ok(file) => {
                             eprintln!("relay: console port '{name}' is {path}");

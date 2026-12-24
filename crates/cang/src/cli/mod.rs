@@ -468,9 +468,22 @@ pub(crate) enum CliCommand {
 
     #[command(
         name = "doctor",
-        about = "Check that the host GPU runtime (virglrenderer, mesa) is cang's patched build"
+        about = "Check the host GPU runtime (no args) or run read-only freeze triage on one task (TASK)"
     )]
-    Doctor,
+    Doctor {
+        #[arg(
+            value_name = "TASK",
+            help = "Task id or handle selector for freeze triage (same selector rule as `cang exec`); omit for the GPU check"
+        )]
+        task: Option<String>,
+        #[arg(
+            long = "timeout-secs",
+            value_name = "SECS",
+            value_parser = clap::value_parser!(u64).range(3..=120),
+            help = "Guest exec probe deadline in seconds (default 20; only with TASK)"
+        )]
+        timeout_secs: Option<u64>,
+    },
 
     #[command(name = "ps", about = "List active cang task VMs across workspaces")]
     Ps,
@@ -862,6 +875,8 @@ pub(crate) enum CliAction {
         log_settings: LogSettings,
     },
     Doctor {
+        task: Option<String>,
+        timeout_secs: Option<u64>,
         log_settings: LogSettings,
     },
     WorkspaceStop {
@@ -899,9 +914,18 @@ impl Cli {
                     command,
                     log_settings: LogSettings::from_process_env(self.log_level, self.debug),
                 },
-                CliCommand::Doctor => CliAction::Doctor {
-                    log_settings: LogSettings::from_process_env(self.log_level, self.debug),
-                },
+                CliCommand::Doctor { task, timeout_secs } => {
+                    if task.is_none() && timeout_secs.is_some() {
+                        return Err(anyhow::anyhow!(
+                            "--timeout-secs requires a TASK selector for guest freeze triage"
+                        ));
+                    }
+                    CliAction::Doctor {
+                        task,
+                        timeout_secs,
+                        log_settings: LogSettings::from_process_env(self.log_level, self.debug),
+                    }
+                }
                 CliCommand::Ps => CliAction::Ps {
                     log_settings: LogSettings::from_process_env(self.log_level, self.debug),
                 },
@@ -1859,7 +1883,34 @@ mod tests {
             .try_into_action()
             .expect("valid action");
 
-        assert!(matches!(action, crate::cli::CliAction::Doctor { .. }));
+        assert!(matches!(
+            action,
+            crate::cli::CliAction::Doctor { task: None, .. }
+        ));
+    }
+
+    #[test]
+    fn doctor_task_freeze_triage_parses() {
+        let action = Cli::try_parse_from(["cang", "doctor", "task-123", "--timeout-secs", "30"])
+            .expect("doctor TASK should parse")
+            .try_into_action()
+            .expect("valid action");
+
+        assert!(matches!(
+            action,
+            crate::cli::CliAction::Doctor {
+                task: Some(t),
+                timeout_secs: Some(30),
+                ..
+            } if t == "task-123"
+        ));
+    }
+
+    #[test]
+    fn doctor_timeout_without_task_is_refused() {
+        let cli = Cli::try_parse_from(["cang", "doctor", "--timeout-secs", "30"])
+            .expect("clap parses flag surface");
+        assert!(cli.try_into_action().is_err());
     }
 
     #[test]

@@ -108,6 +108,35 @@ relaunch them with the current version before using `cang exec`.
   task/rootfs unless `--preserve-debug` was used. Detached tasks can be
   terminated with `cang kill <task-id-or-handle-selector>`.
 
+## Freeze triage: `cang doctor <task>`
+
+`cang doctor` without arguments runs the host GPU library check. Passing a task
+id or handle selector (same selector rule and current-workspace state lookup as
+`cang exec`) runs a read-only freeze triage against that task and never starts
+or stops a VM:
+
+```bash
+cang ps
+cang doctor <task-id-or-handle-selector>
+cang doctor <task-id-or-handle-selector> --timeout-secs 30
+```
+
+`--timeout-secs` sets the guest exec probe budget (default 20, accepted range
+3..120); passing it without a task is refused.
+
+The triage prints task files (`relay-pump.state`, `balloon.status`), scans the
+tail of `helper.stderr.log` for kernel panic/lockup/RCU/OOM/zram write-error
+lines (and prints the last non-empty log lines), lists host VM-worker and
+`relay-pump` thread `wchan`/state groups, runs one bounded guest `/proc` probe
+(PSI, `vmstat` and zram over a 5 s window, relay thread states and a `D`-state
+census), and ends with `hint:` lines summarising the evidence. It deliberately
+does not run `dmesg` inside the guest: `cang exec` runs commands as `dev` with no
+root flag and guest-init sets `kernel.dmesg_restrict=1`, while kernel printk is
+already forwarded to `helper.stderr.log` on `--preserve-debug` or detached
+launches. It exits 0 when the report completes (including an exec probe
+timeout) and 1 when the task cannot be resolved. Full field guide in
+[Diagnostics](docs/diagnostics.md#guest-freeze-triage-cang-doctor-task).
+
 ## Task control: `cang ps` and `cang kill`
 
 Active task control is cang-native and does not use host Podman as a runtime
