@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use std::ffi::OsString;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The environment variable libfuse's mount helper convention uses.
@@ -38,6 +38,54 @@ impl Drop for FuseMount {
     fn drop(&mut self) {
         let _ = unsafe { libc::close(self.fd) };
     }
+}
+
+/// Decode the octal escapes `/proc/self/mountinfo` uses for mountpoint paths
+/// (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
+fn unescape_mountinfo_path(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = [bytes[i + 1], bytes[i + 2], bytes[i + 3]];
+            if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = ((oct[0] - b'0') as u16) * 64
+                    + ((oct[1] - b'0') as u16) * 8
+                    + (oct[2] - b'0') as u16;
+                out.push(val as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn mountinfo_lists(mountinfo: &str, mountpoint: &Path) -> bool {
+    mountinfo.lines().any(|line| {
+        let before_sep = line.split(" - ").next().unwrap_or("");
+        before_sep
+            .split_whitespace()
+            .nth(4)
+            .map(|field| unescape_mountinfo_path(field) == mountpoint)
+            .unwrap_or(false)
+    })
+}
+
+/// Is `mountpoint` a mountpoint in this process's mount namespace?
+///
+/// Deliberately reads `/proc/self/mountinfo` rather than `statfs(2)` or
+/// `Path::metadata`: once `/dev/fuse` is closed on a dead relay the kernel FUSE
+/// connection is aborted and both `statfs` and `stat` fail with `EIO`/`ENOTCONN`
+/// even though the mount is still attached in the namespace. Read errors fail
+/// safe (`true`, treat as still mounted).
+pub fn is_mounted(mountpoint: &Path) -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|text| mountinfo_lists(&text, mountpoint))
+        .unwrap_or(true)
 }
 
 /// Mount `mountpoint` through `fusermount3` and return the FUSE connection.
@@ -308,5 +356,15 @@ mod tests {
         )
         .expect_err("a file must be refused");
         assert!(format!("{err:#}").contains("not a directory"), "{err:#}");
+    }
+
+    #[test]
+    fn mountinfo_lists_mounts_and_decodes_octal_escapes() {
+        let text = "32 1 0:30 / / rw,relatime - rootfs rootfs rw\n\
+                    45 32 0:42 / /tmp/a\\040b rw,relatime - fuse.cang-workspace relay rw,user_id=1000\n";
+        assert!(mountinfo_lists(text, Path::new("/tmp/a b")));
+        assert!(mountinfo_lists(text, Path::new("/")));
+        assert!(!mountinfo_lists(text, Path::new("/tmp/a"))); // prefix is not the mountpoint
+        assert!(!mountinfo_lists(text, Path::new("/tmp/other")));
     }
 }

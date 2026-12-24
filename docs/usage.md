@@ -382,18 +382,31 @@ What it promises, and what it does not:
   cang unmounts it and the launch directory shows its own contents again, so a
   guest-side file is invisible on the host between launches. For a view that
   stays up between launches, run a workspace server (next section);
-- while the guest is gone, requests are answered `-EIO` rather than hanging.
-  That is the pump noticing the guest stopped serving - the guest exit path, not
-  a fault - and it names the transition only in its debug output
-  (`--log-level debug`, or `CANG_RELAY_PUMP_DEBUG=1`; `docs/diagnostics.md`);
+- while the guest relay is gone, requests are answered `-EIO` rather than
+  hanging. A guest `PORT_OPEN` close wakes the pump straight into `-EIO`, and it
+  names the transition only in its debug output (`--log-level debug`, or
+  `CANG_RELAY_PUMP_DEBUG=1`; `docs/diagnostics.md`);
+- `CANG_WORKSPACE_RELAY_RECOVER=1` opts in to recovering the mount when the
+  guest's `cang-guest-relay` process restarts (for example after a guest relay
+  crash or `kill`). `cang-guest-init` starts the guest relay under a detached
+  supervisor (`internal relay-supervise`) that respawns it after exit. The pump
+  answers `-EIO` while the relay is down, and once the new relay has reopened its
+  console port the pump unmounts the retired `/dev/fuse` mount and mounts a fresh
+  one on the same mountpoint, so the new server gets its own real `FUSE_INIT` and
+  its own inode and open-handle tables (no stale nodeid reuse). A host shell or
+  process pinned to the retired mount (an open descriptor or current working
+  directory inside it) gets `EIO` on that old superblock; leave with `cd` to an
+  absolute path outside and come back to reach the fresh mount. Recovery does not
+  apply when the pump itself is `SIGKILL`ed or OOM-killed, nor when the VM or the
+  vhost-user frontend socket goes away;
 - the two sides of the mount are independent. The guest's `/workspace` is its own
   btrfs mount inside the VM; the host's directory is a FUSE mount the pump serves
   in a host process. A pump that is killed outright (a `kill -9`, the OOM killer)
   is the one state with no graceful answer: the mount stays with its connection
   gone, so every access answers `Transport endpoint is not connected` and cang
-  says so on one line when it happens. Nothing can be served again for that
-  launch - the mount cannot be revived, and the guest's relay goes with its
-  transport - so the way back is `fusermount3 -u -z <dir>` and a new launch. The
+  says so on one line when it happens. Once the pump process itself is gone the
+  mount cannot be revived for that launch, so the way back is
+  `fusermount3 -u -z <dir>` and a new launch. The
   tree itself is on the image (or on the host), never only in the view.
 
 The mount does not arbitrate a concurrent host write and guest write to one

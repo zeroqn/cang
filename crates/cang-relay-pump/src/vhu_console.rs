@@ -175,6 +175,11 @@ pub struct ConsoleBackend {
     guest_open: Arc<AtomicBool>,
     /// Guest->host queue shared with the transport.
     from_guest: Arc<Mutex<GuestQueue>>,
+    /// Pump-side transport liveness: set false again only by a recovery epoch
+    /// reopen, never by a guest port close in the default mode.
+    dead: Arc<AtomicBool>,
+    recover: bool,
+    epoch: Arc<AtomicU64>,
     /// The eventfd announcing a non-empty queue.
     signal: Arc<EventFd>,
     port_name: String,
@@ -213,6 +218,9 @@ impl ConsoleBackend {
             shared,
             guest_open,
             from_guest,
+            dead: Arc::new(AtomicBool::new(false)),
+            recover: false,
+            epoch: Arc::new(AtomicU64::new(1)),
             signal,
             port_name,
             mem: None,
@@ -273,6 +281,41 @@ impl ConsoleBackend {
         self.port_announced = true;
     }
 
+    fn close_transport_epoch(&mut self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.guest_open.store(false, Ordering::SeqCst);
+        close_guest_queue(&self.from_guest, &self.signal);
+        if self.recover {
+            self.out.clear();
+            self.out_pos = 0;
+            self.to_guest_eof = false;
+            let shared = self.shared.lock().unwrap();
+            while shared.to_guest.try_recv().is_ok() {}
+        }
+    }
+
+    fn open_transport_epoch(&mut self) {
+        self.dead.store(true, Ordering::SeqCst);
+        {
+            let shared = self.shared.lock().unwrap();
+            while shared.to_guest.try_recv().is_ok() {}
+        }
+        self.out.clear();
+        self.out_pos = 0;
+        self.to_guest_eof = false;
+        {
+            let mut queue = self.from_guest.lock().unwrap();
+            queue.chunks.clear();
+            queue.bytes = 0;
+            queue.closed = false;
+            while self.signal.read().unwrap_or(0) != 0 {}
+        }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.dead.store(false, Ordering::SeqCst);
+        self.guest_open.store(true, Ordering::SeqCst);
+        let _ = self.signal.write(1);
+    }
+
     fn handle_control(&mut self, cmd: VirtioConsoleControl) {
         if self.debug {
             eprintln!(
@@ -295,7 +338,13 @@ impl ConsoleBackend {
                 self.announce_port();
             }
             VIRTIO_CONSOLE_PORT_OPEN => {
-                self.guest_open.store(cmd.value == 1, Ordering::SeqCst);
+                if cmd.value == 0 {
+                    self.close_transport_epoch();
+                } else if self.recover && self.dead.load(Ordering::SeqCst) {
+                    self.open_transport_epoch();
+                } else {
+                    self.guest_open.store(true, Ordering::SeqCst);
+                }
             }
             _ => {}
         }
@@ -487,6 +536,9 @@ impl ConsoleBackend {
             }
             used = true;
             if bytes.is_empty() {
+                continue;
+            }
+            if self.recover && !self.guest_open.load(Ordering::SeqCst) {
                 continue;
             }
             let bytes_len = bytes.len();
@@ -743,6 +795,7 @@ pub struct RelayTransport {
     kick: Arc<EventFd>,
     dead: Arc<AtomicBool>,
     guest_open: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
     pending: Vec<u8>,
     pending_pos: usize,
     /// Narrate each blocking wait. A wait entered with an empty queue is the
@@ -816,7 +869,57 @@ impl TransportHealth {
     }
 }
 
+/// Shared epoch handles for pump recovery after a guest relay restart.
+#[derive(Clone)]
+pub struct RecoveryHandle {
+    epoch: Arc<AtomicU64>,
+    dead: Arc<AtomicBool>,
+    guest_open: Arc<AtomicBool>,
+    signal: Arc<EventFd>,
+    from_guest: Arc<Mutex<GuestQueue>>,
+}
+
+impl RecoveryHandle {
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn reopened_since(&self, epoch: u64) -> bool {
+        self.epoch.load(Ordering::SeqCst) != epoch
+            && !self.dead.load(Ordering::SeqCst)
+            && self.guest_open.load(Ordering::SeqCst)
+    }
+
+    pub fn drain_signal(&self) {
+        let _queue = self.from_guest.lock().unwrap();
+        while self.signal.read().unwrap_or(0) != 0 {}
+    }
+}
+
 impl RelayTransport {
+    pub fn recovery_handle(&self) -> RecoveryHandle {
+        RecoveryHandle {
+            epoch: Arc::clone(&self.epoch),
+            dead: Arc::clone(&self.dead),
+            guest_open: Arc::clone(&self.guest_open),
+            signal: Arc::clone(&self.signal),
+            from_guest: Arc::clone(&self.from_guest),
+        }
+    }
+
+    /// Clear partial read state and pending wake-ups before a fresh FUSE session
+    /// on a newly mounted `/dev/fuse` connection.
+    pub fn reset_for_new_session(&mut self) {
+        self.pending.clear();
+        self.pending_pos = 0;
+        {
+            let mut queue = self.from_guest.lock().unwrap();
+            queue.chunks.clear();
+            queue.bytes = 0;
+            while self.signal.read().unwrap_or(0) != 0 {}
+        }
+    }
+
     /// The flag the guest's `open(2)` sets. The pump waits for it before it
     /// mounts, so the kernel's INIT request cannot race the guest.
     pub fn guest_open(&self) -> Arc<AtomicBool> {
@@ -947,11 +1050,12 @@ impl AsRawFd for RelayTransport {
 /// The socket is created by the serving thread, so the caller must wait for
 /// `socket` to exist before it lets the VM attach the device: the frontend
 /// dials, it does not listen.
-pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTransport> {
+pub fn start(socket: &Path, port_name: &str, debug: bool, recover: bool) -> Result<RelayTransport> {
     let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let kick = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the rx eventfd")?);
     let signal = Arc::new(EventFd::new(EFD_NONBLOCK).context("failed to create the wake eventfd")?);
     let dead = Arc::new(AtomicBool::new(false));
+    let epoch = Arc::new(AtomicU64::new(1));
     let guest_open = Arc::new(AtomicBool::new(false));
     let from_guest = Arc::new(Mutex::new(GuestQueue::default()));
 
@@ -959,14 +1063,18 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
         to_guest: to_guest_rx,
         kick: Arc::clone(&kick),
     }));
-    let backend = Arc::new(RwLock::new(ConsoleBackend::new(
+    let mut console = ConsoleBackend::new(
         Arc::clone(&shared),
         Arc::clone(&guest_open),
         Arc::clone(&from_guest),
         Arc::clone(&signal),
         port_name.to_owned(),
         debug,
-    )));
+    );
+    console.dead = Arc::clone(&dead);
+    console.recover = recover;
+    console.epoch = Arc::clone(&epoch);
+    let backend = Arc::new(RwLock::new(console));
 
     let thread_backend = Arc::clone(&backend);
     let thread_dead = Arc::clone(&dead);
@@ -1043,6 +1151,7 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
         kick,
         dead,
         guest_open,
+        epoch,
         pending: Vec::new(),
         pending_pos: 0,
         block_log: debug,
@@ -1057,8 +1166,113 @@ pub fn start(socket: &Path, port_name: &str, debug: bool) -> Result<RelayTranspo
 /// Wake the pump out of its signal wait: closing the queue and arming the
 /// eventfd is what makes its `read` return EOF.
 fn close_guest_queue(queue: &Arc<Mutex<GuestQueue>>, signal: &Arc<EventFd>) {
-    queue.lock().unwrap().closed = true;
+    {
+        let mut q = queue.lock().unwrap();
+        q.chunks.clear();
+        q.bytes = 0;
+        q.closed = true;
+    }
     let _ = signal.write(1);
+}
+#[cfg(test)]
+pub(crate) struct TransportControlForTest {
+    backend: ConsoleBackend,
+    from_guest: Arc<Mutex<GuestQueue>>,
+    signal: Arc<EventFd>,
+}
+
+#[cfg(test)]
+impl TransportControlForTest {
+    pub(crate) fn guest_port_open(&mut self) {
+        self.backend.handle_control(VirtioConsoleControl {
+            id: 0,
+            event: VIRTIO_CONSOLE_PORT_OPEN,
+            value: 1,
+        });
+    }
+
+    pub(crate) fn guest_port_close(&mut self) {
+        self.backend.handle_control(VirtioConsoleControl {
+            id: 0,
+            event: VIRTIO_CONSOLE_PORT_OPEN,
+            value: 0,
+        });
+    }
+
+    pub(crate) fn push_reply(&self, frame: &[u8]) {
+        {
+            let mut queue = self.from_guest.lock().unwrap();
+            queue.bytes += frame.len();
+            queue.chunks.push_back(frame.to_vec());
+        }
+        self.signal.write(1).expect("wake pump");
+    }
+
+    pub(crate) fn drain_requests(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let shared = self.backend.shared.lock().unwrap();
+        while let Ok(req) = shared.to_guest.try_recv() {
+            out.push(req);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn transport_and_control_for_test() -> (RelayTransport, TransportControlForTest) {
+    transport_and_control_for_test_with(false)
+}
+
+#[cfg(test)]
+pub(crate) fn transport_and_control_for_test_with(
+    recover: bool,
+) -> (RelayTransport, TransportControlForTest) {
+    let (to_guest_tx, to_guest_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    let kick = Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd"));
+    let signal = Arc::new(EventFd::new(EFD_NONBLOCK).expect("eventfd"));
+    let dead = Arc::new(AtomicBool::new(false));
+    let epoch = Arc::new(AtomicU64::new(1));
+    let guest_open = Arc::new(AtomicBool::new(false));
+    let from_guest = Arc::new(Mutex::new(GuestQueue::default()));
+    let shared = Arc::new(Mutex::new(Shared {
+        to_guest: to_guest_rx,
+        kick: Arc::clone(&kick),
+    }));
+    let mut console = ConsoleBackend::new(
+        Arc::clone(&shared),
+        Arc::clone(&guest_open),
+        Arc::clone(&from_guest),
+        Arc::clone(&signal),
+        PORT_NAME.to_owned(),
+        false,
+    );
+    console.dead = Arc::clone(&dead);
+    console.recover = recover;
+    console.epoch = Arc::clone(&epoch);
+    let transport = RelayTransport {
+        to_guest: to_guest_tx,
+        from_guest: Arc::clone(&from_guest),
+        signal: Arc::clone(&signal),
+        kick,
+        dead,
+        guest_open,
+        epoch,
+        pending: Vec::new(),
+        pending_pos: 0,
+        block_log: false,
+        ctrl_tx_done: Arc::new(AtomicU64::new(0)),
+        ctrl_rx_written: Arc::new(AtomicU64::new(0)),
+        ctrl_pending: Arc::new(AtomicUsize::new(0)),
+        steps: Arc::new(AtomicU64::new(0)),
+    };
+    (
+        transport,
+        TransportControlForTest {
+            backend: console,
+            from_guest,
+            signal,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1087,6 +1301,7 @@ mod tests {
             kick,
             dead: Arc::new(AtomicBool::new(false)),
             guest_open: Arc::new(AtomicBool::new(false)),
+            epoch: Arc::new(AtomicU64::new(1)),
             pending: Vec::new(),
             pending_pos: 0,
             block_log: false,
@@ -1395,7 +1610,7 @@ mod tests {
         fn the_serve_loop_ends_when_the_frontend_leaves_and_not_before() {
             let dir = tempfile::tempdir().expect("temp dir");
             let socket = dir.path().join("console.sock");
-            let transport = start(&socket, PORT_NAME, false).expect("device starts");
+            let transport = start(&socket, PORT_NAME, false, false).expect("device starts");
 
             // The thread binds; the frontend dials, so wait for the socket.
             let deadline = std::time::Instant::now() + Duration::from_secs(5);

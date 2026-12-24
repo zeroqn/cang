@@ -44,15 +44,34 @@ fn program_from(override_value: Option<OsString>, nixos_wrapper_present: bool) -
 /// done with the mount (ticket 23 decision 4(a) - a serving guest's death keeps
 /// the mount and answers `EIO`; it never unmounts it).
 pub fn unmount(program: &OsString, mountpoint: &Path) -> Result<()> {
-    let output = Command::new(program)
-        .arg("-u")
+    run_unmount(program, mountpoint, false)
+}
+
+/// Detach `mountpoint` lazily with `fusermount3 -u -z`.
+///
+/// Recovery retires a mount whose guest server died after the last `/dev/fuse`
+/// descriptor closed. Lazy detach removes it from the namespace even while a
+/// holder keeps the old superblock; that superblock's connection is already
+/// aborted, so holders get `EIO` rather than blocking recovery.
+pub fn detach(program: &OsString, mountpoint: &Path) -> Result<()> {
+    run_unmount(program, mountpoint, true)
+}
+
+fn run_unmount(program: &OsString, mountpoint: &Path, lazy: bool) -> Result<()> {
+    let mut command = Command::new(program);
+    command.arg("-u");
+    if lazy {
+        command.arg("-z");
+    }
+    let output = command
         .arg(mountpoint)
         .output()
         .with_context(|| format!("failed to run {:?} -u", program))?;
     if !output.status.success() {
         anyhow::bail!(
-            "{:?} -u {} failed ({}): {}",
+            "{:?} -u{} {} failed ({}): {}",
             program,
+            if lazy { " -z" } else { "" },
             mountpoint.display(),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()

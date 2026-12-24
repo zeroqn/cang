@@ -80,8 +80,24 @@ pub(in crate::guest_init) enum InternalSubcommand {
     Podman(PodmanCommand),
     Pulse(PulseCommand),
     Resize(ResizeCommand),
+    #[command(name = "relay-supervise")]
+    RelaySupervise(RelaySuperviseCommand),
     Swap(SwapCommand),
     Workspace(WorkspaceCommand),
+}
+
+/// Detached supervisor for `cang-guest-relay` when the recovery arm is on: it
+/// respawns the relay after exit and republishes its generation and pid.
+#[derive(Debug, Args, Clone, PartialEq, Eq)]
+pub(in crate::guest_init) struct RelaySuperviseCommand {
+    #[arg(long)]
+    pub(in crate::guest_init) port_name: String,
+    #[arg(long)]
+    pub(in crate::guest_init) root: String,
+    #[arg(long)]
+    pub(in crate::guest_init) relay_binary: PathBuf,
+    #[arg(long)]
+    pub(in crate::guest_init) ready_file: PathBuf,
 }
 
 /// `cang-guest-init internal swap ...`: the guest swap worker `cang enter`

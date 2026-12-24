@@ -28,6 +28,7 @@ fn protected_worker_label(command: &InternalSubcommand) -> Option<&'static str> 
         InternalSubcommand::Nix(_)
         | InternalSubcommand::Podman(_)
         | InternalSubcommand::Resize(_)
+        | InternalSubcommand::RelaySupervise(_)
         | InternalSubcommand::Workspace(_) => None,
     }
 }
@@ -123,6 +124,14 @@ pub(in crate::guest_init) fn run(command: GuestInitCommand) -> Result<()> {
                 },
                 InternalSubcommand::Resize(resize) => {
                     crate::guest_init::components::disk::resize::run(resize.target)
+                }
+                InternalSubcommand::RelaySupervise(command) => {
+                    crate::guest_init::components::relay::run_supervisor(
+                        command.port_name,
+                        command.root,
+                        command.relay_binary,
+                        command.ready_file,
+                    )
                 }
             }
         }
