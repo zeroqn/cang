@@ -222,19 +222,37 @@ fn main() -> Result<()> {
             eprintln!(
                 "relay-pump: guest relay reopened; retiring old host mount and mounting a fresh one"
             );
-            if fusermount::is_fuse_mount(&args.mountpoint)
-                && let Err(err) = fusermount::unmount(&fusermount_program, &args.mountpoint)
-                && let Err(lazy_err) = fusermount::detach(&fusermount_program, &args.mountpoint)
-            {
-                report(&args.state_file, &format!("error remount unmount {err:#}"));
-                bail!(
-                    "failed to unmount retired relay mount after guest relay restart: {err:#}; lazy detach: {lazy_err:#}"
-                );
+            // Do not gate on `is_fuse_mount` here: `statfs` on the just-aborted
+            // FUSE connection fails with ENOTCONN/EIO, which looks like "not
+            // mounted" while the dead mount is still attached in our namespace.
+            // Unmount by command and verify from mountinfo, not `stat`/`statfs`.
+            let mut detached_attempted = false;
+            let mut retired_gone = false;
+            let settle_start = std::time::Instant::now();
+            while settle_start.elapsed() < std::time::Duration::from_secs(8) {
+                if !mount::is_mounted(&args.mountpoint) && args.mountpoint.is_dir() {
+                    retired_gone = true;
+                    break;
+                }
+                if mount::is_mounted(&args.mountpoint)
+                    && fusermount::unmount(&fusermount_program, &args.mountpoint).is_err()
+                {
+                    let _ = fusermount::detach(&fusermount_program, &args.mountpoint);
+                    detached_attempted = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
             }
-            if fusermount::is_fuse_mount(&args.mountpoint) {
-                report(&args.state_file, "error remount mountpoint still mounted");
+            if !retired_gone {
+                report(
+                    &args.state_file,
+                    "error remount unmount retired mount stayed mounted",
+                );
+                eprintln!(
+                    "relay-pump: could not retire old mount at '{}' (lazy detach attempted: {detached_attempted})",
+                    args.mountpoint.display()
+                );
                 bail!(
-                    "retired relay mount is still mounted at '{}'",
+                    "failed to unmount retired relay mount at '{}' before remount",
                     args.mountpoint.display()
                 );
             }
