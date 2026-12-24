@@ -16,6 +16,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -90,7 +91,8 @@ fn start_supervised(port_name: &str, root: &str) -> Result<()> {
     let current = std::env::current_exe().context("failed to resolve guest-init executable")?;
     let ready_file = PathBuf::from(DEFAULT_READY_FILE);
     let _ = std::fs::remove_file(&ready_file);
-    let mut child = Command::new(&current)
+    let mut command = Command::new(&current);
+    command
         .arg("internal")
         .arg("relay-supervise")
         .arg("--port-name")
@@ -103,7 +105,19 @@ fn start_supervised(port_name: &str, root: &str) -> Result<()> {
         .arg(&ready_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // SAFETY: setsid is async-signal-safe and takes no arguments. Give the
+    // supervisor its own session so terminal signals for the workload's
+    // process group (Ctrl-C on the guest shell) never reach it or its children.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("failed to spawn relay supervisor '{}'", current.display()))?;
 
