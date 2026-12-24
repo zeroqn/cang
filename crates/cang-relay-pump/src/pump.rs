@@ -814,6 +814,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                     "relay-pump: write to guest failed: {err} -> EIO mode"
                 ));
                 outcome.dead = true;
+                idle_transport = false;
             }
             stats.record(
                 opcode,
@@ -832,6 +833,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                 "relay-pump: write to guest failed: {err} -> EIO mode"
             ));
             outcome.dead = true;
+            idle_transport = false;
             guard.set(STAGE_WRITE_FUSE, opcode, unique);
             deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
             stats.record(
@@ -851,6 +853,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
             Ok(None) => {
                 log("relay-pump: guest transport closed -> EIO mode, mount kept");
                 outcome.dead = true;
+                idle_transport = false;
                 guard.set(STAGE_WRITE_FUSE, opcode, unique);
                 deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
                 stats.record(
@@ -868,6 +871,7 @@ fn relay_inner<T: Read + Write + std::os::unix::io::AsRawFd>(
                     "relay-pump: reading the guest's reply failed: {err}"
                 ));
                 outcome.dead = true;
+                idle_transport = false;
                 guard.set(STAGE_WRITE_FUSE, opcode, unique);
                 deliver(fuse_fd, &error_reply(unique, libc::EIO), log.as_ref())?;
                 stats.record(
@@ -1875,5 +1879,71 @@ mod tests {
         let seen = stages_seen.lock().expect("stages");
         assert!(seen.contains(&STAGE_WRITE_GUEST), "saw stages: {seen:?}");
         assert!(seen.contains(&STAGE_READ_REPLY), "saw stages: {seen:?}");
+    }
+    #[test]
+    fn a_guest_port_close_answers_eio_instead_of_hanging() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_stop();
+            }
+        }
+        let _clear = ClearOnDrop;
+        let _guard = stop_test_guard();
+        clear_stop();
+        install_stop_channel().expect("stop channel");
+        let (fuse_side, fuse_pump) = UnixStream::pair().expect("fuse pair");
+        let mut fuse_side = fuse_side;
+        fuse_side
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("timeout");
+
+        let (mut transport, mut device) = crate::vhu_console::transport_and_control_for_test();
+        device.guest_port_open();
+        let pump_fd = fuse_pump.as_raw_fd();
+        let handle = thread::spawn(move || {
+            let mut stats = Stats::disabled();
+            relay(pump_fd, &mut transport, &mut stats, Arc::new(|_: &str| {}))
+                .expect("relay should run")
+        });
+
+        // In-flight request at the moment the guest relay closes its port.
+        fuse_side
+            .write_all(&request(3, 61, &[0u8; 8]))
+            .expect("write in-flight request");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while device.drain_requests().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pump forwards the in-flight request"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        device.guest_port_close();
+
+        let first = read_reply(&mut fuse_side);
+        assert_eq!(u64::from_le_bytes(first[8..16].try_into().unwrap()), 61);
+        assert_eq!(
+            i32::from_le_bytes(first[4..8].try_into().unwrap()),
+            -libc::EIO
+        );
+
+        // Every later request is refused with EIO promptly, not hung on transport.
+        for unique in [62u64, 63] {
+            fuse_side
+                .write_all(&request(3, unique, &[0u8; 8]))
+                .expect("write later request");
+            let reply = read_reply(&mut fuse_side);
+            assert_eq!(u64::from_le_bytes(reply[8..16].try_into().unwrap()), unique);
+            assert_eq!(
+                i32::from_le_bytes(reply[4..8].try_into().unwrap()),
+                -libc::EIO
+            );
+        }
+
+        request_stop();
+        let outcome = handle.join().expect("relay thread joins");
+        assert!(outcome.dead);
+        assert!(outcome.stopped);
     }
 }
