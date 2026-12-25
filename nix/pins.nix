@@ -84,7 +84,7 @@ in
     systems = {
       x86_64-linux = {
         asset = "mesa-26.3.2-x86_64-linux.tar.gz";
-        hash = "sha256-FsYiTd7ef8kyJUVtFrLx9KFmlyDHoK+3V9Xxj/6j7kk=";
+        hash = "sha256-Lr7EORVH85qssBDf7yrLxUvrqnBF0yprZGhItmR9MLI=";
       };
     };
   };
