@@ -28,7 +28,13 @@
 //! confined by neither: it is the mount owner, not guest-facing parsing code.
 //! What it touches is `/dev/fuse`, one unix socket, and its own stderr.
 //!
-//! # Failure: `-EIO`, never an unmount
+//! # Failure modes (with and without recovery)
+//!
+//! The host launcher runs recovery on by default (unless
+//! `CANG_WORKSPACE_RELAY_RECOVER=0`) and passes `CANG_WORKSPACE_RELAY_RECOVER=1`
+//! explicitly. With recovery on the pump serves socket epochs, answers
+//! `-EIO`/`ENOTCONN` between epochs and remounts a fresh FUSE connection on
+//! the next guest relay epoch. With recovery off (`CANG_WORKSPACE_RELAY_RECOVER=0`):
 //!
 //! Ticket 23 decision 4(a), as amended by note 63: when the guest stops
 //! answering, every subsequent request is answered `-EIO` **immediately** and

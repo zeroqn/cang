@@ -13,9 +13,9 @@
 //!   while the task runs (cang is blocked in the supervisor by then, so the
 //!   report comes from a watcher thread reading the pump's state file);
 //! * unmount when cang exits: a serving guest's death keeps the mount answering
-//!   `EIO` (ticket 23 decision 4(a)), except under `CANG_WORKSPACE_RELAY_RECOVER=1`
-//!   where this guard also respawns an exited pump (bounded restarts) and the
-//!   pump remounts a fresh FUSE connection once the guest relay reopens;
+//!   `EIO` (ticket 23 decision 4(a)); by default (unless `CANG_WORKSPACE_RELAY_RECOVER=0`)
+//!   this guard also respawns an exited pump (bounded restarts) and the pump
+//!   remounts a fresh FUSE connection once the guest relay reopens;
 //! * at that exit, repeat a refused unmount lazily, so a host process that holds
 //!   the mount cannot leave the launch directory unusable - see [`detach`].
 //!
@@ -58,22 +58,35 @@ pub(in crate::runtime::session) fn guest_env_pair_from_value(
         })
         .map(|_| (WATCH_ENV.to_owned(), "1".to_owned()))
 }
+/// Whether workspace relay recovery is enabled for `CANG_WORKSPACE_RELAY_RECOVER`.
+///
+/// Recovery is on by default; `0`, `false`, `no` or `off` opt out.
+pub(in crate::runtime::session) fn recover_enabled_from_value(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// The guest environment pair for `CANG_WORKSPACE_RELAY_RECOVER`, always explicit
+/// (`1` or `0`) so host, pump and guest-init follow the exact same policy.
 pub(in crate::runtime::session) fn recover_guest_env_pair_from_process_env()
 -> Option<(String, String)> {
-    recover_guest_env_pair_from_value(std::env::var(RECOVER_ENV).ok().as_deref())
+    Some(recover_guest_env_pair_from_value(
+        std::env::var(RECOVER_ENV).ok().as_deref(),
+    ))
 }
 
 pub(in crate::runtime::session) fn recover_guest_env_pair_from_value(
     value: Option<&str>,
-) -> Option<(String, String)> {
-    value
-        .filter(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .map(|_| (RECOVER_ENV.to_owned(), "1".to_owned()))
+) -> (String, String) {
+    let enabled = recover_enabled_from_value(value);
+    (
+        RECOVER_ENV.to_owned(),
+        if enabled { "1" } else { "0" }.to_owned(),
+    )
 }
 
 /// Where the pump reports its state, inside the task directory.
@@ -158,6 +171,7 @@ struct PumpLaunchSpec {
     port_name: String,
     want_stats: bool,
     log_level: LogLevel,
+    recover: bool,
 }
 
 impl PumpLaunchSpec {
@@ -176,6 +190,9 @@ impl PumpLaunchSpec {
             self.want_stats,
             self.log_level,
         );
+        // Pass the resolved policy explicitly so pump and supervisor agree
+        // even when CANG_WORKSPACE_RELAY_RECOVER is unset on the CLI.
+        command.env(RECOVER_ENV, if self.recover { "1" } else { "0" });
         // SAFETY: `prctl` is async-signal-safe and only sets the parent-death
         // signal for the child that is about to exec.
         unsafe {
@@ -260,6 +277,7 @@ impl WorkspaceRelayGuard {
             port_name: port_name.to_owned(),
             want_stats,
             log_level,
+            recover: recover_enabled_from_value(std::env::var(RECOVER_ENV).ok().as_deref()),
         };
         let state_file = spec.state_file();
         let mut initial_child = spec.spawn()?;
@@ -288,8 +306,7 @@ impl WorkspaceRelayGuard {
         let reported = Arc::new(Mutex::new(false));
         let mount_lost = Arc::new(Mutex::new(None));
         let tearing_down = Arc::new(AtomicBool::new(false));
-        let recover =
-            recover_guest_env_pair_from_value(std::env::var(RECOVER_ENV).ok().as_deref()).is_some();
+        let recover = spec.recover;
         let child = Arc::new(Mutex::new(initial_child));
         let pid_shared = Arc::new(AtomicI32::new(pid));
         let supervisor_gave_up = Arc::new(AtomicBool::new(false));
@@ -1335,13 +1352,19 @@ exit 1"#,
     /// output carries none of its lines.
 
     #[test]
-    fn the_recover_knob_is_only_forwarded_for_a_truthy_value() {
+    fn recovery_is_on_by_default_and_opt_out_sets_explicit_zero() {
+        assert!(recover_enabled_from_value(None));
+        assert!(recover_enabled_from_value(Some("1")));
+        assert!(!recover_enabled_from_value(Some("0")));
+        assert!(!recover_enabled_from_value(Some("OFF")));
         assert_eq!(
-            recover_guest_env_pair_from_value(Some("1")),
-            Some((RECOVER_ENV.to_owned(), "1".to_owned()))
+            recover_guest_env_pair_from_value(None),
+            (RECOVER_ENV.to_owned(), "1".to_owned())
         );
-        assert_eq!(recover_guest_env_pair_from_value(Some("0")), None);
-        assert_eq!(recover_guest_env_pair_from_value(None), None);
+        assert_eq!(
+            recover_guest_env_pair_from_value(Some("0")),
+            (RECOVER_ENV.to_owned(), "0".to_owned())
+        );
     }
 
     #[test]

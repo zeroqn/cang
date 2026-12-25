@@ -16,10 +16,11 @@
 //! yet, and the driver drops what arrives then.
 //!
 //! See the crate documentation for why this runs outside cang's
-//! Landlock/seccomp and for the default death contract (`-EIO`, never an
-//! unmount). With `CANG_WORKSPACE_RELAY_RECOVER=1` the pump serves a sequence of
-//! socket epochs, answers `-EIO` between them and remounts a fresh FUSE
-//! connection on the next guest relay epoch.
+//! Landlock/seccomp. The host launcher passes `CANG_WORKSPACE_RELAY_RECOVER`
+//! explicitly (`1` by default, `0` to opt out): with `1` the pump serves a
+//! sequence of socket epochs, answers `-EIO` between them and remounts a fresh
+//! FUSE connection on the next guest relay epoch; with `0` a dead mount keeps
+//! the `-EIO` contract and is never unmounted early.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;

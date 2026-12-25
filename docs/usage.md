@@ -386,9 +386,10 @@ What it promises, and what it does not:
   hanging. A guest `PORT_OPEN` close wakes the pump straight into `-EIO`, and it
   names the transition only in its debug output (`--log-level debug`, or
   `CANG_RELAY_PUMP_DEBUG=1`; `docs/diagnostics.md`);
-- `CANG_WORKSPACE_RELAY_RECOVER=1` opts in to recovering the host view when
-  the guest's relay, the pump process or the pump's vhost-user connection
-  fails. Three pieces cooperate while the guest VM keeps running:
+- Relay view recovery is **on by default** (`CANG_WORKSPACE_RELAY_RECOVER=0` opts
+  out). It recovers the host view when the guest's relay, the pump process or
+  the pump's vhost-user connection fails. Three pieces cooperate while the
+  guest VM keeps running:
 
   * `cang-guest-init` runs `cang-guest-relay` under a detached supervisor
     (`internal relay-supervise`, own session) that respawns a dead relay;
@@ -421,10 +422,10 @@ What it promises, and what it does not:
   in a host process. A pump that is killed outright (a `kill -9`, the OOM killer)
   is the one state with no graceful answer: the mount stays with its connection
   gone, so every access answers `Transport endpoint is not connected` and cang
-  says so on one line when it happens. Without `CANG_WORKSPACE_RELAY_RECOVER=1`
-  a dead pump cannot be revived for that launch, so the way back is
-  `fusermount3 -u -z <dir>` and a new launch (with recovery enabled a fresh
-  pump replaces it as described above). The
+  says so on one line when it happens. With `CANG_WORKSPACE_RELAY_RECOVER=0`
+  (or once recovery is off) a dead pump cannot be revived for that launch, so
+  the way back is `fusermount3 -u -z <dir>` and a new launch. With recovery on
+  (the default) a fresh pump replaces it as described above. The
   tree itself is on the image (or on the host), never only in the view.
 
 The mount does not arbitrate a concurrent host write and guest write to one
