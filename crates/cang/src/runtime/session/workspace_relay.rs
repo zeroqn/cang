@@ -61,6 +61,10 @@ pub(in crate::runtime::session) fn guest_env_pair_from_value(
 /// Whether workspace relay recovery is enabled for `CANG_WORKSPACE_RELAY_RECOVER`.
 ///
 /// Recovery is on by default; `0`, `false`, `no` or `off` opt out.
+pub(in crate::runtime::session) fn recover_enabled_from_process_env() -> bool {
+    recover_enabled_from_value(std::env::var(RECOVER_ENV).ok().as_deref())
+}
+
 pub(in crate::runtime::session) fn recover_enabled_from_value(value: Option<&str>) -> bool {
     value.is_none_or(|value| {
         !matches!(
@@ -162,6 +166,13 @@ impl RelayMountOutcome {
 }
 
 /// A started pump plus the report its watcher thread fills in.
+#[derive(Clone, Copy)]
+pub(in crate::runtime::session) struct RelayPaths<'a> {
+    pub task_dir: &'a Path,
+    pub mountpoint: &'a Path,
+    pub socket: &'a Path,
+}
+
 #[derive(Clone)]
 struct PumpLaunchSpec {
     program: OsString,
@@ -260,24 +271,25 @@ impl WorkspaceRelayGuard {
     /// The pump connects to `socket` (the unix socket libkrun binds for the
     /// guest's relay listener) before it mounts, so a guest whose relay is late
     /// costs a retry rather than a hung `mount(2)`.
-    pub(crate) fn start(
+    pub(in crate::runtime::session) fn start(
         program: OsString,
-        task_dir: &Path,
-        mountpoint: &Path,
-        socket: &Path,
+        paths: RelayPaths<'_>,
         port_name: &str,
         want_stats: bool,
         log_level: LogLevel,
+        recover: bool,
     ) -> Result<Self> {
+        let socket = paths.socket;
+        let mountpoint = paths.mountpoint;
         let spec = PumpLaunchSpec {
             program,
-            task_dir: task_dir.to_path_buf(),
-            mountpoint: mountpoint.to_path_buf(),
-            socket: socket.to_path_buf(),
+            task_dir: paths.task_dir.to_path_buf(),
+            mountpoint: paths.mountpoint.to_path_buf(),
+            socket: paths.socket.to_path_buf(),
             port_name: port_name.to_owned(),
             want_stats,
             log_level,
-            recover: recover_enabled_from_value(std::env::var(RECOVER_ENV).ok().as_deref()),
+            recover,
         };
         let state_file = spec.state_file();
         let mut initial_child = spec.spawn()?;
@@ -1033,12 +1045,15 @@ while true; do sleep 1; done"#,
 
         let guard = WorkspaceRelayGuard::start(
             OsString::from(pump.to_str().expect("utf8")),
-            &task,
-            &mountpoint,
-            &socket,
+            RelayPaths {
+                task_dir: &task,
+                mountpoint: &mountpoint,
+                socket: &socket,
+            },
             "cang-workspace-relay",
             false,
             LogLevel::Off,
+            false,
         )
         .expect("guard");
 
@@ -1087,12 +1102,15 @@ exit 0"#,
 
         let guard = WorkspaceRelayGuard::start(
             OsString::from(pump.to_str().expect("utf8")),
-            &task,
-            &mountpoint,
-            &socket,
+            RelayPaths {
+                task_dir: &task,
+                mountpoint: &mountpoint,
+                socket: &socket,
+            },
             "cang-workspace-relay",
             false,
             LogLevel::Off,
+            false,
         )
         .expect("guard");
         let _ = guard.child.lock().unwrap().try_wait();
@@ -1138,12 +1156,15 @@ while true; do sleep 1; done"#,
 
         let mut guard = WorkspaceRelayGuard::start(
             OsString::from(pump.to_str().expect("utf8")),
-            &task,
-            &mountpoint,
-            &socket,
+            RelayPaths {
+                task_dir: &task,
+                mountpoint: &mountpoint,
+                socket: &socket,
+            },
             "cang-workspace-relay",
             false,
             LogLevel::Off,
+            false,
         )
         .expect("guard");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1188,12 +1209,15 @@ exit 1"#,
 
         let guard = WorkspaceRelayGuard::start(
             OsString::from(pump.to_str().expect("utf8")),
-            &task,
-            &mountpoint,
-            &socket,
+            RelayPaths {
+                task_dir: &task,
+                mountpoint: &mountpoint,
+                socket: &socket,
+            },
             "cang-workspace-relay",
             false,
             LogLevel::Off,
+            false,
         )
         .expect("guard");
         let _ = guard.child.lock().unwrap().try_wait();
@@ -1223,12 +1247,15 @@ exit 1"#,
         std::fs::create_dir(&mountpoint).expect("mountpoint");
         let err = WorkspaceRelayGuard::start(
             OsString::from("/nonexistent/cang-relay-pump"),
-            &task,
-            &mountpoint,
-            &dir.path().join("relay.sock"),
+            RelayPaths {
+                task_dir: &task,
+                mountpoint: &mountpoint,
+                socket: &dir.path().join("relay.sock"),
+            },
             "cang-workspace-relay",
             false,
             LogLevel::Off,
+            false,
         )
         .expect_err("a missing pump must fail by name");
         let message = format!("{err:#}");
@@ -1478,5 +1505,58 @@ exit 1"#,
         tearing_down.store(true, Ordering::SeqCst);
         handle.join().expect("liveness thread exits on teardown");
         assert!(mount_lost.lock().unwrap().is_none());
+    }
+    #[test]
+    fn supervised_guard_respawns_a_killed_pump_and_tears_down_the_replacement() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let task = dir.path().join("task");
+        std::fs::create_dir(&task).expect("task dir");
+        let mountpoint = dir.path().join("workspace");
+        std::fs::create_dir(&mountpoint).expect("mountpoint");
+        let socket = dir.path().join("relay.sock");
+        let pump = fake_pump(
+            dir.path(),
+            concat!(
+                "state=\"\"\nsock=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n",
+                "  if [ \"$1\" = \"--state-file\" ]; then state=\"$2\"; fi\n",
+                "  if [ \"$1\" = \"--socket\" ]; then sock=\"$2\"; fi\n",
+                "  shift\ndone\n: > \"$sock\"\necho \"ready workspace\" > \"$state\"\n",
+                "exec sleep 300"
+            ),
+        );
+        let mut guard = WorkspaceRelayGuard::start(
+            OsString::from(pump.to_str().expect("utf8")),
+            RelayPaths {
+                task_dir: &task,
+                mountpoint: &mountpoint,
+                socket: &socket,
+            },
+            "cang-workspace-relay",
+            false,
+            LogLevel::Off,
+            true,
+        )
+        .expect("guard");
+        let first_pid = guard.pid.load(Ordering::SeqCst);
+        assert_ne!(first_pid, 0);
+        guard
+            .child
+            .lock()
+            .expect("child lock")
+            .kill()
+            .expect("kill pump");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let new_pid = loop {
+            let cur = guard.pid.load(Ordering::SeqCst);
+            if cur != first_pid && !process_is_gone(cur) {
+                break cur;
+            }
+            assert!(Instant::now() < deadline, "supervisor respawns killed pump");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_ne!(new_pid, first_pid);
+        assert!(guard.mount_lost().is_none());
+        let _ = guard.teardown();
+        assert!(process_is_gone(new_pid), "teardown reaps replacement pump");
     }
 }

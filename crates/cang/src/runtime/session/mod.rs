@@ -931,12 +931,15 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                             let workspace_relay_guard = match &workspace_relay {
                                 Some(relay) => Some(workspace_relay::WorkspaceRelayGuard::start(
                                     workspace_relay::pump_program(),
-                                    lease.handle().task_dir(),
-                                    &plan.workspace_dir,
-                                    &relay.socket,
+                                    workspace_relay::RelayPaths {
+                                        task_dir: lease.handle().task_dir(),
+                                        mountpoint: &plan.workspace_dir,
+                                        socket: &relay.socket,
+                                    },
                                     &relay.port_name,
                                     plan.profile,
                                     plan.log_level,
+                                    workspace_relay::recover_enabled_from_process_env(),
                                 )?),
                                 None => None,
                             };
