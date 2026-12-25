@@ -39,11 +39,11 @@
     "libkrunfw-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1795627648,
-        "narHash": "sha256-zsvYg6bq8SlVz6oNPYlGGnww9XLt0R1JH5OJwy398Ls=",
+        "lastModified": 1798136002,
+        "narHash": "sha256-NkBwzKMlMpVx6oEmdstrsaHX33iNDvRH2Lm6xm6ACQs=",
         "owner": "zeroqn",
         "repo": "libkrunfw",
-        "rev": "dff0fff885d71e1ac2cd0ddd8dd3363e30a12ae3",
+        "rev": "79d35e72b051daa034a589da480cacec143c7c1c",
         "type": "github"
       },
       "original": {
