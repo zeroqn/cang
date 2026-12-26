@@ -79,12 +79,12 @@ in
     owner = "zeroqn";
     repo = "cang";
     tag = "alpha";
-    version = "26.3.2";
-    revision = "mesa-26.3.2";
+    version = "26.3.3";
+    revision = "mesa-26.3.3";
     systems = {
       x86_64-linux = {
-        asset = "mesa-26.3.2-x86_64-linux.tar.gz";
-        hash = "sha256-Lr7EORVH85qssBDf7yrLxUvrqnBF0yprZGhItmR9MLI=";
+        asset = "mesa-26.3.3-x86_64-linux.tar.gz";
+        hash = "sha256-C4etj1KdUJEKMAJkiIE+l2k96glXVWjbCtH2PdW5U5Y=";
       };
     };
   };
