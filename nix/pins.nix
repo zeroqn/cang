@@ -295,11 +295,11 @@ in
   libkrunfwRelease = {
     owner = "zeroqn";
     repo = "libkrunfw";
-    tag = "v5.6.2-cang.8";
+    tag = "v5.6.2-cang.9";
     systems = {
       x86_64-linux = {
         asset = "libkrunfw-x86_64-kvm-lto.tgz";
-        hash = "sha256-8awMT/zvAIXbgWdRS2Ghrbp2R6BBwL7lezj4WY3n20o=";
+        hash = "sha256-dM91MZ18PIm2HrlOkjKb9mK6HEydxaFM66J1cnzTNqA=";
       };
       aarch64-linux = {
         tag = "v5.6.2-cang-lts.2";
