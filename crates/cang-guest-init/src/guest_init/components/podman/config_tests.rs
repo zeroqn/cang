@@ -40,7 +40,11 @@ fn podman_prep_generates_containers_config_for_rootless_internal() {
 
 #[test]
 fn podman_prep_generates_registries_and_policy() {
-    assert!(registries_conf().contains("registries = [\"docker.io\"]"));
+    assert!(registries_conf().contains("unqualified-search-registries = [\"docker.io\"]"));
+    assert!(
+        !registries_conf().contains("[registries."),
+        "v1 registries.conf tables removed in Podman 6"
+    );
     assert!(policy_json().contains("insecureAcceptAnything"));
     assert!(policy_json().contains("docker-daemon"));
 }

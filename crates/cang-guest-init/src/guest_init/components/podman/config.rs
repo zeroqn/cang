@@ -77,15 +77,9 @@ network_backend = "netavark"
     )
 }
 
+/// `registries.conf` v2: Podman 6 removed v1 support, and v2 also works on Podman 3-5.
 pub(in crate::guest_init) fn registries_conf() -> &'static str {
-    r#"[registries.block]
-registries = []
-
-[registries.insecure]
-registries = []
-
-[registries.search]
-registries = ["docker.io"]
+    r#"unqualified-search-registries = ["docker.io"]
 "#
 }
 
