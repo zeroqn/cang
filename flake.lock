@@ -22,11 +22,11 @@
     "libkrun-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1798134249,
-        "narHash": "sha256-AjEWdILnAG0/boljBSpnVNB84dZ//ADWJMa03nZO1QU=",
+        "lastModified": 1798302550,
+        "narHash": "sha256-iGChpDTx/szvYvtN8YcFiyugqoY137DMe2SsjeGtXB0=",
         "owner": "zeroqn",
         "repo": "libkrun",
-        "rev": "eb9d3b2933c21bd4526177bb3fb90d8aab7ca6ab",
+        "rev": "5d75b979e2bc084b09bba3d81d7397abce0969fa",
         "type": "github"
       },
       "original": {
@@ -39,11 +39,11 @@
     "libkrunfw-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1798279675,
-        "narHash": "sha256-qr7U40Yp7VndTrNO0a/iRlFPzfljiVEY4FHSqaTvgGo=",
+        "lastModified": 1798302550,
+        "narHash": "sha256-xQ9dzOZc+6EdbqdPL35HwofWD5DZeYgSiuM83e+zssM=",
         "owner": "zeroqn",
         "repo": "libkrunfw",
-        "rev": "ab19cd3ce614127dfad2d0f69d857881ef527fc0",
+        "rev": "c98c84a1adb1d718a5970ac56812ba64dff03398",
         "type": "github"
       },
       "original": {
