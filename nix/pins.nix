@@ -26,19 +26,19 @@ in
   piAotRelease = {
     owner = "zeroqn";
     repo = "pi";
-    tag = "pi-v1.10.0-r2";
-    version = "1.10.0";
-    bunVersion = "1.5.0";
-    bunRevision = "1.5.0-canary.1+bb127875f";
+    tag = "pi-v1.12.0-r1";
+    version = "1.12.0";
+    bunVersion = "1.5.1";
+    bunRevision = "1.5.1-canary.1+f4d77acea";
     systems = {
       x86_64-linux = {
         piAot = {
-          asset = "pi-aot-1.10.0-x86_64-linux.tar.gz";
-          hash = "sha256-DHNr9tfo+wEn9kP/KIDNnAclHl/36vb9egfrnqKZzKg=";
+          asset = "pi-aot-1.12.0-x86_64-linux.tar.gz";
+          hash = "sha256-ANBLu5Q9KalbPfq8P+7JK+LHkY5zkjf8D8W4OiV9oxU=";
         };
         bunAot = {
-          asset = "bun-aot-canary-20261215-x86_64-linux.zip";
-          hash = "sha256-ZPtwx9zltal99OV+PfOO6Bgm0pfOCNB/XUAPujAO9pY=";
+          asset = "bun-aot-canary-20261223-x86_64-linux.zip";
+          hash = "sha256-IhJk/VZ9qIjcJ3AbBNTkcRRB0WD9daW9WJyOtWwpgAU=";
         };
       };
     };
@@ -58,13 +58,13 @@ in
   piTuiRelease = {
     owner = "zeroqn";
     repo = "pi";
-    tag = "tui-v0.1.1";
-    version = "0.1.1";
+    tag = "tui-v0.1.5";
+    version = "0.1.5";
     systems = {
       x86_64-linux = {
         piTui = {
-          asset = "pi-tui-0.1.1-x86_64-linux.tar.gz";
-          hash = "sha256-KZnFfMXTpFtfhNK9UJR4aKNNQd5hbgiISt8v35w9w8U=";
+          asset = "pi-tui-0.1.5-x86_64-linux.tar.gz";
+          hash = "sha256-vKnNLW0i5OrZsqs46r8QJJmYLp3JksZE20JAyiwAL/Y=";
         };
       };
     };
