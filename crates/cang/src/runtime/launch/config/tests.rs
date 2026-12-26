@@ -2244,7 +2244,7 @@ fn launch_config_writes_balloon_only_for_auto_and_defaults_missing_to_off() {
 }
 
 #[test]
-fn launch_config_writes_console_backpressure_only_when_on_and_defaults_missing_to_off() {
+fn launch_config_writes_console_backpressure_only_when_off_and_defaults_missing_to_on() {
     let image_process_config = OciProcessConfig::default();
     let mounts = test_mounts();
     let spec = |console_backpressure: bool| LaunchSpec {
@@ -2291,10 +2291,9 @@ fn launch_config_writes_console_backpressure_only_when_on_and_defaults_missing_t
     assert!(!off.console_backpressure);
     let text = off.serialize();
     assert!(
-        !text
-            .lines()
+        text.lines()
             .any(|line| line.starts_with("console_backpressure=")),
-        "off must be omitted"
+        "off must be serialized as the opt-out"
     );
     assert!(
         !LaunchConfig::parse(&text)
@@ -2306,13 +2305,15 @@ fn launch_config_writes_console_backpressure_only_when_on_and_defaults_missing_t
     assert!(on.console_backpressure);
     let text = on.serialize();
     assert!(
-        text.lines()
+        !text
+            .lines()
             .any(|line| line.starts_with("console_backpressure=")),
-        "on must be serialized"
+        "the default on value must be omitted"
     );
     assert!(
         LaunchConfig::parse(&text)
             .expect("on parses")
-            .console_backpressure
+            .console_backpressure,
+        "a missing field must default to on"
     );
 }

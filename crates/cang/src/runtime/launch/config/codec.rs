@@ -279,8 +279,8 @@ impl LaunchConfig {
         if self.balloon == BalloonMode::Auto {
             push_field(&mut out, "balloon", self.balloon.as_config_value());
         }
-        if self.console_backpressure {
-            push_field(&mut out, "console_backpressure", "1");
+        if !self.console_backpressure {
+            push_field(&mut out, "console_backpressure", "0");
         }
         push_field(&mut out, "seccomp.mode", self.seccomp.as_config_value());
         push_field(&mut out, "landlock.mode", self.landlock.as_config_value());
@@ -517,7 +517,7 @@ impl LaunchConfig {
             None => BalloonMode::Off,
         };
         let console_backpressure =
-            fields.get("console_backpressure").map(String::as_str) == Some("1");
+            fields.get("console_backpressure").map(String::as_str) != Some("0");
         let new_perms = fields
             .get("permissions")
             .map_or(

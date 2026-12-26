@@ -68,8 +68,8 @@ pub(crate) struct LaunchPlan {
     /// Whether this launch asks the guest for a sched_ext scheduler (`--scx`).
     /// The guest starts one by default; only `--scx=off` changes its environment.
     pub(crate) scx_enabled: bool,
-    /// `--console-backpressure`: experimental bounded virtio-console TX
-    /// backpressure (default off).
+    /// `--console-backpressure`: bounded virtio-console TX backpressure
+    /// (default on; `=off` opts out).
     pub(crate) console_backpressure: bool,
     /// `--balloon`: automatic balloon inflation for this launch (default auto, off opt-out).
     pub(crate) balloon: BalloonMode,

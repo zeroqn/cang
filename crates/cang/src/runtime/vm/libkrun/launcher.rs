@@ -39,9 +39,9 @@ pub(in crate::runtime::vm::libkrun) const PROFILE_KERNEL_CMDLINE_APPEND: &str =
 /// wants its old behaviour back can still call `madvise(MADV_NOHUGEPAGE)`.
 pub(in crate::runtime::vm::libkrun) const GUEST_KERNEL_CMDLINE_APPEND: &str =
     "transparent_hugepage=always";
-/// Experimental bounded virtio-console TX backpressure, read by the patched
-/// guest kernel's `virtio_console` module parameter. Appended only when
-/// `--console-backpressure=on` requested it.
+/// Bounded virtio-console TX backpressure, read by the patched guest kernel's
+/// `virtio_console` module parameter. Appended unless
+/// `--console-backpressure=off` opted out.
 pub(in crate::runtime::vm::libkrun) const CONSOLE_BACKPRESSURE_KERNEL_CMDLINE_APPEND: &str =
     "virtio_console.console_backpressure=on";
 /// `KRUN_TSI_FLAGS_HIJACK_INET`: the guest's TCP/UDP traffic is hijacked to the

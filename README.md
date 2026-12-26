@@ -194,15 +194,14 @@ rootless Podman tooling for development.
   kernel, so the failure mode is a slower guest, not a wedged one. The kernel
   symbols this needs - `KALLSYMS_ALL`, `IKCONFIG_PROC`, `FUNCTION_TRACER` - are
   recorded in [security](docs/security.md).
-- Experimental virtio-console TX backpressure: `--console-backpressure=on`
-  (default off, new launches only) appends
+- Bounded virtio-console TX backpressure is on by default: new launches append
   `virtio_console.console_backpressure=on` to the guest kernel command line.
   With matching firmware, a full TX ring makes TTY output return `-EAGAIN`
   and stay in the bounded HVC outbuf, while kernel-console output drops and
   counts bytes in the port debugfs `bytes_tx_dropped`/`tx_backpressure`
-  fields instead of spinning the writing vCPU with interrupts disabled. The
-  default off keeps the synchronous guest kernel behavior; no environment
-  alias exists, and attach/exec reject the flag.
+  fields instead of spinning the writing vCPU with interrupts disabled.
+  `--console-backpressure=off` opts out and keeps the synchronous guest kernel
+  behavior; no environment alias exists, and attach/exec reject the flag.
 - Guest-init processes the session cannot outlive are kept out of the guest OOM
   killer's reach (`oom_score_adj` -1000): the managed-session supervisor, the zram
   swap worker, the `/nix` overlay and Podman prep workers, the Pulse bridge, and

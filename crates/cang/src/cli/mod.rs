@@ -372,8 +372,8 @@ pub(crate) struct Cli {
         long = "console-backpressure",
         value_name = "MODE",
         value_parser = parse_console_backpressure_arg,
-        help = "Experimental bounded virtio-console TX backpressure (on or off, default off)",
-        long_help = "Experimental bounded virtio-console TX backpressure. Allowed values are on and off; omission means off. With off, the guest kernel keeps its synchronous put_chars wait. With on, cang appends virtio_console.console_backpressure=on to the guest kernel command line when the matching firmware is used: TTY output returns -EAGAIN on a full TX ring and stays in the bounded HVC outbuf, while kernel-console output drops and counts bytes. Only a new launch accepts this flag; attach and exec reject it. There is no environment alias."
+        help = "Bounded virtio-console TX backpressure (on or off, default on)",
+        long_help = "Bounded virtio-console TX backpressure. Allowed values are on and off; omission means on, and --console-backpressure=off opts out. With on, cang appends virtio_console.console_backpressure=on to the guest kernel command line when the matching firmware is used: TTY output returns -EAGAIN on a full TX ring and stays in the bounded HVC outbuf, while kernel-console output drops and counts bytes. With off, the guest kernel keeps its synchronous put_chars wait. Only a new launch accepts this flag; attach and exec reject it. There is no environment alias."
     )]
     console_backpressure: Option<bool>,
 
@@ -1163,7 +1163,7 @@ impl Cli {
             negative_entry_millis: virtiofs_negative_entry(&self.virtiofs),
             wayland: self.wayland,
             scx_enabled: self.scx.unwrap_or(true),
-            console_backpressure: self.console_backpressure.unwrap_or(false),
+            console_backpressure: self.console_backpressure.unwrap_or(true),
             balloon: self.balloon.unwrap_or(BalloonMode::Auto),
             workspace: self.workspace,
             waypipe: self.waypipe,
@@ -1234,8 +1234,8 @@ pub(crate) struct RuntimeOptions {
     pub(crate) wayland: bool,
     /// `--scx`: whether the guest is asked for a sched_ext scheduler.
     pub(crate) scx_enabled: bool,
-    /// `--console-backpressure`: experimental bounded virtio-console TX
-    /// backpressure (default off).
+    /// `--console-backpressure`: bounded virtio-console TX backpressure
+    /// (default on; `=off` opts out).
     pub(crate) console_backpressure: bool,
     /// `--balloon`: automatic balloon inflation for this launch (default auto, --balloon=off opt-out).
     pub(crate) balloon: BalloonMode,
@@ -1770,7 +1770,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_console_backpressure_mode_and_defaults_off() {
+    fn parses_console_backpressure_mode_and_defaults_on() {
         use crate::cli::parse_console_backpressure_arg;
 
         assert!(parse_console_backpressure_arg("on").unwrap());
@@ -1782,11 +1782,11 @@ mod tests {
 
         let default = Cli::try_parse_from(["cang"]).expect("a bare launch parses");
         assert!(
-            !default
+            default
                 .try_into_runtime_options()
                 .expect("valid options")
                 .console_backpressure,
-            "the experiment is off unless the caller says on"
+            "bounded backpressure is on unless the caller opts out"
         );
         let on = Cli::try_parse_from(["cang", "--console-backpressure=on", "--", "true"])
             .expect("on parses");
