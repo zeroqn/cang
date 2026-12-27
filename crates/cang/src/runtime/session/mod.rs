@@ -167,6 +167,18 @@ pub(crate) fn run_unshare_command(command: Vec<OsString>) -> Result<ExitCode> {
     if command.is_empty() {
         bail!("cang unshare requires a command after --");
     }
+    use std::os::unix::process::CommandExt;
+    if !crate::runtime::maintenance::namespace::wrap_required() {
+        let error = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .exec();
+        return Err(error).with_context(|| {
+            format!(
+                "failed to exec '{}' directly (already inside a user namespace)",
+                command[0].to_string_lossy()
+            )
+        });
+    }
     let launcher = supervisor::identity::KeepIdLauncher::from_current_system()
         .context("cang unshare requires cang's keep-id user namespace")?;
     let mut child = std::process::Command::new(launcher.program());
@@ -174,7 +186,6 @@ pub(crate) fn run_unshare_command(command: Vec<OsString>) -> Result<ExitCode> {
     child.arg("--forward-signals");
     child.arg("--");
     child.args(&command);
-    use std::os::unix::process::CommandExt;
     let error = child.exec();
     Err(error).with_context(|| {
         format!(

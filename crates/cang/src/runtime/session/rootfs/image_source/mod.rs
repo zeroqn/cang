@@ -16,14 +16,19 @@ use crate::runtime::maintenance::namespace;
 use crate::runtime::session::profile::{
     DisabledRootfsMaterializationRecorder, RootfsMaterializationRecorder,
 };
-use crate::runtime::session::rootfs::task::{BtrfsRootfsCommands, snapshot_mounted_rootfs};
+use crate::runtime::session::rootfs::task::{
+    BtrfsRootfsCommands, create_traversable_dir_all, ensure_traversable_dir,
+    snapshot_mounted_rootfs,
+};
 use crate::{DEFAULT_FALLBACK_IMAGE, DEFAULT_IMAGE};
 
 mod commands;
+mod container_registry;
 mod extract;
 pub(crate) use commands::{ImageCacheCommand, run_image_cache_command};
 
 pub(crate) const BTRFS_IMAGE_CACHE_DIR: &str = "btrfs-snapshots";
+pub(crate) const INTERNAL_IMAGE_CACHE_DIRS: [&str; 2] = ["nix-lower", "root-images"];
 pub(crate) const OCI_STORE_DIR: &str = "oci";
 pub(crate) const CACHE_ROOTFS_DIR: &str = "rootfs";
 pub(crate) const CACHE_METADATA_FILE: &str = "metadata";
@@ -232,6 +237,22 @@ pub(crate) fn open_store(image_cache_root: &Path) -> Result<KiriStore> {
     })
 }
 
+/// Opens the shared image store for a read-only command without creating it:
+/// `None` when no store index exists yet (a fresh or read-only state dir).
+pub(crate) fn open_existing_store(image_cache_root: &Path) -> Result<Option<KiriStore>> {
+    let root = store_root(image_cache_root);
+    if !root.is_dir() || (!root.join("images.db").is_file() && !root.join("images.json").is_file())
+    {
+        return Ok(None);
+    }
+    KiriStore::open(root.clone()).map(Some).with_context(|| {
+        format!(
+            "failed to open cang's shared image store '{}'",
+            root.display()
+        )
+    })
+}
+
 pub(crate) fn materialize_btrfs_source_rootfs(
     selection: &ImageSelection,
     destination: &Path,
@@ -359,6 +380,9 @@ fn materialize_task_rootfs_from_source(
             resolved.reference
         );
     }
+    if let Some(parent) = destination.parent() {
+        create_traversable_dir_all(parent)?;
+    }
     btrfs.create_btrfs_subvolume(destination).with_context(|| {
         format!(
             "failed to create btrfs rootfs subvolume '{}' for image '{}'",
@@ -375,6 +399,7 @@ fn materialize_task_rootfs_from_source(
                 destination.display()
             )
         })?;
+    ensure_traversable_dir(destination)?;
     find_cang_guest_init(destination).with_context(|| {
         format!(
             "image '{}' rootfs '{}' is not cang-compatible",
@@ -492,11 +517,53 @@ fn resolved_from_image(reference: &str, image: KiriImage) -> ResolvedImage {
 fn pull_reference(store: &KiriStore, reference: &str) -> Result<KiriImage> {
     let parsed = Reference::parse(reference)
         .map_err(|err| anyhow!("invalid image reference '{reference}': {err}"))?;
-    let client = KiriClient::new();
+    let settings = container_registry::load_settings();
+    for warning in &settings.warnings {
+        eprintln!("cang: warning: {warning}");
+    }
     let platform = Platform::host_linux();
+    let credentials = settings.credentials_for(&parsed.registry);
+    let mut mirror_error = None;
+    for mirror in settings.mirrors_for(&parsed.registry) {
+        let target = parsed.via(&mirror.host, mirror.prefix.as_deref());
+        let mirror_credentials = settings
+            .credentials_for(&target.registry)
+            .or_else(|| credentials.clone());
+        let client = KiriClient::new()
+            .with_config(settings.config.clone())
+            .with_credentials(mirror_credentials);
+        match client.fetch_with(
+            store,
+            &target,
+            &platform,
+            &|_progress| {},
+            &kiri_image::Cancel::new(),
+        ) {
+            Ok(mut image) => {
+                image.name = parsed.short();
+                image.mirror = Some(mirror.host.clone());
+                store.put_image(image.clone()).map_err(|err| {
+                    anyhow!(
+                        "failed to record image '{reference}' pulled from mirror '{}': {err}",
+                        mirror.host
+                    )
+                })?;
+                return Ok(image);
+            }
+            Err(err) => mirror_error = Some(err),
+        }
+    }
+    let client = KiriClient::new()
+        .with_config(settings.config)
+        .with_credentials(credentials);
     client
         .pull(store, &parsed, &platform, &|_progress| {})
-        .map_err(|err| anyhow!("failed to pull image '{reference}': {err}"))
+        .map_err(|err| match mirror_error {
+            Some(mirror_err) => anyhow!(
+                "failed to pull image '{reference}': {err} (configured mirrors also failed: {mirror_err})"
+            ),
+            None => anyhow!("failed to pull image '{reference}': {err}"),
+        })
 }
 
 fn digest_from_reference(reference: &str) -> Option<&str> {
@@ -526,6 +593,9 @@ fn find_cache_reference(
             continue;
         }
         let digest_key = dir_entry.file_name().to_string_lossy().to_string();
+        if INTERNAL_IMAGE_CACHE_DIRS.contains(&digest_key.as_str()) {
+            continue;
+        }
         let entry_dir = dir_entry.path();
         if !entry_dir.join(CACHE_ROOTFS_DIR).is_dir()
             || !entry_dir.join(CACHE_METADATA_FILE).is_file()
@@ -680,7 +750,7 @@ fn populate_cache_entry(
     btrfs: &impl BtrfsRootfsCommands,
 ) -> Result<()> {
     reset_cache_entry(entry, btrfs)?;
-    fs::create_dir_all(&entry.entry_dir).with_context(|| {
+    create_traversable_dir_all(&entry.entry_dir).with_context(|| {
         format!(
             "failed to create cang btrfs image-source cache entry '{}'",
             entry.entry_dir.display()
@@ -689,6 +759,8 @@ fn populate_cache_entry(
 
     let result = (|| {
         snapshot_mounted_rootfs(&source.rootfs_path, &entry.rootfs_path, btrfs)?;
+        ensure_traversable_dir(&entry.entry_dir)?;
+        ensure_traversable_dir(&entry.rootfs_path)?;
         fs::write(&entry.metadata_path, format_cache_metadata(source)).with_context(|| {
             format!(
                 "failed to write cang btrfs image-source cache metadata '{}'",

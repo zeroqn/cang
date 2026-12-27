@@ -68,7 +68,7 @@ directory and `0644` for the image. What that buys is narrow: the caller can
 taking the image with it - an **accident barrier, not a security boundary**. The
 same user re-enters that mapping with the public `cang unshare` command
 (`cang unshare -- rm -rf PATH` deletes the disk, and that is the only reclaim:
-there is no `cang workspace reclaim` verb; `cang unshare -- chown -R 1:1 PATH`
+there is no `cang workspace reclaim` verb; `cang unshare -- chown -R 0:0 PATH`
 hands an existing directory over and `cang unshare -- cang disk resize
 --workspace-disk ./work 100G` grows one), and a deliberate deletion is not prevented at all. A
 named owner such as `cang:cang` is not available without root either: an

@@ -81,8 +81,8 @@ mutating operations run as the id the keep-id namespace maps.**
   healthy image). `0700` protects identically and hides every read-out; `0750` is
   `0700` for any caller whose gid is not the mapping's.
 - A refused path says what to do: a regular file gets the move
-  (`mkdir bar; mv work.raw bar/workspace.raw; cang unshare -- chown -R 1:1 bar`), a
-  directory owned by another subordinate id gets `cang unshare -- chown -R 1:1 PATH`,
+  (`mkdir bar; mv work.raw bar/workspace.raw; cang unshare -- chown -R 0:0 bar`), a
+  directory owned by another subordinate id gets `cang unshare -- chown -R 0:0 PATH`,
   one owned by an id this machine cannot see gets
   `sudo chown -R <subuid-start>:<subgid-start> PATH`.
 - There is no delete path for a workspace image. The reclaim is

@@ -167,6 +167,7 @@ let
         install -Dm644 ${src}/crates/cang/assets/seccomp/default.json "$out/share/cang/seccomp/default.json"
         install -Dm644 ${src}/crates/cang/assets/seccomp/render-server.json "$out/share/cang/seccomp/render-server.json"
         install -Dm644 ${src}/crates/cang/assets/seccomp/registry.json "$out/share/cang/seccomp/registry.json"
+        install -Dm644 ${src}/crates/cang/LICENSE.kiri "$out/share/cang/LICENSE.kiri"
         ln -s ${pkgs.btrfs-progs}/bin/btrfs "$out/libexec/cang-helpers/btrfs"
         ln -s ${pkgs.btrfs-progs}/bin/mkfs.btrfs "$out/libexec/cang-helpers/mkfs.btrfs"
         ln -s ${pkgs.util-linux}/bin/blkid "$out/libexec/cang-helpers/blkid"

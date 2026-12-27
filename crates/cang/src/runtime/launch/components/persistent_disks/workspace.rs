@@ -151,7 +151,7 @@ enum OwnerVerdict {
     /// directory they made), which cang will not take over.
     CallerOwned,
     /// Another id in this machine's subordinate range: the user's, but not the one
-    /// cang writes as. Recoverable with `cang unshare -- chown -R 1:1`.
+    /// cang writes as. Recoverable with `cang unshare -- chown -R 0:0`.
     Subordinate,
     /// An id this machine's mapping cannot see at all, or the overflow id that is
     /// what such an owner *reads* as: either way only a privileged chown reaches it.
@@ -267,7 +267,7 @@ fn owner_refusal(
         OwnerVerdict::Ours | OwnerVerdict::CallerOwned | OwnerVerdict::NoNamespace => None,
         OwnerVerdict::Subordinate => Some(anyhow!(
             "workspace disk directory '{}' is owned by uid {}, a subordinate id of yours but not \
-             the one cang writes as; hand it over with `cang unshare -- chown -R 1:1 {}` and \
+             the one cang writes as; hand it over with `cang unshare -- chown -R 0:0 {}` and \
              launch again, or name a directory that does not exist yet and cang will create it",
             unit.display(),
             owner,
@@ -522,7 +522,7 @@ mod tests {
             .expect("a subordinate owner is refused");
         let message = format!("{subordinate:#}");
         assert!(
-            message.contains("cang unshare -- chown -R 1:1"),
+            message.contains("cang unshare -- chown -R 0:0"),
             "{message}"
         );
         assert!(message.contains("1500"), "{message}");

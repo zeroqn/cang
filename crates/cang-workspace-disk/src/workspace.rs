@@ -353,7 +353,38 @@ pub fn validate_launch_unit(unit: &Path) -> Result<()> {
     if block_device_size(unit)?.is_some() {
         return Ok(());
     }
-    unit_dir(unit, false)
+    // The host process (uid 1000) cannot judge a directory owned by the
+    // subordinate id cang's namespace created it as (outer 165536 / inner 0);
+    // only the shape is checked here. The namespace child validates ownership
+    // against its own uid map when it opens the disk.
+    match fs::symlink_metadata(unit) {
+        Ok(metadata) => validate_unit_shape(unit, &metadata),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect '{}'", unit.display())),
+    }
+}
+
+fn validate_unit_shape(unit: &Path, metadata: &fs::Metadata) -> Result<()> {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        bail!(
+            "workspace disk path '{}' is a symlink; pass the directory the image lives in, not a link to one",
+            unit.display()
+        );
+    }
+    if !file_type.is_dir() {
+        let directory = unit.with_extension("");
+        bail!(
+            "'{}' is a workspace image file, and cang keeps the image inside a directory it owns, so deleting the tree around it cannot delete the image. Move it with:\n  mkdir {}\n  mv {} {}\n  cang unshare -- chown -R 0:0 {}\nthen launch with 'cang {}'",
+            unit.display(),
+            directory.display(),
+            unit.display(),
+            directory.join(IMAGE_FILE_NAME).display(),
+            directory.display(),
+            directory.display()
+        );
+    }
+    Ok(())
 }
 
 /// Create the directory the image lives in, or accept the one that is there.
@@ -388,29 +419,7 @@ fn unit_dir(unit: &Path, create: bool) -> Result<()> {
             return Err(err).with_context(|| format!("failed to inspect '{}'", unit.display()));
         }
     };
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        bail!(
-            "workspace disk path '{}' is a symlink; pass the directory the image lives in, not \
-             a link to one",
-            unit.display()
-        );
-    }
-    if !file_type.is_dir() {
-        let directory = unit.with_extension("");
-        bail!(
-            "'{}' is a workspace image file, and cang keeps the image inside a directory it \
-             owns, so deleting the tree around it cannot delete the image. Move it with:\n  \
-             mkdir {}\n  mv {} {}\n  cang unshare -- chown -R 1:1 {}\nthen launch with \
-             'cang {}'",
-            unit.display(),
-            directory.display(),
-            unit.display(),
-            directory.join(IMAGE_FILE_NAME).display(),
-            directory.display(),
-            directory.display()
-        );
-    }
+    validate_unit_shape(unit, &metadata)?;
     require_unit_owner(unit, &metadata)
 }
 
@@ -424,7 +433,7 @@ fn require_unit_owner(unit: &Path, metadata: &fs::Metadata) -> Result<()> {
     }
     bail!(
         "workspace disk directory '{}' is owned by uid {} and cang is writing as uid {}; hand it \
-         over with `cang unshare -- chown -R 1:1 {}` and launch again, or name a directory that \
+         over with `cang unshare -- chown -R 0:0 {}` and launch again, or name a directory that \
          does not exist yet and cang will create it",
         unit.display(),
         owner,
@@ -878,7 +887,7 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("cang unshare -- chown -R 1:1"),
+            message.contains("cang unshare -- chown -R 0:0"),
             "{message}"
         );
         assert_eq!(
@@ -1114,5 +1123,30 @@ mod tests {
                 target_size_bytes: target
             }
         );
+    }
+
+    #[test]
+    fn validate_launch_unit_checks_shape_without_rejecting_a_cang_owned_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let unit = temp.path().join("work");
+        fs::create_dir(&unit).expect("directory");
+        validate_launch_unit(&unit)
+            .expect("a directory is accepted; the namespace child checks the owner");
+
+        let missing = temp.path().join("missing");
+        validate_launch_unit(&missing).expect("a missing path is created by prepare");
+
+        let file = temp.path().join("work.raw");
+        fs::write(&file, b"x").expect("file");
+        let err = validate_launch_unit(&file).expect_err("a regular file is refused");
+        assert!(
+            format!("{err:#}").contains("is a workspace image file"),
+            "{err:#}"
+        );
+
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&unit, &link).expect("symlink");
+        let err = validate_launch_unit(&link).expect_err("a symlink is refused");
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
     }
 }

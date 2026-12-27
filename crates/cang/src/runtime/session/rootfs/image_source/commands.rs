@@ -1,21 +1,31 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 
+use kiri_image::oci::{Descriptor, Manifest};
+use kiri_image::store::{Image as KiriImage, Pin};
+use kiri_image::{Platform, Reference, Store as KiriStore};
+
 use crate::runtime::launch::plan::ImageSelection;
 use crate::runtime::session::rootfs::task::BtrfsRootfsCommands;
+use crate::runtime::session::rootfs::task::{create_traversable_dir_all, ensure_traversable_dir};
 
 use super::{
     BTRFS_IMAGE_CACHE_DIR, BtrfsImageCacheEntry, CACHE_METADATA_FILE, CACHE_ROOTFS_DIR,
-    ImageSourceCacheStatus, ImageSourceRootfs, digest_from_digest_key_path_component,
-    materialize_btrfs_source_rootfs, open_store, parse_cache_metadata, remove_cache_entry_tree,
-    reset_cache_entry, safe_digest_key,
+    INTERNAL_IMAGE_CACHE_DIRS, ImageSourceCacheStatus, ImageSourceRootfs,
+    digest_from_digest_key_path_component, materialize_btrfs_source_rootfs, open_existing_store,
+    open_store, parse_cache_metadata, remove_cache_entry_tree, reset_cache_entry, safe_digest_key,
 };
 
 const STAGING_DIR: &str = ".staging";
+/// Largest archive file cang will import, compressed on disk and as the
+/// decompressed tar stream. Normal large images fit below this; a sparse or
+/// streaming bomb is refused from metadata or the capped reader before the
+/// store grows without bound.
+const MAX_IMAGE_ARCHIVE_BYTES: u64 = 8 << 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ImageCacheCommand {
@@ -178,103 +188,350 @@ fn import_image(
     name: Option<&str>,
     image_cache_root: &Path,
 ) -> Result<ImageImportReport> {
+    let parsed_name = match name {
+        Some(requested) => Some(
+            Reference::parse(requested)
+                .map_err(|err| anyhow!("invalid image reference '{requested}': {err}"))?,
+        ),
+        None => None,
+    };
     let metadata = fs::metadata(archive)
         .with_context(|| format!("failed to read image archive '{}'", archive.display()))?;
     if metadata.is_file() && metadata.len() == 0 {
         bail!("image archive '{}' is empty", archive.display());
     }
-    let store = open_store(image_cache_root)?;
-    let loaded = if metadata.is_dir() {
-        import_directory(&store, archive, image_cache_root)?
-    } else if metadata.is_file() {
-        load_archive_file(&store, archive)
-            .with_context(|| format!("failed to import image archive '{}'", archive.display()))?
-    } else {
+    if metadata.is_file() && metadata.len() > MAX_IMAGE_ARCHIVE_BYTES {
+        bail!(
+            "image archive '{}' is {} bytes; the maximum supported size is {} bytes",
+            archive.display(),
+            metadata.len(),
+            MAX_IMAGE_ARCHIVE_BYTES
+        );
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
         bail!(
             "image archive '{}' is neither a file nor an OCI layout directory",
             archive.display()
         );
-    };
-    if loaded.is_empty() {
-        bail!("image archive '{}' contained no images", archive.display());
     }
-    if let Some(requested) = name {
-        let parsed = kiri_image::Reference::parse(requested)
-            .map_err(|err| anyhow!("invalid image reference '{requested}': {err}"))?;
-        if loaded.len() > 1 {
-            bail!(
-                "image archive '{}' contains {} images; --name can name only one",
-                archive.display(),
-                loaded.len()
-            );
+    let staging = ImportStagingDir::create(image_cache_root)?;
+    let staging_store = KiriStore::open(staging.path().join("oci")).with_context(|| {
+        format!(
+            "failed to open import staging store '{}'",
+            staging.path().join("oci").display()
+        )
+    })?;
+    let work = (|| -> Result<(String, String, usize)> {
+        let loaded = if metadata.is_dir() {
+            let tar_path = staging.path().join("oci-layout.tar");
+            pack_directory_capped(archive, &tar_path)?;
+            load_archive_into_store(&staging_store, &tar_path)?
+        } else {
+            load_archive_into_store(&staging_store, archive)?
+        };
+        if loaded.is_empty() {
+            bail!("image archive '{}' contained no images", archive.display());
         }
-        let target = parsed.short();
-        let tagged = loaded[0].tagged(target.clone());
-        let old_name = loaded[0].name.clone();
-        store.put_image(tagged.clone()).with_context(|| {
-            format!("failed to record imported image '{target}' in cang's image store")
-        })?;
-        if old_name != target {
-            let _ = store.remove_image(&old_name);
+        if let Some(parsed) = &parsed_name {
+            if loaded.len() > 1 {
+                bail!(
+                    "image archive '{}' contains {} images; --name can name only one",
+                    archive.display(),
+                    loaded.len()
+                );
+            }
+            let image = &loaded[0];
+            if parsed.is_digest() && parsed.reference != image.digest {
+                bail!(
+                    "invalid image reference '{}': digest {} does not match the imported image digest {}",
+                    parsed.short(),
+                    parsed.reference,
+                    image.digest
+                );
+            }
+            let target = parsed.short();
+            let live = open_store(image_cache_root)?;
+            transfer_import(&live, &staging_store, &[(target.clone(), image.clone())])?;
+            Ok((target, image.digest.clone(), 1))
+        } else {
+            let selected: Vec<(String, KiriImage)> = loaded
+                .iter()
+                .map(|image| (image.name.clone(), image.clone()))
+                .collect();
+            let first = &loaded[0];
+            let report = (first.name.clone(), first.digest.clone(), loaded.len());
+            let live = open_store(image_cache_root)?;
+            transfer_import(&live, &staging_store, &selected)?;
+            Ok(report)
         }
-        return Ok(ImageImportReport {
-            reference: target,
-            digest: tagged.digest,
-            images: 1,
-        });
+    })();
+    let cleanup = staging.cleanup();
+    match (work, cleanup) {
+        (Ok((reference, digest, images)), Ok(())) => Ok(ImageImportReport {
+            reference,
+            digest,
+            images,
+        }),
+        (Ok(_), Err(err)) => Err(err.context("failed to clean cang image import staging")),
+        (Err(err), Ok(())) => Err(err),
+        (Err(err), Err(cleanup_err)) => Err(cleanup_err.context(format!(
+            "failed to clean cang image import staging after error: {err:#}"
+        ))),
     }
-    let first = &loaded[0];
-    Ok(ImageImportReport {
-        reference: first.name.clone(),
-        digest: first.digest.clone(),
-        images: loaded.len(),
-    })
 }
 
-fn load_archive_file(store: &kiri_image::Store, path: &Path) -> Result<Vec<kiri_image::Image>> {
+fn transfer_import(
+    live: &KiriStore,
+    staging: &KiriStore,
+    images: &[(String, KiriImage)],
+) -> Result<()> {
+    let mut digests = BTreeSet::new();
+    for (_, image) in images {
+        for digest in image.referenced_digests() {
+            digests.insert(digest.to_owned());
+        }
+    }
+    let mut pins: Vec<Pin> = Vec::new();
+    for digest in digests {
+        let source = staging.blob_path(&digest)?;
+        if !source.is_file() {
+            bail!("imported image references missing blob '{digest}'");
+        }
+        let destination = live.blob_path(&digest)?;
+        if destination.is_file()
+            && fs::metadata(&destination)?.len() == fs::metadata(&source)?.len()
+        {
+            continue;
+        }
+        let mut writer = live.ingest()?;
+        let mut file = File::open(&source)?;
+        io::copy(&mut file, &mut writer)?;
+        let (got, _size, pin) = writer.finish_pinned()?;
+        if got != digest {
+            bail!("imported blob '{digest}' hashed to '{got}'");
+        }
+        pins.push(pin);
+    }
+    for (name, image) in images {
+        let mut record = image.clone();
+        record.name = name.clone();
+        live.put_image(record).with_context(|| {
+            format!("failed to record imported image '{name}' in cang's image store")
+        })?;
+    }
+    drop(pins);
+    Ok(())
+}
+
+fn load_archive_into_store(store: &KiriStore, path: &Path) -> Result<Vec<KiriImage>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("failed to read image archive '{}'", path.display()))?;
+    if metadata.len() > MAX_IMAGE_ARCHIVE_BYTES {
+        bail!(
+            "image archive '{}' is {} bytes; the maximum supported size is {} bytes",
+            path.display(),
+            metadata.len(),
+            MAX_IMAGE_ARCHIVE_BYTES
+        );
+    }
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
-    let head = reader.fill_buf().context("failed to read archive header")?;
-    let is_gzip = head.starts_with(&[0x1f, 0x8b]);
-    let is_zstd = head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
-        || matches!(head.first(), Some(0x50..=0x5f)) && head.get(1..3) == Some(&[0x2a, 0x4d]);
-    let result = if is_gzip {
+    let (is_gzip, is_zstd) = {
+        let head = reader.fill_buf().context("failed to read archive header")?;
+        let is_gzip = head.starts_with(&[0x1f, 0x8b]);
+        let is_zstd = head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+            || matches!(head.first(), Some(0x50..=0x5f)) && head.get(1..3) == Some(&[0x2a, 0x4d]);
+        (is_gzip, is_zstd)
+    };
+    if is_gzip {
         let decoder = flate2::read::MultiGzDecoder::new(reader);
-        kiri_image::archive::load(store, decoder)
+        let mut capped = CappedReader::new(decoder, MAX_IMAGE_ARCHIVE_BYTES);
+        let imported = kiri_image::layout::import(store, &mut capped)
+            .with_context(|| format!("failed to import image archive '{}'", path.display()))?;
+        // `layout::import` stops at the tar end marker; drain the gzip decoder
+        // so its footer (CRC and length) is validated and truncation is refused.
+        io::copy(&mut capped, &mut io::sink()).with_context(|| {
+            format!(
+                "image archive '{}' is truncated or has an invalid gzip checksum",
+                path.display()
+            )
+        })?;
+        images_from_imported(store, imported)
     } else if is_zstd {
         let decoder = kiri_zstd::Frames::new(reader);
-        kiri_image::archive::load(store, decoder)
+        let mut capped = CappedReader::new(decoder, MAX_IMAGE_ARCHIVE_BYTES);
+        let imported = kiri_image::layout::import(store, &mut capped)
+            .with_context(|| format!("failed to import image archive '{}'", path.display()))?;
+        images_from_imported(store, imported)
     } else {
-        kiri_image::archive::load(store, reader)
-    };
-    result.map_err(anyhow::Error::from)
+        let mut capped = CappedReader::new(reader, MAX_IMAGE_ARCHIVE_BYTES);
+        let imported = kiri_image::layout::import(store, &mut capped)
+            .with_context(|| format!("failed to import image archive '{}'", path.display()))?;
+        images_from_imported(store, imported)
+    }
 }
 
-fn import_directory(
-    store: &kiri_image::Store,
-    dir: &Path,
-    image_cache_root: &Path,
-) -> Result<Vec<kiri_image::Image>> {
-    let staging = ImageCacheStagingDir::create(image_cache_root)?;
-    let tar_path = staging.path().join("oci-layout.tar");
-    let file = File::create(&tar_path)
+fn images_from_imported(
+    store: &KiriStore,
+    imported: kiri_image::layout::Imported,
+) -> Result<Vec<KiriImage>> {
+    let mut images = Vec::new();
+    for descriptor in imported.images {
+        let name =
+            descriptor_reference_name(&descriptor).unwrap_or_else(|| descriptor.digest.clone());
+        let image = image_from_descriptor(store, &descriptor, name)?;
+        let config: serde_json::Value =
+            serde_json::from_slice(&store.read_config(&image.config_digest)?)
+                .context("imported image config is not valid JSON")?;
+        store
+            .check_diff_ids(&config, &image.layers)
+            .map_err(|err| anyhow!("imported image diff_ids do not match its layers: {err}"))?;
+        images.push(image);
+    }
+    Ok(images)
+}
+
+fn descriptor_reference_name(descriptor: &Descriptor) -> Option<String> {
+    let raw = descriptor
+        .annotations
+        .get("io.containerd.image.name")
+        .or_else(|| {
+            descriptor
+                .annotations
+                .get("org.opencontainers.image.ref.name")
+        })?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(
+        Reference::parse(raw)
+            .map(|reference| reference.short())
+            .unwrap_or_else(|_| raw.clone()),
+    )
+}
+
+fn image_from_descriptor(
+    store: &KiriStore,
+    descriptor: &Descriptor,
+    name: String,
+) -> Result<KiriImage> {
+    let bytes = store
+        .read_manifest(&descriptor.digest)
+        .with_context(|| format!("failed to read manifest '{}'", descriptor.digest))?;
+    let manifest = Manifest::parse(&bytes)
+        .with_context(|| format!("failed to parse manifest '{}'", descriptor.digest))?;
+    if manifest.is_index() {
+        let host = Platform::host_linux();
+        let child = manifest
+            .manifests
+            .iter()
+            .find(|child| {
+                let platform_matches = child.platform.as_ref().is_none_or(|platform| {
+                    platform.os == host.os && platform.architecture == host.architecture
+                });
+                platform_matches
+                    && u64::try_from(child.size)
+                        .ok()
+                        .is_some_and(|size| store.has_blob(&child.digest, size))
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "OCI index '{}' has no {}/{} manifest for this host",
+                    descriptor.digest,
+                    host.os,
+                    host.architecture
+                )
+            })?;
+        kiri_image::oci::image_from_manifest(
+            store,
+            name,
+            &child.digest,
+            Some(descriptor.digest.clone()),
+        )
+        .map_err(Into::into)
+    } else {
+        kiri_image::oci::image_from_manifest(store, name, &descriptor.digest, None)
+            .map_err(Into::into)
+    }
+}
+
+struct CappedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R> CappedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            return if self.inner.read(&mut probe)? == 0 {
+                Ok(0)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("image archive exceeds the {}-byte limit", self.limit),
+                ))
+            };
+        }
+        let cap = (buf.len() as u64).min(remaining) as usize;
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+fn pack_directory_capped(dir: &Path, tar_path: &Path) -> Result<()> {
+    let total = directory_regular_file_bytes(dir)?;
+    if total > MAX_IMAGE_ARCHIVE_BYTES {
+        bail!(
+            "OCI layout directory '{}' is {} bytes; the maximum supported size is {} bytes",
+            dir.display(),
+            total,
+            MAX_IMAGE_ARCHIVE_BYTES
+        );
+    }
+    let file = File::create(tar_path)
         .with_context(|| format!("failed to create '{}'", tar_path.display()))?;
     let mut builder = tar::Builder::new(file);
     append_directory(&mut builder, dir, Path::new(""))?;
     builder.finish()?;
     drop(builder);
-    let loaded = load_archive_file(store, &tar_path);
-    let cleanup = fs::remove_file(&tar_path)
-        .and_then(|_| fs::remove_dir_all(staging.path()))
-        .map_err(anyhow::Error::from);
-    match (loaded, cleanup) {
-        (Ok(images), Ok(())) => Ok(images),
-        (Ok(_), Err(err)) => Err(err).context("failed to clean OCI layout import staging"),
-        (Err(err), Ok(())) => Err(err),
-        (Err(err), Err(cleanup_err)) => Err(cleanup_err.context(format!(
-            "failed to clean OCI layout import staging after error: {err:#}"
-        ))),
+    Ok(())
+}
+
+fn directory_regular_file_bytes(dir: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory '{}'", dir.display()))?
+    {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.is_dir() {
+            total = total
+                .checked_add(directory_regular_file_bytes(&entry.path())?)
+                .ok_or_else(|| anyhow!("OCI layout directory size overflow"))?;
+        } else if meta.is_file() {
+            total = total
+                .checked_add(meta.len())
+                .ok_or_else(|| anyhow!("OCI layout directory size overflow"))?;
+        }
     }
+    Ok(total)
 }
 
 fn append_directory(builder: &mut tar::Builder<File>, root: &Path, prefix: &Path) -> Result<()> {
@@ -351,32 +608,37 @@ fn list_image_cache(image_cache_root: &Path) -> Result<Vec<ImageCacheListEntry>>
                 continue;
             }
             let digest_key = dir_entry.file_name().to_string_lossy().to_string();
+            if INTERNAL_IMAGE_CACHE_DIRS.contains(&digest_key.as_str()) {
+                continue;
+            }
             entries.push(read_list_entry(digest_key, dir_entry.path()));
         }
     }
-    let store = open_store(image_cache_root)?;
-    let store_images = store
-        .images()
-        .context("failed to read cang's shared image store index")?;
-    for image in store_images {
-        let already_cached = entries.iter().any(|entry| {
-            entry.digest.as_deref() == Some(image.digest.as_str())
-                || entry.selected_reference.as_deref() == Some(image.name.as_str())
-        });
-        if already_cached {
-            continue;
+    if let Some(store) = open_existing_store(image_cache_root)? {
+        let store_images = store
+            .images()
+            .context("failed to read cang's shared image store index")?;
+        for image in store_images {
+            let already_cached = entries.iter().any(|entry| {
+                entry.status != ImageCacheEntryStatus::Uncached
+                    && entry.digest.as_deref() == Some(image.digest.as_str())
+                    && entry.selected_reference.as_deref() == Some(image.name.as_str())
+            });
+            if already_cached {
+                continue;
+            }
+            let (repository, tag) = split_reference(&image.name);
+            entries.push(ImageCacheListEntry {
+                digest_key: None,
+                digest: Some(image.digest.clone()),
+                selected_reference: Some(image.name.clone()),
+                repository,
+                tag,
+                status: ImageCacheEntryStatus::Uncached,
+                entry_dir: None,
+                short_path: None,
+            });
         }
-        let (repository, tag) = split_reference(&image.name);
-        entries.push(ImageCacheListEntry {
-            digest_key: None,
-            digest: Some(image.digest.clone()),
-            selected_reference: Some(image.name.clone()),
-            repository,
-            tag,
-            status: ImageCacheEntryStatus::Uncached,
-            entry_dir: None,
-            short_path: None,
-        });
     }
     for entry in &mut entries {
         entry.short_path = entry.entry_dir.as_ref().and_then(|entry_dir| {
@@ -479,15 +741,40 @@ enum SelectorResolution {
 
 fn resolve_sync_reference(reference: &str, image_cache_root: &Path) -> Result<String> {
     match resolve_local_selector(image_cache_root, reference)? {
-        SelectorResolution::One(row) => row.sync_reference().ok_or_else(|| {
-            anyhow!("image selector '{reference}' matched a row without a usable image reference")
-        }),
+        SelectorResolution::One(row) => {
+            if let Some(digest) = row_digest_selector_match(&row, reference) {
+                return Ok(digest);
+            }
+            row.sync_reference().ok_or_else(|| {
+                anyhow!(
+                    "image selector '{reference}' matched a row without a usable image reference"
+                )
+            })
+        }
         SelectorResolution::Multiple(rows) => bail!(
             "image selector '{reference}' matched multiple rows; refusing to sync; candidates: {}",
             format_selector_candidates(&rows)
         ),
         SelectorResolution::None => Ok(reference.to_owned()),
     }
+}
+
+/// The full digest a digest selector (or bare hex prefix) names, when it
+/// matched `row`. A digest selector must follow that digest, never a tag that
+/// was retagged to another digest since it was cached.
+fn row_digest_selector_match(row: &ImageCacheListEntry, selector: &str) -> Option<String> {
+    if let Some(digest) = row.digest.as_deref()
+        && (digest_token_matches(digest, selector)
+            || digest_hex(digest).is_some_and(|hex| prefix_or_exact(selector, hex, 3)))
+    {
+        return Some(digest.to_owned());
+    }
+    if let Some(key) = row.digest_key.as_deref()
+        && digest_key_token_matches(key, selector)
+    {
+        return digest_from_digest_key_path_component(key);
+    }
+    None
 }
 
 fn resolve_local_selector(image_cache_root: &Path, selector: &str) -> Result<SelectorResolution> {
@@ -659,8 +946,9 @@ fn inspect_remove_target(target: &str, image_cache_root: &Path) -> Result<Remove
     if let Some(entry) = exact_cache_entry(image_cache_root, target)? {
         return inspect_cache_entry_remove(target, image_cache_root, entry);
     }
-    if target.starts_with("sha256:") {
-        let store = open_store(image_cache_root)?;
+    if target.starts_with("sha256:")
+        && let Some(store) = open_existing_store(image_cache_root)?
+    {
         let images = store.images()?;
         let matches: Vec<_> = images
             .into_iter()
@@ -701,6 +989,16 @@ fn inspect_remove_target(target: &str, image_cache_root: &Path) -> Result<Remove
                 _ => None,
             };
             if let Some(entry) = entry {
+                if row.status == ImageCacheEntryStatus::Invalid
+                    && row.digest.as_deref() != Some(entry.digest.as_str())
+                {
+                    bail!(
+                        "cache entry '{}' metadata digest {} disagrees with directory digest {}; refusing to remove based on invalid cache metadata",
+                        entry.digest_key,
+                        row.digest.as_deref().unwrap_or("<unknown>"),
+                        entry.digest
+                    );
+                }
                 inspect_cache_entry_remove(target, image_cache_root, entry)
             } else {
                 inspect_store_row_remove(target, image_cache_root, row)
@@ -786,7 +1084,13 @@ fn guard_store_removal(
     reference: &str,
     expected_digest: &str,
 ) -> Result<StoreGuard> {
-    let store = open_store(image_cache_root)?;
+    let Some(store) = open_existing_store(image_cache_root)? else {
+        return Ok(StoreGuard::Skip {
+            reason: format!(
+                "store image '{reference}' is missing; expected digest {expected_digest}"
+            ),
+        });
+    };
     let Some(image) = store.find(reference)? else {
         return Ok(StoreGuard::Skip {
             reason: format!(
@@ -810,7 +1114,8 @@ fn guard_store_removal(
 
 fn read_cache_metadata_for_remove(entry: &BtrfsImageCacheEntry) -> Option<ImageSourceRootfs> {
     let metadata = fs::read_to_string(&entry.metadata_path).ok()?;
-    parse_cache_metadata(&metadata, &entry.rootfs_path).ok()
+    let parsed = parse_cache_metadata(&metadata, &entry.rootfs_path).ok()?;
+    (parsed.image_digest.as_deref() == Some(entry.digest.as_str())).then_some(parsed)
 }
 
 fn remove_image_cache_entry(
@@ -838,18 +1143,28 @@ fn remove_image_cache_entry(
     }
     match inspection.store_guard {
         StoreGuard::Remove { name, digest } => {
-            let store = open_store(image_cache_root)?;
-            let removed = store.remove_image(&name)?;
-            if removed.is_some() {
-                actions.push(format!("removed-store\t{name}\t{digest}"));
-            } else {
-                actions.push(format!(
-                    "skipped-store\tstore image '{name}' disappeared before removal"
-                ));
+            // Re-check the digest immediately before removing the store
+            // record: a concurrent import may have retagged the name to a
+            // different digest while the cache tree was being deleted.
+            match guard_store_removal(image_cache_root, &name, &digest)? {
+                StoreGuard::Remove { name, digest } => {
+                    let store = open_store(image_cache_root)?;
+                    let removed = store.remove_image(&name)?;
+                    if removed.is_some() {
+                        actions.push(format!("removed-store	{name}	{digest}"));
+                    } else {
+                        actions.push(format!(
+                            "skipped-store	store image '{name}' disappeared before removal"
+                        ));
+                    }
+                }
+                StoreGuard::Skip { reason } => {
+                    actions.push(format!("skipped-store	{reason}"));
+                }
             }
         }
         StoreGuard::Skip { reason } => {
-            actions.push(format!("skipped-store\t{reason}"));
+            actions.push(format!("skipped-store	{reason}"));
         }
     }
     Ok(ImageRemoveReport {
@@ -944,6 +1259,62 @@ fn render_list_stdout(entries: &[ImageCacheListEntry]) -> String {
     output
 }
 
+struct ImportStagingDir {
+    path: PathBuf,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl ImportStagingDir {
+    fn create(image_cache_root: &Path) -> Result<Self> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let path = image_cache_root
+            .join(STAGING_DIR)
+            .join(format!("import-{}-{nonce}", process::id()));
+        let mut created_dirs = Vec::new();
+        let mut current = path.clone();
+        while fs::symlink_metadata(&current).is_err() {
+            created_dirs.push(current.clone());
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            current = parent.to_path_buf();
+        }
+        create_traversable_dir_all(&path).with_context(|| {
+            format!(
+                "failed to create cang image import staging directory '{}'",
+                path.display()
+            )
+        })?;
+        ensure_traversable_dir(&path)?;
+        Ok(Self { path, created_dirs })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn cleanup(self) -> Result<()> {
+        if self.path.exists() {
+            remove_cache_entry_tree(&self.path).with_context(|| {
+                format!(
+                    "failed to remove cang image import staging directory '{}'",
+                    self.path.display()
+                )
+            })?;
+        }
+        for dir in self.created_dirs {
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(())
+    }
+}
+
 struct ImageCacheStagingDir {
     path: PathBuf,
 }
@@ -957,12 +1328,13 @@ impl ImageCacheStagingDir {
         let path = image_cache_root
             .join(STAGING_DIR)
             .join(format!("sync-{}-{nonce}", process::id()));
-        fs::create_dir_all(&path).with_context(|| {
+        create_traversable_dir_all(&path).with_context(|| {
             format!(
                 "failed to create cang image cache staging directory '{}'",
                 path.display()
             )
         })?;
+        ensure_traversable_dir(&path)?;
         Ok(Self { path })
     }
 
@@ -1051,5 +1423,466 @@ mod tests {
             digest_from_digest_key_path_component(&key).as_deref(),
             Some("sha256:feedface")
         );
+    }
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        kiri_image::store::sha256_digest(bytes)
+    }
+
+    fn append_tar_entry(builder: &mut tar::Builder<Vec<u8>>, name: &str, data: &[u8]) {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, &mut &data[..])
+            .unwrap();
+    }
+
+    fn sample_layer() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tar_entry(&mut builder, "revision", b"a");
+        builder.into_inner().unwrap()
+    }
+
+    fn docker_archive(tags: &[&str], revision: &[u8]) -> Vec<u8> {
+        let mut layer_builder = tar::Builder::new(Vec::new());
+        append_tar_entry(&mut layer_builder, "revision", revision);
+        let layer = layer_builder.into_inner().unwrap();
+        let config = serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {"Env": ["REV=fixture"]},
+            "rootfs": {"type": "layers", "diff_ids": [sha256_hex(&layer)]}
+        });
+        let config = serde_json::to_vec(&config).unwrap();
+        let manifest = serde_json::json!([{
+            "Config": "config.json",
+            "RepoTags": tags,
+            "Layers": ["layer0.tar"]
+        }]);
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tar_entry(&mut builder, "manifest.json", &manifest);
+        append_tar_entry(&mut builder, "config.json", &config);
+        append_tar_entry(&mut builder, "layer0.tar", &layer);
+        builder.into_inner().unwrap()
+    }
+
+    fn oci_layout_archive(layer: &[u8]) -> (Vec<u8>, String, String) {
+        let layer_digest = sha256_hex(layer);
+        let config = serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {"Cmd": ["/bin/sh"]},
+            "rootfs": {"type": "layers", "diff_ids": [layer_digest]}
+        });
+        let config = serde_json::to_vec(&config).unwrap();
+        let config_digest = sha256_hex(&config);
+        let layer_hex = layer_digest.strip_prefix("sha256:").unwrap();
+        let config_hex = config_digest.strip_prefix("sha256:").unwrap();
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config.len()
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": layer_digest,
+                "size": layer.len()
+            }]
+        });
+        let manifest = serde_json::to_vec(&manifest).unwrap();
+        let manifest_digest = sha256_hex(&manifest);
+        let manifest_hex = manifest_digest.strip_prefix("sha256:").unwrap();
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": manifest_digest,
+                "size": manifest.len(),
+                "annotations": {"org.opencontainers.image.ref.name": "localhost/cang:latest"}
+            }]
+        });
+        let index = serde_json::to_vec(&index).unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        append_tar_entry(
+            &mut builder,
+            "oci-layout",
+            br#"{"imageLayoutVersion":"1.0.0"}"#,
+        );
+        append_tar_entry(&mut builder, "index.json", &index);
+        append_tar_entry(&mut builder, &format!("blobs/sha256/{layer_hex}"), layer);
+        append_tar_entry(&mut builder, &format!("blobs/sha256/{config_hex}"), &config);
+        append_tar_entry(
+            &mut builder,
+            &format!("blobs/sha256/{manifest_hex}"),
+            &manifest,
+        );
+        (
+            builder.into_inner().unwrap(),
+            manifest_digest,
+            config_digest,
+        )
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn write_archive(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+    }
+
+    struct NoopBtrfs;
+    impl BtrfsRootfsCommands for NoopBtrfs {
+        fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+            fs::create_dir_all(subvolume)?;
+            Ok(())
+        }
+        fn snapshot_btrfs_subvolume(&self, source: &Path, destination: &Path) -> Result<()> {
+            fs::create_dir_all(destination)?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                fs::copy(entry.path(), destination.join(entry.file_name()))?;
+            }
+            Ok(())
+        }
+        fn delete_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+            if subvolume.exists() {
+                fs::remove_dir_all(subvolume)?;
+            }
+            Ok(())
+        }
+    }
+
+    struct RetagOnDeleteBtrfs {
+        cache_root: PathBuf,
+        archive: PathBuf,
+    }
+    impl BtrfsRootfsCommands for RetagOnDeleteBtrfs {
+        fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+            fs::create_dir_all(subvolume)?;
+            Ok(())
+        }
+        fn snapshot_btrfs_subvolume(&self, _source: &Path, destination: &Path) -> Result<()> {
+            fs::create_dir_all(destination)?;
+            Ok(())
+        }
+        fn delete_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+            import_image(&self.archive, None, &self.cache_root)?;
+            if subvolume.exists() {
+                fs::remove_dir_all(subvolume)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn seed_cache_entry(cache_root: &Path, digest: &str, metadata_digest: &str) {
+        let entry = BtrfsImageCacheEntry::new(cache_root, digest).unwrap();
+        fs::create_dir_all(entry.rootfs_path.join("etc")).unwrap();
+        fs::write(
+            entry.metadata_path,
+            format!("selected_image=localhost/cang:latest\nimage_digest={metadata_digest}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn import_validates_before_live_store_and_preserves_unrelated_tags() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let a = temp.path().join("a.tar");
+        let b = temp.path().join("b.tar");
+        write_archive(&a, &docker_archive(&["localhost/cang:latest"], b"a"));
+        write_archive(&b, &docker_archive(&["localhost/cang:latest"], b"b"));
+
+        let first = import_image(&a, None, &root).unwrap();
+        assert_eq!(first.reference, "localhost/cang:latest");
+        let second = import_image(&b, Some("localhost/cang:other"), &root).unwrap();
+        assert_eq!(second.reference, "localhost/cang:other");
+
+        let rows = list_image_cache(&root).unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row.tag == "latest"
+                    && row.digest.as_deref() == Some(first.digest.as_str()))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.tag == "other"
+                    && row.digest.as_deref() == Some(second.digest.as_str()))
+        );
+
+        assert!(import_image(&b, Some("bad name"), &root).is_err());
+        let rows_after = list_image_cache(&root).unwrap();
+        assert_eq!(rows_after.len(), rows.len());
+        assert!(
+            rows_after
+                .iter()
+                .any(|row| row.tag == "latest"
+                    && row.digest.as_deref() == Some(first.digest.as_str()))
+        );
+
+        let fresh = temp.path().join("fresh");
+        assert!(import_image(&a, Some("bad name"), &fresh).is_err());
+        assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn import_rejects_truncated_and_bad_crc_gzip_and_oversized_archives() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let archive = docker_archive(&["localhost/cang:latest"], b"a");
+        let gz = gzip(&archive);
+        let truncated = temp.path().join("truncated.tar.gz");
+        write_archive(&truncated, &gz[..gz.len() - 8]);
+        assert!(import_image(&truncated, None, &root).is_err());
+        assert!(list_image_cache(&root).unwrap().is_empty());
+
+        let mut bad = gz.clone();
+        let last = bad.len() - 8;
+        bad[last] ^= 0x40;
+        let bad_crc = temp.path().join("badcrc.tar.gz");
+        write_archive(&bad_crc, &bad);
+        assert!(import_image(&bad_crc, None, &root).is_err());
+        assert!(list_image_cache(&root).unwrap().is_empty());
+
+        let oversized = temp.path().join("oversized.tar");
+        let file = File::create(&oversized).unwrap();
+        file.set_len(MAX_IMAGE_ARCHIVE_BYTES + 1).unwrap();
+        drop(file);
+        let huge_root = temp.path().join("huge");
+        let err = import_image(&oversized, None, &huge_root).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("maximum supported size"),
+            "{err:#}"
+        );
+        assert!(!huge_root.exists());
+    }
+
+    #[test]
+    fn import_preserves_oci_manifest_digest_and_rejects_digest_alias_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let layer = sample_layer();
+        let (archive, manifest_digest, config_digest) = oci_layout_archive(&layer);
+        let path = temp.path().join("layout.tar");
+        write_archive(&path, &archive);
+
+        let report = import_image(&path, None, &root).unwrap();
+        assert_eq!(report.digest, manifest_digest);
+        let rows = list_image_cache(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].digest.as_deref(), Some(manifest_digest.as_str()));
+
+        let store = open_store(&root).unwrap();
+        let image = store.find("localhost/cang:latest").unwrap().unwrap();
+        assert_eq!(image.digest, manifest_digest);
+        assert_eq!(image.config_digest, config_digest);
+        assert!(store.blob_path(&manifest_digest).unwrap().is_file());
+
+        let preview = preview_remove_image_cache_entry(&manifest_digest, &root).unwrap();
+        assert!(
+            preview
+                .actions
+                .iter()
+                .any(|action| action.starts_with("would-remove-store\t"))
+        );
+        let preview_config = preview_remove_image_cache_entry(&config_digest, &root).unwrap();
+        assert!(
+            preview_config
+                .actions
+                .iter()
+                .any(|action| action.starts_with("would-remove-store\t"))
+        );
+
+        let wrong = format!("localhost/cang@sha256:{}", "1".repeat(64));
+        assert!(import_image(&path, Some(&wrong), &root).is_err());
+        assert_eq!(list_image_cache(&root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_and_dry_run_do_not_create_store_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing/images");
+        assert!(list_image_cache(&root).unwrap().is_empty());
+        assert!(!root.exists());
+        assert!(preview_remove_image_cache_entry("localhost/cang:latest", &root).is_err());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn internal_cache_directories_are_not_image_rows_and_cannot_be_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let snapshots = root.join(BTRFS_IMAGE_CACHE_DIR);
+        for internal in INTERNAL_IMAGE_CACHE_DIRS {
+            let dir = snapshots.join(internal);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("scratch-marker"), b"internal").unwrap();
+        }
+        assert!(list_image_cache(&root).unwrap().is_empty());
+        for target in ["nix-lower", "root-images", "nix:lower"] {
+            assert!(preview_remove_image_cache_entry(target, &root).is_err());
+            assert!(remove_image_cache_entry(target, &root, &NoopBtrfs).is_err());
+        }
+        for internal in INTERNAL_IMAGE_CACHE_DIRS {
+            assert!(snapshots.join(internal).join("scratch-marker").is_file());
+        }
+    }
+
+    #[test]
+    fn selectors_refuse_ambiguous_digest_and_sync_follows_the_digest_not_a_retag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let a = temp.path().join("a.tar");
+        let b = temp.path().join("b.tar");
+        write_archive(&a, &docker_archive(&["localhost/cang:latest"], b"a"));
+        write_archive(&b, &docker_archive(&["localhost/cang:latest"], b"b"));
+        let first = import_image(&a, None, &root).unwrap();
+        seed_cache_entry(&root, &first.digest, &first.digest);
+        let second = import_image(&b, None, &root).unwrap();
+
+        let rows = list_image_cache(&root).unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(
+            resolve_sync_reference(&first.digest, &root).unwrap(),
+            first.digest
+        );
+        assert!(resolve_sync_reference("localhost/cang:latest", &root).is_err());
+        let _ = second;
+
+        let multi = temp.path().join("multi.tar");
+        write_archive(
+            &multi,
+            &docker_archive(&["localhost/cang:latest", "localhost/cang:other"], b"m"),
+        );
+        let multi_root = temp.path().join("multi-images");
+        let multi_report = import_image(&multi, None, &multi_root).unwrap();
+        let digest = multi_report.digest;
+        assert!(matches!(
+            resolve_local_selector(&multi_root, &digest).unwrap(),
+            SelectorResolution::Multiple(_)
+        ));
+        assert!(matches!(
+            resolve_local_selector(&multi_root, &digest[..digest.len().min(19)]).unwrap(),
+            SelectorResolution::Multiple(_)
+        ));
+        assert!(inspect_remove_target(&digest, &multi_root).is_err());
+        assert!(inspect_remove_target(&digest[..digest.len().min(19)], &multi_root).is_err());
+    }
+
+    #[test]
+    fn remove_rechecks_digest_after_cache_delete_and_ignores_invalid_cache_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let a = temp.path().join("a.tar");
+        let b = temp.path().join("b.tar");
+        write_archive(&a, &docker_archive(&["localhost/cang:latest"], b"a"));
+        write_archive(&b, &docker_archive(&["localhost/cang:latest"], b"b"));
+        let first = import_image(&a, None, &root).unwrap();
+        let second = import_image(&b, None, &root).unwrap();
+
+        let race_root = temp.path().join("race-images");
+        let race_first = import_image(&a, None, &race_root).unwrap();
+        seed_cache_entry(&race_root, &race_first.digest, &race_first.digest);
+        let report = remove_image_cache_entry(
+            &race_first.digest,
+            &race_root,
+            &RetagOnDeleteBtrfs {
+                cache_root: race_root.clone(),
+                archive: b.clone(),
+            },
+        )
+        .unwrap();
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.starts_with("removed-cache"))
+        );
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.starts_with("skipped-store"))
+        );
+        let store = open_store(&race_root).unwrap();
+        assert_eq!(
+            store.find("localhost/cang:latest").unwrap().unwrap().digest,
+            second.digest
+        );
+
+        let invalid_root = temp.path().join("invalid-images");
+        let invalid_first = import_image(&a, None, &invalid_root).unwrap();
+        let bogus = format!("sha256:{}", "b".repeat(64));
+        seed_cache_entry(&invalid_root, &invalid_first.digest, &bogus);
+        assert!(remove_image_cache_entry(&bogus, &invalid_root, &NoopBtrfs).is_err());
+        let store = open_store(&invalid_root).unwrap();
+        assert_eq!(
+            store.find("localhost/cang:latest").unwrap().unwrap().digest,
+            invalid_first.digest
+        );
+        assert!(
+            BtrfsImageCacheEntry::new(&invalid_root, &invalid_first.digest)
+                .unwrap()
+                .rootfs_path
+                .is_dir()
+        );
+        let report =
+            remove_image_cache_entry(&invalid_first.digest, &invalid_root, &NoopBtrfs).unwrap();
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.starts_with("removed-cache"))
+        );
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.starts_with("skipped-store"))
+        );
+        let store = open_store(&invalid_root).unwrap();
+        assert_eq!(
+            store.find("localhost/cang:latest").unwrap().unwrap().digest,
+            invalid_first.digest
+        );
+        let _ = (first, second);
+    }
+
+    #[test]
+    fn removing_one_tag_keeps_shared_blobs_for_the_other_tag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let archive = temp.path().join("multi.tar");
+        write_archive(
+            &archive,
+            &docker_archive(&["localhost/cang:latest", "localhost/cang:other"], b"m"),
+        );
+        import_image(&archive, None, &root).unwrap();
+        let store = open_store(&root).unwrap();
+        let image = store.find("localhost/cang:latest").unwrap().unwrap();
+        let layer_digest = image.layers[0].digest.clone();
+        let report = remove_image_cache_entry("localhost/cang:latest", &root, &NoopBtrfs).unwrap();
+        assert!(
+            report
+                .actions
+                .iter()
+                .any(|a| a.starts_with("removed-store"))
+        );
+        let store = open_store(&root).unwrap();
+        assert!(store.find("localhost/cang:other").unwrap().is_some());
+        assert!(store.blob_path(&layer_digest).unwrap().is_file());
     }
 }

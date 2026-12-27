@@ -21,7 +21,7 @@ use crate::runtime::session::supervisor::identity::{KeepIdLauncher, UNSHARE_PROG
 /// Wrap `command` so it runs inside the keep-id user namespace, unless this process
 /// is already root or already in a namespace of its own.
 pub(crate) fn wrap(command: &mut Command) -> Result<()> {
-    if current_uid() == 0 || in_user_namespace() {
+    if !wrap_required() {
         return Ok(());
     }
     let launcher = KeepIdLauncher::from_current_system()?;
@@ -82,6 +82,18 @@ pub(crate) fn run_program_checked(program: impl AsRef<OsStr>, args: &[String]) -
     )
 }
 
+/// Whether this process needs the keep-id wrapper: not root, and not already
+/// in a user namespace of its own. A nested `cang unshare` or helper inside
+/// an existing namespace must run its command directly, because creating a
+/// second user namespace would fail to write `uid_map`.
+pub(crate) fn wrap_required() -> bool {
+    wrap_required_for(current_uid(), in_user_namespace())
+}
+
+fn wrap_required_for(uid: u32, in_namespace: bool) -> bool {
+    uid != 0 && !in_namespace
+}
+
 /// True when this process runs in a user namespace of its own, which is the case
 /// exactly when its user namespace is not pid 1's.
 fn in_user_namespace() -> bool {
@@ -102,6 +114,14 @@ fn current_uid() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_wraps_skip_when_already_in_a_user_namespace_or_root() {
+        assert!(super::wrap_required_for(1000, false));
+        assert!(!super::wrap_required_for(1000, true));
+        assert!(!super::wrap_required_for(0, false));
+        assert!(!super::wrap_required_for(0, true));
+    }
+
     #[test]
     fn the_namespace_test_compares_namespace_identity_not_its_contents() {
         // Two paths into one namespace are that namespace...

@@ -209,13 +209,13 @@ A `PATH` naming a regular file is refused, with the move printed:
 
 ```bash
 mkdir bar; mv work.raw bar/workspace.raw
-cang unshare -- chown -R 1:1 bar
+cang unshare -- chown -R 0:0 bar
 cang bar
 ```
 
 The move comes before the chown on purpose: it needs write on `bar`, which the
 chown takes away. A directory that already exists and is yours, or is owned by
-another of your subordinate ids, is refused with `cang unshare -- chown -R 1:1
+another of your subordinate ids, is refused with `cang unshare -- chown -R 0:0
 PATH`; one owned by an id this machine cannot see needs `sudo chown -R
 <subuid-start>:<subgid-start> PATH`. A directory that does not exist yet needs
 nothing: cang creates it, owned by the id cang writes as.

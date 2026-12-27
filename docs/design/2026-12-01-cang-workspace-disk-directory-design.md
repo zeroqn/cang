@@ -75,7 +75,7 @@ The child classifies the directory's uid against `/proc/self/uid_map`:
 |---|---|---|
 | `Ours` | reads as `0` inside the namespace | none |
 | `CallerOwned` | the identity range: the caller's own uid | the crate's refusal (their tree) |
-| `Subordinate` | another id in the map | `cang unshare -- chown -R 1:1 PATH` |
+| `Subordinate` | another id in the map | `cang unshare -- chown -R 0:0 PATH` |
 | `Unmapped` | not in any range, or the overflow id `65534` | `sudo chown -R <subuid-start>:<subgid-start> PATH` |
 | `NoNamespace` | the initial map: no inner id to compare | none - the crate rules |
 

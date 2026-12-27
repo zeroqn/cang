@@ -280,3 +280,45 @@ fn materialize_skips_extraction_when_source_is_legacy_cache_only() {
     assert_eq!(digest.1, "sha256:cafe");
     assert_eq!(source.extract_calls.get(), 0);
 }
+
+static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn materialized_staging_and_cache_directories_are_traversable_under_umask_077() {
+    let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: umask has no preconditions; the guard serialises the change.
+    let previous = unsafe { libc::umask(0o077) };
+    let result = (|| -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_root = temp.path().join("images");
+        let source = FakeImageSource {
+            digest: "sha256:feedface".to_owned(),
+            extract_calls: Cell::new(0),
+        };
+        let mut profile = DisabledRootfsMaterializationRecorder;
+        let btrfs = CopyBtrfs;
+        let destination = temp.path().join("first/rootfs");
+        materialize_btrfs_source_rootfs_profiled(
+            &ImageSelection::PreferLocalhostThenCanonical,
+            &destination,
+            &cache_root,
+            &source,
+            &btrfs,
+            &mut profile,
+        )?;
+        let entry = BtrfsImageCacheEntry::new(&cache_root, "sha256:feedface")?;
+        for dir in [&destination, &entry.entry_dir, &entry.rootfs_path] {
+            let mode = fs::metadata(dir)?.permissions().mode() & 0o777;
+            assert_eq!(
+                mode & 0o755,
+                0o755,
+                "directory '{}' must be traversable under umask 077, got {mode:o}",
+                dir.display()
+            );
+        }
+        Ok(())
+    })();
+    // SAFETY: restores the process umask captured above.
+    unsafe { libc::umask(previous) };
+    result.unwrap();
+}

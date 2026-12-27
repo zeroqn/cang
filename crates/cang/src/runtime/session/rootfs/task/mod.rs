@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -258,8 +258,7 @@ pub(crate) struct HostBtrfsRootfsCommands;
 impl BtrfsRootfsCommands for HostBtrfsRootfsCommands {
     fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
         if let Some(parent) = subvolume.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create '{}'", parent.display()))?;
+            create_traversable_dir_all(parent)?;
         }
         run_btrfs_subvolume_in_namespace("create", &[subvolume])
     }
@@ -279,8 +278,7 @@ pub(crate) struct UnsharedBtrfsRootfsCommands;
 impl BtrfsRootfsCommands for UnsharedBtrfsRootfsCommands {
     fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
         if let Some(parent) = subvolume.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create '{}'", parent.display()))?;
+            create_traversable_dir_all(parent)?;
         }
         run_btrfs_subvolume("create", &[subvolume])
     }
@@ -300,11 +298,13 @@ pub(crate) fn snapshot_mounted_rootfs(
     commands: &impl BtrfsRootfsCommands,
 ) -> Result<()> {
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create '{}'", parent.display()))?;
+        create_traversable_dir_all(parent)?;
     }
     match commands.snapshot_btrfs_subvolume(source, destination) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            ensure_traversable_dir(destination)?;
+            Ok(())
+        }
         Err(snapshot_err) => {
             // A legacy cache entry can be a plain directory rather than a btrfs
             // subvolume; copy it in the keep-id namespace so it remains usable.
@@ -319,6 +319,7 @@ pub(crate) fn snapshot_mounted_rootfs(
                     destination.display().to_string(),
                 ];
                 if namespace::run_program_checked("cp", &args).is_ok() {
+                    ensure_traversable_dir(destination)?;
                     return Ok(());
                 }
             }
@@ -330,6 +331,81 @@ pub(crate) fn snapshot_mounted_rootfs(
                 )
             })
         }
+    }
+}
+
+/// Creates `path` and any missing parents, making each directory created here
+/// mode 0755 regardless of the caller's umask so other host processes (and
+/// `find_cang_guest_init` in particular) can traverse the staging and rootfs
+/// trees.
+pub(crate) fn create_traversable_dir_all(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    bail!(
+                        "cang directory path '{}' is not a directory",
+                        current.display()
+                    );
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                if parent == current {
+                    break;
+                }
+                current = parent.to_path_buf();
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect '{}'", current.display()));
+            }
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to create '{}'", dir.display()));
+            }
+        }
+        ensure_traversable_dir(&dir)?;
+    }
+    Ok(())
+}
+
+/// Makes an existing directory traversable by others (mode bits 0755) while
+/// preserving special bits. A directory owned by a subordinate id cannot be
+/// chmodded from the invoking uid; snapshots inherit 0755 from the extracted
+/// rootfs, and the extraction child sets it inside the namespace.
+pub(crate) fn ensure_traversable_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat '{}'", path.display()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o755 == 0o755 {
+        return Ok(());
+    }
+    match fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o7777) | 0o755)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::debug!(
+                path = %path.display(),
+                "skipping traversable-mode fix on a directory owned by another id"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to make directory '{}' traversable", path.display())),
     }
 }
 
