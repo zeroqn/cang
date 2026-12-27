@@ -16,8 +16,9 @@ use crate::runtime::session::rootfs::task::{create_traversable_dir_all, ensure_t
 use super::{
     BTRFS_IMAGE_CACHE_DIR, BtrfsImageCacheEntry, CACHE_METADATA_FILE, CACHE_ROOTFS_DIR,
     INTERNAL_IMAGE_CACHE_DIRS, ImageSourceCacheStatus, ImageSourceRootfs,
-    digest_from_digest_key_path_component, materialize_btrfs_source_rootfs, open_existing_store,
-    open_store, parse_cache_metadata, remove_cache_entry_tree, reset_cache_entry, safe_digest_key,
+    digest_from_digest_key_path_component, format_cache_metadata, materialize_btrfs_source_rootfs,
+    open_existing_store, open_store, parse_cache_metadata, remove_cache_entry_tree,
+    reset_cache_entry, safe_digest_key,
 };
 
 const STAGING_DIR: &str = ".staging";
@@ -595,6 +596,15 @@ fn sync_image_cache(
 
     if let Some(name) = selected_name {
         rootfs.selected_reference = name;
+        if let Some(cache_path) = rootfs.cache_profile.cache_path.as_deref() {
+            let metadata_path = cache_path.join(CACHE_METADATA_FILE);
+            fs::write(&metadata_path, format_cache_metadata(&rootfs)).with_context(|| {
+                format!(
+                    "failed to update cang image cache metadata '{}'",
+                    metadata_path.display()
+                )
+            })?;
+        }
     }
     Ok(ImageSyncReport {
         reference: rootfs.selected_reference,
