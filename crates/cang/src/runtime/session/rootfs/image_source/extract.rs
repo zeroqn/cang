@@ -308,9 +308,9 @@ fn sanitize_entry_path(path: &Path) -> Result<Option<PathBuf>> {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::CurDir => {}
+            Component::CurDir | Component::RootDir => {}
             Component::Normal(name) => out.push(name),
-            Component::RootDir | Component::ParentDir | Component::Prefix(_) => {
+            Component::ParentDir | Component::Prefix(_) => {
                 bail!("layer entry path '{}' escapes the rootfs", path.display())
             }
         }
@@ -563,7 +563,10 @@ mod tests {
     #[test]
     fn rejects_escaping_entry_paths() {
         assert!(sanitize_entry_path(Path::new("../escape")).is_err());
-        assert!(sanitize_entry_path(Path::new("/absolute")).is_err());
+        assert_eq!(
+            sanitize_entry_path(Path::new("/absolute")).unwrap(),
+            Some(PathBuf::from("absolute"))
+        );
         assert_eq!(
             sanitize_entry_path(Path::new("./safe/path")).unwrap(),
             Some(PathBuf::from("safe/path"))
