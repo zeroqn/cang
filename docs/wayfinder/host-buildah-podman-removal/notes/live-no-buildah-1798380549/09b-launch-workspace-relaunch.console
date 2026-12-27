@@ -1,0 +1,11 @@
+COMMAND: /home/dev/cang/arena-host-bld/synth/.work/live-campaigns/live-path/clean-path-farm/script -q -e -c /nix/store/b3bg2zasrvdyhq8y1ykz770xi013ib02-cang-0.32.7/bin/cang --workspace-disk /home/dev/disp/.cang-arena-live-659671-1798379783/ws-protected --workspace-size 2G --image localhost/cang:arena-379783 --mem 4 --registry off -- sh -c 'echo ZWNobyBSRVNVTFQgd3NfcmVsYXVuY2hfZG9uZT0xOyBlY2hvIFJFU1VMVCB3c190b3VjaDI9JChjYXQgL3dvcmtzcGFjZS9jYW5nX3dzX21hcmtlciAyPi9kZXYvbnVsbCA+L2Rldi9udWxsICYmIGVjaG8gMSB8fCBlY2hvIDApOyBzbGVlcCAx | base64 -d | sh' /dev/null
+CWD: /home/dev/disp/.cang-arena-live-659671-1798379783/launch-ws-relaunch
+RC: 0 timed_out=False duration_s=3.94 error=
+
+--- STDOUT ---
+cang: automatic balloon inflation enabled; status: /home/dev/disp/.cang-arena-live-659671-1798379783/state/cang/launch-ws-relaunch/tasks/launch-ws-relaunch-670134-1798380545013422450/balloon.status
+[?1049l[m[H[J[?25h[m[H[J[?25h[H[m[?1l[?2004lRESULT ws_relaunch_done=1
+RESULT ws_touch2=1
+[?9l[?1000l[?1002l[?1003l[?1005l[?1006l[?1049l
+--- STDERR ---
+

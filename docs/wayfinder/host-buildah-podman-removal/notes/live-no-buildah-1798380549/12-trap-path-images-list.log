@@ -1,0 +1,11 @@
+COMMAND: /nix/store/b3bg2zasrvdyhq8y1ykz770xi013ib02-cang-0.32.7/bin/cang images list
+CWD: /home/dev/disp/.cang-arena-live-659671-1798379783
+RC: 0 timed_out=False duration_s=0.01 error=
+
+--- STDOUT ---
+REPOSITORY           TAG           DIGEST        CACHE     PATH                                                                                   
+ghcr.io/zeroqn/cang  latest        bd5bd5eb6831  complete  btrfs-snapshots/sha256-bd5bd5eb6831316ea2289d49a7707acd32970a8847f74ebca28eced5e94a3aa8
+localhost/cang       arena-379783  cfa4c770af09  complete  btrfs-snapshots/sha256-cfa4c770af099f6376cc4f31525698642530e97b64544ae94c787ccd9d4218f3
+
+--- STDERR ---
+
