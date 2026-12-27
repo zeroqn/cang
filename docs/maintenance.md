@@ -709,6 +709,15 @@ nix build .#libkrunfw
 
 #### Released so far
 
+- `v0.33.0` (`e8b23853`) - the host distribution is Buildah/Podman-free: the
+  host image source uses a pinned `kiri-image` store and cang-owned layer
+  extractor, `/nix` lower and overlay plus btrfs task rootfs run in the keep-id
+  namespace, and host smoke scripts use `cang images import` and `cang unshare`.
+  `cang unshare -- <command>` replaces `podman unshare` in user instructions;
+  guest rootless Podman tooling stays. cang asset sha256
+  `6402904a3e4842b3dd2192156c0f6351af0861e79bc6d0a6f2739daa391859be`,
+  relay-pump sha256
+  `22c38f6f14eedf41d3dc7da73a5062ca7178b6e898e5ea2e84b5e9c8ba92e5a6`.
 - `v0.32.1` (`7ae71630`) - automatic balloon inflation now works for
   `--gpu=drm` and workspace-relay layouts: libkrun accepts VMM-created memfd
   guest RAM, discards it with `MADV_REMOVE`, excludes device shared-memory
