@@ -1,9 +1,9 @@
 ---
 label: wayfinder:grilling
 title: Which flake and dev-tool surfaces keep a Buildah or Podman name?
-status: open
+status: resolved
 blocked_by: []
-claimed_by:
+claimed_by: "pi (2026-12-27)"
 ---
 
 ## Question
@@ -32,3 +32,25 @@ Ticket 07 will settle the `cang images` and smoke-script mechanics after the
 image-source choice; this ticket settles which surfaces are in or out and the
 compatibility promise for `.#podman`. Record the decision here; do not edit the
 flake.
+
+## Answer
+
+Settled with bob on 2026-12-27:
+
+- **Flake output:** remove `.#podman` from `flake.nix` and update
+  `docs/build.md` so downstream flakes use nixpkgs directly. The guest image
+  keeps its own `pkgs.podman`/`pkgs.buildah` inputs in `nix/image/layers.nix`.
+- **DevShell:** remove `pkgs.buildah` and `pkgs.podman` from
+  `nix/shell/devshell.nix`. A developer who wants Podman for manual guest
+  inspection gets it ad hoc, not from the cang devShell.
+- **Host smoke/test scripts:** convert every host smoke script to cang-native
+  mechanisms: new image import/inspect surface for guest image loading (ticket
+  07), and `cang unshare` for reclaim/re-entry. No host smoke script requires
+  Podman or Buildah. Update prerequisites and remediation text.
+- **Acceptance:** prove `nix path-info -R .#cang` and `.#cang-rust` contain no
+  buildah or podman; `nix develop --command command -v buildah podman` fails;
+  host smoke scripts run without them on PATH; `docs/build.md` no longer
+  advertises `.#podman` or host Buildah prerequisites. The guest `.#container`
+  still builds and contains its Podman tooling.
+
+Ticket 07 owns the exact image-import command and smoke-script mechanics.
