@@ -459,11 +459,11 @@ mod tests {
             .expect("phase should pass");
         for label in [
             "task_rootfs_materialization:reset_task_dir",
-            "task_rootfs_materialization:buildah_version",
+            "task_rootfs_materialization:image_source_version",
             "task_rootfs_materialization:image_probe",
             "task_rootfs_materialization:cache_entry_read",
             "task_rootfs_materialization:cache_snapshot",
-            "task_rootfs_materialization:buildah_materializer",
+            "task_rootfs_materialization:image_materializer",
             "task_rootfs_materialization:cache_population",
         ] {
             profiler
@@ -516,11 +516,11 @@ mod tests {
             "launch_plan_build",
             "task_rootfs_materialization",
             "task_rootfs_materialization:reset_task_dir",
-            "task_rootfs_materialization:buildah_version",
+            "task_rootfs_materialization:image_source_version",
             "task_rootfs_materialization:image_probe",
             "task_rootfs_materialization:cache_entry_read",
             "task_rootfs_materialization:cache_snapshot",
-            "task_rootfs_materialization:buildah_materializer",
+            "task_rootfs_materialization:image_materializer",
             "task_rootfs_materialization:cache_population",
             "persistent_disk_preparation",
             "guest_init_resolution",

@@ -285,6 +285,13 @@ pub fn entrypoint() -> ExitCode {
                 }
             }
         }
+        CliAction::Unshare { command } => match runtime::run_unshare_command(command) {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("cang: {err:#}");
+                ExitCode::from(1)
+            }
+        },
     }
 }
 
@@ -292,6 +299,9 @@ fn image_cache_command_from_cli(
     command: cli::ImagesCommand,
 ) -> runtime::session::rootfs::image_source::ImageCacheCommand {
     match command {
+        cli::ImagesCommand::Import { archive, name } => {
+            runtime::session::rootfs::image_source::ImageCacheCommand::Import { archive, name }
+        }
         cli::ImagesCommand::Sync { reference } => {
             runtime::session::rootfs::image_source::ImageCacheCommand::Sync { reference }
         }

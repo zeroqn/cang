@@ -1221,7 +1221,8 @@ if [ -n "$task" ] && [ -d "$task" ]; then
   fi
   if [ -z "$stalled_at" ] && [ "$keep_task" -eq 0 ]; then
     { chmod -R u+rwX "$task" 2>/dev/null; rm -rf "$task" 2>/dev/null; } \
-      || podman unshare rm -rf "$task" 2>/dev/null
+      || "$cang_bin" unshare -- rm -rf "$task" 2>/dev/null
+    echo "note: reclaim a preserved task with cang unshare -- rm -rf $task" >> "$out_dir/report.txt"
     if [ -d "$task" ]; then
       echo "note: could not reclaim the preserved task directory: $task" | tee -a "$out_dir/report.txt"
     else

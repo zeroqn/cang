@@ -391,7 +391,7 @@ fn unit_dir(unit: &Path, create: bool) -> Result<()> {
         bail!(
             "'{}' is a workspace image file, and cang keeps the image inside a directory it \
              owns, so deleting the tree around it cannot delete the image. Move it with:\n  \
-             mkdir {}\n  mv {} {}\n  podman unshare chown -R 1:1 {}\nthen launch with \
+             mkdir {}\n  mv {} {}\n  cang unshare -- chown -R 1:1 {}\nthen launch with \
              'cang {}'",
             unit.display(),
             directory.display(),
@@ -414,7 +414,7 @@ fn require_unit_owner(unit: &Path, metadata: &fs::Metadata) -> Result<()> {
     }
     bail!(
         "workspace disk directory '{}' is owned by uid {} and cang is writing as uid {}; hand it \
-         over with `podman unshare chown -R 1:1 {}` and launch again, or name a directory that \
+         over with `cang unshare -- chown -R 1:1 {}` and launch again, or name a directory that \
          does not exist yet and cang will create it",
         unit.display(),
         owner,
@@ -638,7 +638,7 @@ fn validate_existing(
         bail!(
             "existing cang workspace disk '{}' has filesystem type '{}', expected btrfs; \
              refusing to reformat it - point --workspace-disk at another directory, or reclaim \
-             this one with `podman unshare rm -rf {}`",
+             this one with `cang unshare -- rm -rf {}`",
             path.display(),
             if fs_type.is_empty() {
                 "unknown"
@@ -811,7 +811,7 @@ mod tests {
         assert!(message.contains("expected btrfs"), "{message}");
         // And the way out: reclaim the directory cang owns, with the namespace tool
         // that can reach it.
-        assert!(message.contains("podman unshare rm -rf"), "{message}");
+        assert!(message.contains("cang unshare -- rm -rf"), "{message}");
         assert!(message.contains(&unit.display().to_string()), "{message}");
         assert_eq!(runner.mkfs_call_count(), 0);
     }
@@ -867,7 +867,10 @@ mod tests {
             message.contains(&format!("work/{}", IMAGE_FILE_NAME)),
             "{message}"
         );
-        assert!(message.contains("podman unshare chown -R 1:1"), "{message}");
+        assert!(
+            message.contains("cang unshare -- chown -R 1:1"),
+            "{message}"
+        );
         assert_eq!(
             fs::metadata(&file).expect("untouched").len(),
             4096,

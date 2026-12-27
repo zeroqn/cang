@@ -158,10 +158,30 @@ pub(crate) fn run_image_command(command: ImageCacheCommand) -> Result<String> {
     let output = rootfs::image_source::run_image_cache_command(
         command,
         &state_layout.image_cache_dir(),
-        &rootfs::image_source::HostBuildahCommands,
         &HostBtrfsRootfsCommands,
     )?;
     Ok(output.render_stdout())
+}
+
+pub(crate) fn run_unshare_command(command: Vec<OsString>) -> Result<ExitCode> {
+    if command.is_empty() {
+        bail!("cang unshare requires a command after --");
+    }
+    let launcher = supervisor::identity::KeepIdLauncher::from_current_system()
+        .context("cang unshare requires cang's keep-id user namespace")?;
+    let mut child = std::process::Command::new(launcher.program());
+    child.args(launcher.namespace_args());
+    child.arg("--forward-signals");
+    child.arg("--");
+    child.args(&command);
+    use std::os::unix::process::CommandExt;
+    let error = child.exec();
+    Err(error).with_context(|| {
+        format!(
+            "failed to enter cang's keep-id namespace and exec '{}'",
+            command[0].to_string_lossy()
+        )
+    })
 }
 
 pub(crate) fn run_task_control_command(command: TaskControlCommand) -> Result<String> {
@@ -216,7 +236,7 @@ pub(crate) fn run_exec_command(
 
 /// The btrfs-snapshot task rootfs snapshots the image rootfs into task state, so
 /// that state has to live on btrfs. Refused here, naming the path and the
-/// backend, rather than failing inside `buildah unshare` a materialisation later
+/// backend, rather than failing inside cang's keep-id materialisation later
 /// with a message about a subvolume.
 const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683E;
 
@@ -381,11 +401,11 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
             let handle =
                 profiler.measure_result_with("task_rootfs_materialization", |profiler| {
                     let mut rootfs_profile = profiler.rootfs_materialization_recorder();
-                    manager.materialize_btrfs_from_buildah_profiled(
+                    manager.materialize_btrfs_from_source_profiled(
                         &plan.image_selection,
                         &task_id,
                         plan.preserve_debug,
-                        &rootfs::image_source::HostBuildahCommands,
+                        &rootfs::image_source::HostImageSource,
                         &HostBtrfsRootfsCommands,
                         &mut rootfs_profile,
                     )

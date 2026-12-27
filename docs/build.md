@@ -248,15 +248,15 @@ goes to the input instead of the checkout:
   `LIBVA_DRIVERS_PATH`. It is the guest half of the host `virglrenderer`
   encode patch above, and needs that patch on the host side; the image's GL and
   Vulkan keep using the pinned prebuilt mesa.
-- `.#podman`: the nixpkgs Podman package, re-exported for downstream flakes and
-  for the image, which ships it with the nixpkgs `crun` runtime.
 - `.#container-lib-policy-seccomp-json`: install the pinned
   `containers/container-libs` `common/pkg/seccomp/seccomp.json` policy at
   `share/containers/seccomp.json` for downstream flakes or image reuse.
 - `.#container`: cang Podman image archive named `localhost/cang:latest`;
-  includes rootless Podman tooling such as Podman, Buildah, crun, netavark,
+  includes rootless Podman tooling such as Podman, crun, netavark,
   aardvark-dns, passt, and docker-compose, and Nix formatting tooling such as
-  `nixfmt`.
+  `nixfmt`. Host image loading uses `cang images import <archive>`; the
+  devShell and flake outputs expose no host Podman or image-build package, so
+  downstream flakes take Podman from nixpkgs directly when needed.
 
 ### Image layer layout
 

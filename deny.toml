@@ -21,6 +21,9 @@ allow = [
   "BSD-3-Clause",
   "ISC",
   "Zlib",
+  # webpki-root-certs (pulled by kiri-image's rustls trust roots) ships
+  # Mozilla's root certificate data under CDLA-Permissive-2.0.
+  "CDLA-Permissive-2.0",
 ]
 
 [licenses.private]
@@ -43,4 +46,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "https://github.com/zeroqn/fuse-backend-rs",
   "https://github.com/microsoft/mimalloc",
+  # kiri-image and its workspace companions (libracoder/kiri), pinned by rev in
+  # the workspace manifest: unpublished 0.0.0 crates, see crates/cang/LICENSE.kiri.
+  "https://github.com/libracoder/kiri",
 ]

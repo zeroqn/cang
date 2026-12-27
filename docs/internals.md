@@ -16,8 +16,8 @@ its config builder, which installs the guest's PID 1. Nothing under the name
 `libkrunfw.so.5` (the firmware) is opened by soname, by libkrun itself, and the
 Nix package places it in `$out/lib/cang` with an `$ORIGIN/../lib/cang` rpath on
 the binary. Host tool lookup follows the same wrapper-free pattern: per-tool overrides
-(`CANG_BUILDAH`, `CANG_BTRFS`, `CANG_MKFS_BTRFS`, `CANG_BLKID`,
-`CANG_PASTA`, `CANG_PASST`) win first, then `CANG_HELPER_BINARY_DIR`, then
+(`CANG_BTRFS`, `CANG_MKFS_BTRFS`, `CANG_BLKID`, `CANG_PASTA`, `CANG_PASST`)
+win first, then `CANG_HELPER_BINARY_DIR`, then
 `$out/libexec/cang-helpers`, then `PATH` for source/debug runs. The helper
 prepares a crun-style root export inside that same rootless namespace, and attaches that single prepared
 root plus the writable persistent container-store disk. The prepared root is a
@@ -123,7 +123,7 @@ after `--`.
 
 Phase 4 completion was validated with targeted `cang` and `cang-guest-init`
 unit tests plus a focused local-image libkrun smoke test. The smoke used a local
-`localhost/cang:latest` image and verified Buildah-backed btrfs rootfs
+`localhost/cang:latest` image and verified cang-owned btrfs rootfs
 materialization, persistent disk preparation, launch-config handoff, and a
 successful libkrun guest-init entry. Full public-image publication and broader
 guest-bootstrap hardening are follow-on work.

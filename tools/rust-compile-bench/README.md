@@ -15,7 +15,7 @@ rustc build**, in three arms that separate the two penalties:
   virtio-fs change can touch it.
 
 `guest-local` is RAM-backed on purpose: a plain cang guest attaches no
-containers disk (`/dev/vdb` is absent unless podman has run, and
+containers disk (`/dev/vdb` is absent unless the guest container store exists, and
 `/home/dev/.local/share/containers` is not writable in a plain run), and a tmpfs
 is the strictest form of "the same VM without the FUSE share". It is an upper
 bound on guest IO performance, not a disk-equivalent number; a real disk would sit

@@ -24,14 +24,14 @@
 //!
 //! # Why the copy, and its removal, run inside the storage namespace
 //!
-//! The image's rootfs belongs to the Buildah storage's own uids. Measured on this
+//! The image's rootfs belongs to the keep-id namespace's own uids. Measured on this
 //! host (one image generation, 22 top-level entries, 17 MB):
 //!
 //! - The copy *can* run from the host process: the cached rootfs is world-readable
 //!   and `cp -a --reflink=auto` completes with no error at all. It then silently
 //!   drops every uid/gid, because a non-root `cp` may not `chown` - every staged
 //!   entry comes out as the invoking user.
-//! - Inside `buildah unshare` the same copy keeps the tree exactly: the staged
+//! - Inside cang's keep-id namespace the same copy keeps the tree exactly: the staged
 //!   `/bin` is still owned by the storage's uid, and `mkfs.btrfs --rootdir` records
 //!   it (`mode 100640 uid 5 gid 6` in the image for a source file staged as
 //!   `5:6 640`, read back with `btrfs inspect-internal dump-tree`).
@@ -178,7 +178,7 @@ impl Eq for ImageLock {}
 /// rename, state) can be tested without running `cp` or `mkfs.btrfs`.
 ///
 /// The crate decides *what* an image is and *when* one is built; running `cp`
-/// and `mkfs.btrfs` inside the Buildah storage namespace is the host's, because
+/// and `mkfs.btrfs` inside cang's keep-id namespace is the host's, because
 /// only the caller knows where its own tools come from.
 pub trait RootImageBuilder {
     /// Stage `entries` of `source_rootfs` into `staging` and write a btrfs image

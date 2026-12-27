@@ -358,20 +358,18 @@ nix develop --command tools/chromium-cang-smoke/chromium-smoke.sh \
 
 ## What it does
 
-1. **Builds/loads** `.#container` (the flake build runs the image wrapper
-   contracts incl. `browserContracts`). The OCI archive is loaded into a
-   **hermetic** podman/buildah storage (a fresh `btrfs`-driver store under the
-   output dir, with local `TMPDIR`), so the smoke never depends on the ambient
-   `~/.config/containers/storage.conf`. The `btrfs` driver is required, not
-   `vfs`: cang snapshots the Buildah-mounted rootfs, and a `vfs` graphroot is
-   plain directories that `btrfs subvolume snapshot` rejects.
+1. **Builds/imports** `.#container` (the flake build runs the image wrapper
+   contracts incl. `browserContracts`). The OCI archive is imported into cang's
+   shared content-addressed image store under `--out-dir` with
+   `cang images import`, so the smoke never depends on foreign container
+   storage.
 2. **Resolves** cang (`.#cang`) and the guest-init override
    (`.#cang-musl` → `bin/cang-guest-init`) as packaged artifacts.
 3. **Isolates** config+state: `XDG_CONFIG_HOME=<out>/config`,
    `XDG_STATE_HOME=<out>/state`; a private `cang.toml` sets
    `[state].location` and `[task-rootfs].backend = "btrfs-snapshot"`. The
-   smoke **fails fast** if the graphroot or state home is not on btrfs, because
-   the only implemented task-rootfs backend snapshots the Buildah graphroot.
+   smoke **fails fast** if the state home is not on btrfs, because the only
+   implemented task-rootfs backend keeps its btrfs cache there.
 4. **Stages** `/workspace` = `<out>/workspace` containing only
    `smoke/run-guest.sh` and a **fresh** `evidence/` dir (previous evidence is
    deleted unless `--keep-evidence`). Never reuses stale artifacts.
@@ -568,10 +566,10 @@ not need the amdgpu-backed `/dev/dri/renderD*` prerequisite.
 - A `/dev/dri/renderD*` node accessible to the user, backed by an amdgpu host
   GPU exposed through DRM native context: the render-server wrapper pins mesa's
   `radeon_icd`, and cang runs `virgl_render_server` with venus.
-- `podman`, `buildah`, `script` (util-linux), `nix` on PATH (the `nix develop`
-  shell provides them; the README live-run section lists the same set).
-- **btrfs output filesystem**: both the hermetic container graphroot and the
-  cang state home live under `--out-dir`, and `btrfs-snapshot` is the only
+- `script` (util-linux), `nix`, and `cang` (or `--cang`) on PATH (the
+  `nix develop` shell provides them).
+- **btrfs output filesystem**: the cang state home lives under `--out-dir`, and
+  `btrfs-snapshot` is the only
   implemented task-rootfs backend. On non-btrfs the smoke exits 2 up front.
 - `--waypipe` additionally needs **weston** and **waypipe**
   (`nix build nixpkgs#weston .#waypipe-bin`; the image ships that same waypipe as
@@ -579,13 +577,11 @@ not need the amdgpu-backed `/dev/dri/renderD*` prerequisite.
   hard failure with the build command in the message, never a silent skip.
 - **Disk space**: the cang image (with the in-image Chromium) decompresses to
   ~7.7 GiB. The smoke keeps a 12 GiB free-space preflight on the output
-  filesystem and fails fast with a clear message rather than mid-load ENOSPC.
-  Each run loads the image into a fresh hermetic store under `--out-dir`, and a
-  finished run cannot be removed with a plain `rm -rf` (rootless podman owns the
-  layer subvolumes through its subuid mapping, so the delete fails with
-  `Permission denied` on files such as `.../home/dev/.terminfo/*`). Clean it
-  inside that mapping instead: `podman unshare chmod -R u+w <out-dir> &&
-  podman unshare rm -rf <out-dir>`.
+  filesystem and fails fast with a clear message rather than mid-import ENOSPC.
+  Each run imports the image into cang's shared store under `--out-dir`, and a
+  finished run's state root cannot be removed with a plain `rm -rf` when it
+  holds subuid-owned btrfs subvolumes. Clean it inside the keep-id namespace
+  instead: `cang unshare -- rm -rf <out-dir>`.
 
 ## Triage
 

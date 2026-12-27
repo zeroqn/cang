@@ -53,6 +53,6 @@ publishes.
 
 ## Prerequisites
 
-`/dev/kvm`, `podman`, `nix`, and `python3` (the stub services are python). Each
+`/dev/kvm`, `nix`, a cang binary (or `--cang`), and `python3` (the stub services are python). Each
 missing prerequisite is a hard failure naming what is missing - the smoke never
 skips an arm silently.

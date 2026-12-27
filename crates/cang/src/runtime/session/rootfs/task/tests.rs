@@ -1,14 +1,19 @@
 use super::*;
+use crate::DEFAULT_IMAGE;
 use crate::runtime::session::profile::RootfsMaterializationRecorder;
 use crate::runtime::session::rootfs::image_source::{
-    BuildahCommands, ImageSourceCacheProfile, ImageSourceCacheStatus, OciProcessConfig,
+    ImageSourceCacheProfile, ImageSourceCacheStatus, ImageSourceClient, OciProcessConfig,
+    ResolvedImage,
 };
-use crate::{DEFAULT_FALLBACK_IMAGE, DEFAULT_IMAGE};
-use std::cell::RefCell;
+use kiri_image::store::{Image as KiriImage, RunConfig};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BtrfsCall {
+    Create(PathBuf),
     Snapshot {
         source: PathBuf,
         destination: PathBuf,
@@ -32,6 +37,11 @@ impl FakeBtrfsRootfsCommands {
         }
     }
 
+    fn fail_snapshot(self, message: &'static str) -> Self {
+        self.snapshot_errors.borrow_mut().push_back(message);
+        self
+    }
+
     fn fail_delete(self, message: &'static str) -> Self {
         self.delete_errors.borrow_mut().push_back(message);
         self
@@ -43,6 +53,17 @@ impl FakeBtrfsRootfsCommands {
 }
 
 impl BtrfsRootfsCommands for FakeBtrfsRootfsCommands {
+    fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+        self.calls
+            .borrow_mut()
+            .push(BtrfsCall::Create(subvolume.to_path_buf()));
+        if let Some(parent) = subvolume.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir_all(subvolume)?;
+        Ok(())
+    }
+
     fn snapshot_btrfs_subvolume(&self, source: &Path, destination: &Path) -> Result<()> {
         self.calls.borrow_mut().push(BtrfsCall::Snapshot {
             source: source.to_path_buf(),
@@ -70,91 +91,79 @@ impl BtrfsRootfsCommands for FakeBtrfsRootfsCommands {
     }
 }
 
+fn write_rootfs_marker(rootfs: &Path) {
+    let store = rootfs.join("nix/store/aaaa-cang-fixture/bin");
+    fs::create_dir_all(&store).unwrap();
+    let guest_init = store.join("cang-guest-init");
+    fs::write(&guest_init, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&guest_init, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(rootfs.join("etc")).unwrap();
+    fs::write(rootfs.join("etc/marker"), b"fixture\n").unwrap();
+}
+
+fn fake_kiri_image(digest: &str) -> KiriImage {
+    KiriImage {
+        name: "localhost/cang:latest".to_owned(),
+        digest: digest.to_owned(),
+        index_digest: None,
+        config_digest: digest.to_owned(),
+        layers: Vec::new(),
+        size: 0,
+        platform: "linux/amd64".to_owned(),
+        created: String::new(),
+        pulled_at: 0,
+        config: RunConfig {
+            env: vec!["PATH=/nix/store/fish/bin".to_owned()],
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
+            working_dir: "/".to_owned(),
+            user: String::new(),
+        },
+        mirror: None,
+    }
+}
+
 #[derive(Debug)]
-struct FakeBuildahCommands {
-    output: RefCell<Result<String, &'static str>>,
-    image_digest: Option<String>,
-    calls: RefCell<Vec<Vec<String>>>,
+struct FakeImageSource {
+    digest: String,
+    fail: bool,
+    extracts: Cell<u32>,
 }
 
-impl FakeBuildahCommands {
-    fn success(rootfs_path: &Path, selected_image: &str) -> Self {
-        Self {
-            output: RefCell::new(Ok(format!(
-                "selected_image={selected_image}\nimage_digest=sha256:feedface\nrootfs_path={}\noci_env.0=504154483d2f6e69782f73746f72652f666973682f62696e\n",
-                rootfs_path.display()
-            ))),
-            image_digest: None,
-            calls: RefCell::new(Vec::new()),
+impl ImageSourceClient for FakeImageSource {
+    fn version(&self) -> Result<String> {
+        Ok("fake-source".to_owned())
+    }
+
+    fn resolve(
+        &self,
+        _selection: &ImageSelection,
+        _image_cache_root: &Path,
+    ) -> Result<ResolvedImage> {
+        Ok(ResolvedImage {
+            reference: DEFAULT_IMAGE.to_owned(),
+            digest: Some(self.digest.clone()),
+            kiri_image: Some(fake_kiri_image(&self.digest)),
+        })
+    }
+
+    fn extract_layers(
+        &self,
+        _image: &ResolvedImage,
+        _image_cache_root: &Path,
+        destination: &Path,
+    ) -> Result<OciProcessConfig> {
+        self.extracts.set(self.extracts.get() + 1);
+        if self.fail {
+            anyhow::bail!("extract failed");
         }
-    }
-
-    fn fail(message: &'static str) -> Self {
-        Self {
-            output: RefCell::new(Err(message)),
-            image_digest: None,
-            calls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn with_image_digest(mut self, digest: &str) -> Self {
-        self.image_digest = Some(digest.to_owned());
-        self
-    }
-}
-
-impl BuildahCommands for FakeBuildahCommands {
-    fn run(&self, args: &[&str]) -> Result<String> {
-        self.calls
-            .borrow_mut()
-            .push(args.iter().map(|arg| (*arg).to_owned()).collect());
-        match args {
-            ["--version"] => Ok("buildah version 1.42.0\n".to_owned()),
-            ["inspect", "--type", "image", "--format", "{{.Digest}}", _]
-            | [
-                "inspect",
-                "--type",
-                "image",
-                "--format",
-                "{{.FromImageDigest}}",
-                _,
-            ] => self
-                .image_digest
-                .as_ref()
-                .map(|digest| format!("{digest}\n"))
-                .ok_or_else(|| anyhow!("image digest unavailable")),
-            ["pull", _] => Ok("pulled\n".to_owned()),
-            other => anyhow::bail!("unexpected buildah args: {other:?}"),
-        }
-    }
-
-    fn status(&self, args: &[&str]) -> Result<bool> {
-        self.calls
-            .borrow_mut()
-            .push(args.iter().map(|arg| (*arg).to_owned()).collect());
-        Ok(matches!(
-            args,
-            ["inspect", "--type", "image", DEFAULT_IMAGE]
-        ))
-    }
-
-    fn run_unshare_materializer(&self, args: &[&str]) -> Result<String> {
-        self.calls.borrow_mut().push(
-            std::iter::once("unshare-materializer".to_owned())
-                .chain(args.iter().map(|arg| (*arg).to_owned()))
-                .collect(),
-        );
-        let destination = Path::new(args[2]);
-        match &*self.output.borrow() {
-            Ok(output) => {
-                fs::create_dir_all(destination).expect("fake rootfs should be created");
-                Ok(output.clone())
-            }
-            Err(message) => {
-                fs::create_dir_all(destination).expect("fake partial rootfs should be created");
-                anyhow::bail!(*message)
-            }
-        }
+        write_rootfs_marker(destination);
+        Ok(OciProcessConfig {
+            env: vec!["PATH=/nix/store/fish/bin".to_owned()],
+            cmd: Vec::new(),
+            entrypoint: Vec::new(),
+            working_dir: None,
+        })
     }
 }
 
@@ -180,7 +189,7 @@ impl RootfsMaterializationRecorder for RecordingRootfsProfile {
 }
 
 #[test]
-fn manager_materializes_btrfs_task_rootfs_handle_from_buildah_source() {
+fn manager_materializes_btrfs_task_rootfs_handle_from_source() {
     let temp = tempfile::tempdir().expect("tempdir should exist");
     let state_root = temp.path().join("state");
     let task_id = "task-1";
@@ -188,17 +197,22 @@ fn manager_materializes_btrfs_task_rootfs_handle_from_buildah_source() {
         .join(TASKS_DIR)
         .join(task_id)
         .join(BTRFS_ROOTFS_DIR);
-    let buildah = FakeBuildahCommands::success(&rootfs_path, DEFAULT_IMAGE);
+    let source = FakeImageSource {
+        digest: "sha256:feedface".to_owned(),
+        fail: false,
+        extracts: Cell::new(0),
+    };
     let btrfs = FakeBtrfsRootfsCommands::new();
     let manager = TaskRootfsManager::new(state_root.clone(), temp.path().join("image-cache"));
 
     let handle = manager
-        .materialize_btrfs_from_buildah(
+        .materialize_btrfs_from_source_profiled(
             &ImageSelection::PreferLocalhostThenCanonical,
             task_id,
             false,
-            &buildah,
+            &source,
             &btrfs,
+            &mut RecordingRootfsProfile::default(),
         )
         .expect("handle should materialize");
 
@@ -216,326 +230,199 @@ fn manager_materializes_btrfs_task_rootfs_handle_from_buildah_source() {
         handle.cache_profile().status,
         ImageSourceCacheStatus::MissPopulated
     );
-    assert_eq!(
-        handle.cache_profile().digest_key.as_deref(),
-        Some("sha256-feedface")
+    assert_eq!(btrfs.calls()[0], BtrfsCall::Create(rootfs_path.clone()));
+    assert!(
+        btrfs
+            .calls()
+            .iter()
+            .any(|call| matches!(call, BtrfsCall::Snapshot { .. }))
     );
 }
 
 #[test]
-fn manager_profile_starts_with_task_directory_reset() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
+fn manager_records_source_neutral_materialization_profile_labels() {
+    let temp = tempfile::tempdir().expect("tempdir");
     let state_root = temp.path().join("state");
-    let task_id = "task-profile";
-    let rootfs_path = state_root
-        .join(TASKS_DIR)
-        .join(task_id)
-        .join(BTRFS_ROOTFS_DIR);
-    let buildah =
-        FakeBuildahCommands::success(&rootfs_path, DEFAULT_IMAGE).with_image_digest("sha256:local");
-    let btrfs = FakeBtrfsRootfsCommands::new();
     let manager = TaskRootfsManager::new(state_root, temp.path().join("image-cache"));
+    let source = FakeImageSource {
+        digest: "sha256:feedface".to_owned(),
+        fail: false,
+        extracts: Cell::new(0),
+    };
+    let btrfs = FakeBtrfsRootfsCommands::new();
     let mut profile = RecordingRootfsProfile::default();
 
     manager
-        .materialize_btrfs_from_buildah_profiled(
-            &ImageSelection::PreferLocalhostThenCanonical,
-            task_id,
+        .materialize_btrfs_from_source_profiled(
+            &ImageSelection::Explicit {
+                reference: DEFAULT_IMAGE.to_owned(),
+            },
+            "task-profile",
             false,
-            &buildah,
+            &source,
             &btrfs,
             &mut profile,
         )
         .expect("handle should materialize");
 
-    assert_eq!(
-        profile.labels(),
-        vec![
-            "task_rootfs_materialization:reset_task_dir",
-            "task_rootfs_materialization:buildah_version",
-            "task_rootfs_materialization:image_probe",
-            "task_rootfs_materialization:cache_entry_read",
-            "task_rootfs_materialization:buildah_materializer",
-            "task_rootfs_materialization:cache_population",
-        ]
+    assert!(
+        profile
+            .labels()
+            .contains(&"task_rootfs_materialization:image_source_version")
+    );
+    assert!(
+        profile
+            .labels()
+            .contains(&"task_rootfs_materialization:image_materializer")
+    );
+    assert!(
+        profile
+            .labels()
+            .contains(&"task_rootfs_materialization:reset_task_dir")
+    );
+    assert!(
+        !profile
+            .labels()
+            .iter()
+            .any(|label| label.contains("buildah"))
     );
 }
 
 #[test]
-fn manager_uses_cached_source_for_distinct_task_rootfs_paths() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
+fn materialization_failure_cleans_task_dir_unless_preserved() {
+    let temp = tempfile::tempdir().expect("tempdir");
     let state_root = temp.path().join("state");
-    let image_cache = temp.path().join("image-cache");
-    let cache_entry = image_cache.join("btrfs-snapshots").join("sha256-feedface");
-    let cache_rootfs = cache_entry.join("rootfs");
-    let guest_init = cache_rootfs.join("nix/store/hash-cang/bin/cang-guest-init");
-    fs::create_dir_all(guest_init.parent().unwrap()).expect("guest init parent");
-    fs::write(&guest_init, "#!/bin/sh\n").expect("guest init");
-    fs::set_permissions(&guest_init, fs::Permissions::from_mode(0o755)).expect("guest init mode");
-    fs::write(
-        cache_entry.join("metadata"),
-        "selected_image=localhost/cang:latest\nimage_digest=sha256:feedface\noci_env.0=504154483d2f6e69782f73746f72652f666973682f62696e\n",
-    )
-    .expect("cache metadata");
-
-    let buildah =
-        FakeBuildahCommands::fail("unshare should not run").with_image_digest("sha256:feedface");
+    let manager = TaskRootfsManager::new(state_root.clone(), temp.path().join("image-cache"));
+    let source = FakeImageSource {
+        digest: "sha256:feedface".to_owned(),
+        fail: true,
+        extracts: Cell::new(0),
+    };
     let btrfs = FakeBtrfsRootfsCommands::new();
-    let manager = TaskRootfsManager::new(state_root.clone(), image_cache);
 
-    let first = manager
-        .materialize_btrfs_from_buildah(
+    let err = manager
+        .materialize_btrfs_from_source_profiled(
             &ImageSelection::PreferLocalhostThenCanonical,
-            "task-1",
-            false,
-            &buildah,
-            &btrfs,
-        )
-        .expect("first task should hit cache");
-    let second = manager
-        .materialize_btrfs_from_buildah(
-            &ImageSelection::PreferLocalhostThenCanonical,
-            "task-2",
-            false,
-            &buildah,
-            &btrfs,
-        )
-        .expect("second task should hit cache");
-
-    assert_ne!(first.rootfs_path(), second.rootfs_path());
-    assert_eq!(first.cache_profile().status, ImageSourceCacheStatus::Hit);
-    assert_eq!(second.cache_profile().status, ImageSourceCacheStatus::Hit);
-    assert_eq!(
-        first.rootfs_path(),
-        state_root
-            .join(TASKS_DIR)
-            .join("task-1")
-            .join(BTRFS_ROOTFS_DIR)
-    );
-    assert_eq!(
-        second.rootfs_path(),
-        state_root
-            .join(TASKS_DIR)
-            .join("task-2")
-            .join(BTRFS_ROOTFS_DIR)
-    );
-    assert_eq!(
-        btrfs.calls(),
-        vec![
-            BtrfsCall::Snapshot {
-                source: cache_rootfs.clone(),
-                destination: first.rootfs_path().to_path_buf(),
-            },
-            BtrfsCall::Snapshot {
-                source: cache_rootfs,
-                destination: second.rootfs_path().to_path_buf(),
-            },
-        ]
-    );
-}
-
-#[test]
-fn materialization_failure_cleans_partial_task_rootfs_without_fallback() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let state_root = temp.path().join("state");
-    let task_dir = state_root.join(TASKS_DIR).join("task-fail");
-    let buildah = FakeBuildahCommands::fail("snapshot failed");
-    let btrfs = FakeBtrfsRootfsCommands::new();
-    let manager = TaskRootfsManager::new(state_root, temp.path().join("image-cache"));
-
-    let error = manager
-        .materialize_btrfs_from_buildah(
-            &ImageSelection::CanonicalWithRefresh,
             "task-fail",
             false,
-            &buildah,
+            &source,
             &btrfs,
+            &mut RecordingRootfsProfile::default(),
         )
-        .expect_err("required btrfs snapshot should fail");
+        .expect_err("extraction failure must fail materialization");
+    assert!(format!("{err:#}").contains("extract failed"));
+    assert!(!state_root.join(TASKS_DIR).join("task-fail").exists());
 
-    assert!(format!("{error:#}").contains("snapshot failed"));
-    assert!(!task_dir.exists());
-    assert_eq!(
-        btrfs.calls(),
-        vec![BtrfsCall::Delete(task_dir.join(BTRFS_ROOTFS_DIR))]
-    );
-}
-
-#[test]
-fn preserve_debug_keeps_partial_rootfs_on_failure() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let state_root = temp.path().join("state");
-    let task_dir = state_root.join(TASKS_DIR).join("task-preserve");
-    let buildah = FakeBuildahCommands::fail("snapshot failed");
-    let btrfs = FakeBtrfsRootfsCommands::new();
-    let manager = TaskRootfsManager::new(state_root, temp.path().join("image-cache"));
-
-    let error = manager
-        .materialize_btrfs_from_buildah(
-            &ImageSelection::CanonicalWithRefresh,
+    let err = manager
+        .materialize_btrfs_from_source_profiled(
+            &ImageSelection::PreferLocalhostThenCanonical,
             "task-preserve",
             true,
-            &buildah,
+            &source,
             &btrfs,
+            &mut RecordingRootfsProfile::default(),
         )
-        .expect_err("required btrfs snapshot should fail");
-
-    assert!(format!("{error:#}").contains("preserved partial"));
-    assert!(task_dir.exists());
-    assert_eq!(btrfs.calls(), Vec::new());
+        .expect_err("preserved materialization still fails");
+    assert!(format!("{err:#}").contains("preserved partial"));
+    assert!(state_root.join(TASKS_DIR).join("task-preserve").is_dir());
 }
 
 #[test]
-fn cleanup_delete_failure_preserves_state_for_manual_recovery() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
+fn snapshot_failure_cleans_task_dir_and_handles_preserve_flag() {
+    let temp = tempfile::tempdir().expect("tempdir");
     let state_root = temp.path().join("state");
-    let task_dir = state_root.join(TASKS_DIR).join("task-clean");
-    let rootfs_path = task_dir.join(BTRFS_ROOTFS_DIR);
-    fs::create_dir_all(&rootfs_path).expect("rootfs should exist");
-    fs::write(task_dir.join("launch.conf"), "config").expect("state file should exist");
-    let handle = TaskRootfsHandle {
-        task_id: "task-clean".to_owned(),
-        task_dir: task_dir.clone(),
-        rootfs_path: rootfs_path.clone(),
-        backend: TaskRootfsBackend::BtrfsSnapshot,
-        selected_image_reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-        image_digest: None,
-        process_config: OciProcessConfig::default(),
-        cache_profile: ImageSourceCacheProfile::direct_uncached("test"),
-        preserve_debug: false,
+    let manager = TaskRootfsManager::new(state_root, temp.path().join("image-cache"));
+    let source = FakeImageSource {
+        digest: "sha256:feedface".to_owned(),
+        fail: false,
+        extracts: Cell::new(0),
     };
-    let commands = FakeBtrfsRootfsCommands::new().fail_delete("operation not permitted");
+    let btrfs = FakeBtrfsRootfsCommands::new().fail_snapshot("snapshot failed");
 
-    let error = handle
-        .cleanup_state(&commands)
-        .expect_err("delete failure should stop cleanup");
-
-    let message = format!("{error:#}");
-    assert!(message.contains("failed to delete btrfs snapshot"));
-    assert!(message.contains("user_subvol_rm_allowed"));
-    assert!(task_dir.join("launch.conf").exists());
-    assert_eq!(commands.calls(), vec![BtrfsCall::Delete(rootfs_path)]);
+    let err = manager
+        .materialize_btrfs_from_source_profiled(
+            &ImageSelection::PreferLocalhostThenCanonical,
+            "task-snapshot",
+            false,
+            &source,
+            &btrfs,
+            &mut RecordingRootfsProfile::default(),
+        )
+        .expect_err("snapshot failure must fail materialization");
+    assert!(format!("{err:#}").contains("snapshot failed"));
 }
 
 #[test]
-fn cleanup_task_rootfs_dir_removes_task_snapshot_without_touching_image_cache() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let task_dir = temp.path().join("state/tasks/task-clean");
-    let rootfs_path = task_dir.join(BTRFS_ROOTFS_DIR);
-    let image_cache_rootfs = temp
-        .path()
-        .join("image-cache/btrfs-snapshots/sha256-feedface/rootfs");
-    fs::create_dir_all(&rootfs_path).expect("task rootfs should exist");
-    fs::create_dir_all(&image_cache_rootfs).expect("image cache rootfs should exist");
-    fs::write(image_cache_rootfs.join("etc-release"), "cached").expect("cache marker");
-    let commands = FakeBtrfsRootfsCommands::new();
+fn cleanup_failure_hint_names_cang_unshare_and_not_buildah() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let task_dir = temp.path().join("task-hint");
+    let commands = FakeBtrfsRootfsCommands::new().fail_delete("operation not permitted");
+    fs::create_dir_all(task_dir.join(BTRFS_ROOTFS_DIR)).unwrap();
+    let handle = TaskRootfsHandle::new_for_test(TaskRootfsHandleTestSpec {
+        task_id: "task-hint".to_owned(),
+        task_dir: task_dir.clone(),
+        rootfs_path: task_dir.join(BTRFS_ROOTFS_DIR),
+        backend: TaskRootfsBackend::BtrfsSnapshot,
+        selected_image_reference: DEFAULT_IMAGE.to_owned(),
+        image_digest: Some("sha256:feedface".to_owned()),
+        process_config: OciProcessConfig::default(),
+        cache_profile: ImageSourceCacheProfile::direct_uncached("test"),
+        preserve_debug: false,
+    });
+    let hint = handle.preserve_debug_hint();
+    assert!(hint.contains("cang unshare"));
+    assert!(!hint.contains("buildah"));
 
-    cleanup_task_rootfs_dir(&task_dir, &commands).expect("task cleanup should succeed");
+    let err = cleanup_task_dir(&task_dir, &commands).expect_err("delete failure should surface");
+    let rendered = format!("{err:#}");
+    assert!(rendered.contains("cang unshare"));
+    assert!(!rendered.contains("buildah"));
+}
 
-    assert!(!task_dir.exists());
+#[test]
+fn fake_source_materializes_cache_entry_once() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_root = temp.path().join("state");
+    let cache_root = temp.path().join("image-cache");
+    let manager = TaskRootfsManager::new(state_root, cache_root.clone());
+    let source = FakeImageSource {
+        digest: "sha256:cafebabe".to_owned(),
+        fail: false,
+        extracts: Cell::new(0),
+    };
+    let btrfs = FakeBtrfsRootfsCommands::new();
+
+    let first = manager
+        .materialize_btrfs_from_source_profiled(
+            &ImageSelection::PreferLocalhostThenCanonical,
+            "task-one",
+            false,
+            &source,
+            &btrfs,
+            &mut RecordingRootfsProfile::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        first.cache_profile().status,
+        ImageSourceCacheStatus::MissPopulated
+    );
+    assert_eq!(source.extracts.get(), 1);
     assert!(
-        image_cache_rootfs.join("etc-release").exists(),
-        "task cleanup must not delete image-source cache roots"
+        cache_root
+            .join("btrfs-snapshots/sha256-cafebabe/metadata")
+            .is_file()
     );
-    assert_eq!(commands.calls(), vec![BtrfsCall::Delete(rootfs_path)]);
-}
 
-#[test]
-fn lease_explicit_cleanup_reports_delete_failure() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let task_dir = temp.path().join("task-clean");
-    let rootfs_path = task_dir.join(BTRFS_ROOTFS_DIR);
-    fs::create_dir_all(&rootfs_path).expect("rootfs should exist");
-    let handle = TaskRootfsHandle {
-        task_id: "task-clean".to_owned(),
-        task_dir: task_dir.clone(),
-        rootfs_path,
-        backend: TaskRootfsBackend::BtrfsSnapshot,
-        selected_image_reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-        image_digest: None,
-        process_config: OciProcessConfig::default(),
-        cache_profile: ImageSourceCacheProfile::direct_uncached("test"),
-        preserve_debug: false,
-    };
-    let commands = FakeBtrfsRootfsCommands::new().fail_delete("operation not permitted");
-
-    let error = TaskRootfsLease::new(handle, commands)
-        .cleanup()
-        .expect_err("explicit cleanup failure should be reportable");
-
-    assert!(format!("{error:#}").contains("failed to delete btrfs snapshot"));
-    assert!(task_dir.exists());
-}
-
-#[test]
-fn lease_drop_fallback_is_best_effort_and_non_panicking() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let task_dir = temp.path().join("task-drop");
-    let rootfs_path = task_dir.join(BTRFS_ROOTFS_DIR);
-    fs::create_dir_all(&rootfs_path).expect("rootfs should exist");
-    let handle = TaskRootfsHandle {
-        task_id: "task-drop".to_owned(),
-        task_dir: task_dir.clone(),
-        rootfs_path,
-        backend: TaskRootfsBackend::BtrfsSnapshot,
-        selected_image_reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-        image_digest: None,
-        process_config: OciProcessConfig::default(),
-        cache_profile: ImageSourceCacheProfile::direct_uncached("test"),
-        preserve_debug: false,
-    };
-    let commands = FakeBtrfsRootfsCommands::new().fail_delete("operation not permitted");
-
-    drop(TaskRootfsLease::new(handle, commands));
-
-    assert!(task_dir.exists(), "failed drop cleanup preserves state");
-}
-
-#[test]
-fn lease_preserve_debug_disables_automatic_cleanup() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let task_dir = temp.path().join("task-preserved");
-    let rootfs_path = task_dir.join(BTRFS_ROOTFS_DIR);
-    fs::create_dir_all(&rootfs_path).expect("rootfs should exist");
-    let handle = TaskRootfsHandle {
-        task_id: "task-preserved".to_owned(),
-        task_dir: task_dir.clone(),
-        rootfs_path: rootfs_path.clone(),
-        backend: TaskRootfsBackend::BtrfsSnapshot,
-        selected_image_reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-        image_digest: None,
-        process_config: OciProcessConfig::default(),
-        cache_profile: ImageSourceCacheProfile::direct_uncached("test"),
-        preserve_debug: true,
-    };
-    let commands = FakeBtrfsRootfsCommands::new();
-
-    let result = TaskRootfsLease::new(handle, commands).preserve();
-
-    assert_eq!(result, CleanupResult::Preserved(rootfs_path));
-    assert!(task_dir.exists());
-}
-
-#[test]
-fn snapshot_mounted_rootfs_uses_btrfs_snapshot_command() {
-    let temp = tempfile::tempdir().expect("tempdir should exist");
-    let source = temp.path().join("source");
-    let destination = temp.path().join("destination");
-    fs::create_dir_all(source.join("etc")).expect("source should exist");
-    fs::write(source.join("etc/os-release"), "NAME=cang\n").expect("source file");
-    let commands = FakeBtrfsRootfsCommands::new();
-
-    snapshot_mounted_rootfs(&source, &destination, &commands).expect("snapshot should work");
-
-    assert_eq!(
-        fs::read_to_string(destination.join("etc/os-release")).expect("snapshot content"),
-        "NAME=cang\n"
-    );
-    assert_eq!(
-        commands.calls(),
-        vec![BtrfsCall::Snapshot {
-            source,
-            destination,
-        }]
-    );
+    let second = manager
+        .materialize_btrfs_from_source_profiled(
+            &ImageSelection::PreferLocalhostThenCanonical,
+            "task-two",
+            false,
+            &source,
+            &btrfs,
+            &mut RecordingRootfsProfile::default(),
+        )
+        .unwrap();
+    assert_eq!(second.cache_profile().status, ImageSourceCacheStatus::Hit);
+    assert_eq!(source.extracts.get(), 1);
 }

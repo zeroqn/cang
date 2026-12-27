@@ -1,4 +1,4 @@
-//! The keep-id user namespace a maintenance VM runs in.
+//! The keep-id user namespace maintenance commands run in.
 //!
 //! Preparing the root (bind mounts), mounting a disk and starting `libkrun` are all
 //! privileged operations that a rootless caller can only perform inside a user
@@ -8,19 +8,13 @@
 //! subordinate ID ranges mapped too, because the rootfs snapshot the guest boots from
 //! is owned by IDs from those ranges.
 //!
-//! Two things are wrapped: the VM step, and the workspace disk's host-side
-//! operations (`persistent_disks::workspace`, which re-execs
-//! `internal workspace-disk-op`), because the directory a workspace image lives in
-//! has to be owned by the id this namespace maps - otherwise the image is as
-//! deletable as any file in the caller's home. Validation is wrapped for the same
-//! id map: outside the namespace a cang-owned directory reads as a subordinate id.
-//!
-//! The rootfs materialization in front of a VM is *not* wrapped: it is a rootless
-//! Buildah snapshot, which sets up a namespace of its own and cannot run inside
-//! cang's (Buildah would look for *root*'s subordinate ranges and find none).
+//! Rootfs extraction, ownership rewrite, btrfs subvolume creation/snapshot/delete,
+//! root-image staging, the `/nix` lower image build and the workspace disk's
+//! host-side operations all run through this same namespace.
 
-use anyhow::Result;
-use std::process::Command;
+use anyhow::{Result, anyhow};
+use std::ffi::OsStr;
+use std::process::{Command, Output, Stdio};
 
 use crate::runtime::session::supervisor::identity::{KeepIdLauncher, UNSHARE_PROGRAM};
 
@@ -42,12 +36,54 @@ pub(crate) fn wrap(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Run `program args...` inside the keep-id user namespace and return its complete
+/// output. Callers judge the exit status themselves; a missing program is named.
+pub(crate) fn run_program(program: impl AsRef<OsStr>, args: &[String]) -> Result<Output> {
+    let program = program.as_ref();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    wrap(&mut command)?;
+    command.output().map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => anyhow!(
+            "'{}' is not installed or not available on PATH (cang runs it in its keep-id user namespace)",
+            program.to_string_lossy()
+        ),
+        _ => anyhow::Error::new(err).context(format!(
+            "failed to run '{}' inside cang's keep-id user namespace",
+            program.to_string_lossy()
+        )),
+    })
+}
+
+/// Run `program args...` inside the keep-id user namespace and require success.
+pub(crate) fn run_program_checked(program: impl AsRef<OsStr>, args: &[String]) -> Result<()> {
+    let program = program.as_ref();
+    let output = run_program(program, args)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        anyhow::bail!(
+            "{} failed inside cang's keep-id user namespace ({})",
+            program.to_string_lossy(),
+            output.status
+        );
+    }
+    anyhow::bail!(
+        "{} failed inside cang's keep-id user namespace ({}): {stderr}",
+        program.to_string_lossy(),
+        output.status
+    )
+}
+
 /// True when this process runs in a user namespace of its own, which is the case
 /// exactly when its user namespace is not pid 1's.
-///
-/// `/proc/self/uid_map` cannot answer this: the initial namespace of a host maps
-/// `0 0 4294967295`, one line, just as a keep-id namespace maps one line. The
-/// namespace's own inode can, and two paths into one namespace share it.
 fn in_user_namespace() -> bool {
     same_namespace("/proc/self/ns/user", "/proc/1/ns/user") == Some(false)
 }

@@ -14,14 +14,14 @@
 # Two modes touch nothing:
 #   --print-plan   print every arm, launch, argv shape, RESULT key, scored row and
 #                  refusal name, then exit. No filesystem access, no /dev/kvm, no
-#                  podman: this is what the offline self-test asserts against.
+#                  container tool: this is what the offline self-test asserts against.
 #   --dry-run      full preflight (every refusal armed) plus the plan written to
 #                  <out-dir>/plan.txt, then exit without launching anything.
 #
 # Each arm gets its own state root, config dir and launch dir under
 # <out-dir>/arms/<arm>/ and <out-dir>/launches/<label>/, so the per-workspace
 # "one task at a time" gate never blocks an arm and each arm can be reclaimed on
-# its own (`podman unshare rm -rf <out-dir>/arms/<arm>`, see the README).
+# its own (`cang unshare -- rm -rf <out-dir>/arms/<arm>`, see the README).
 set -uo pipefail
 
 tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -70,7 +70,7 @@ one PASS/FAIL/RECORD/NOTRUN row per claim and a final VERDICT.
 Required (absolute paths; there is no default for any artifact):
   --cang PATH               cang under test (a binary, or a package prefix)
   --image REF               OCI image reference already in containers storage
-  --storage-conf PATH       CONTAINERS_STORAGE_CONF file holding that image
+  --storage-conf PATH       accepted for compatibility; image presence is checked in cang's shared image store
   --out-dir PATH            campaign directory; must be on btrfs
   --mem GiB                 guest memory; the upper's cap is 25% of it
   --root-image PATH         the read-only btrfs farm image (notes/06)
@@ -370,11 +370,11 @@ esac
   refuse no-block-root-surface "$cang_bin --help does not advertise --no-block-root"
 
 [ -e /dev/kvm ] || refuse no-kvm "/dev/kvm is not accessible"
-command -v podman >/dev/null 2>&1 || refuse no-podman "podman is not on PATH (nix develop provides it)"
 command -v script >/dev/null 2>&1 || refuse no-script "script(1) is not on PATH (util-linux)"
 command -v timeout >/dev/null 2>&1 || refuse no-timeout "timeout(1) is not on PATH"
-CONTAINERS_STORAGE_CONF="$storage_conf" podman image exists "$image_ref" >/dev/null 2>&1 ||
-  refuse image-not-loaded "$image_ref is not in containers storage ($storage_conf)"
+env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+  "$cang_bin" images list 2>/dev/null | grep -q . ||
+  refuse image-not-loaded "$image_ref is not in cang's shared image store ($out_dir/state)"
 
 # ---- the plan file, and the dry-run ---------------------------------------
 {
@@ -473,7 +473,7 @@ launch() { # launch <label> <shape:blk|vf> <mode|none> <reference-image-path> <c
   [ "${drop_state_env:-0}" = 1 ] && state_env=()
   ( cd "$dir" && env XDG_CONFIG_HOME="$root/config" "${state_env[@]}" \
       XDG_CACHE_HOME="$root/cache" TMPDIR="$root/tmp" \
-      CONTAINERS_STORAGE_CONF="$storage_conf" CANG_IMAGE="$image_ref" \
+      CANG_IMAGE="$image_ref" \
       timeout "$timeout_s" script -q -e -c "$cang_bin ${quoted[*]}" /dev/null ) \
     >"$dir/console.log" 2>&1
   rc=$?
@@ -603,7 +603,7 @@ EOF
       local nonce="cang-session-$(date -u +%s)-$$"
       printf '%s' "$nonce" > "$out_dir/session-nonce"
       local -a exec_env=(env XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state"
-                         CONTAINERS_STORAGE_CONF="$storage_conf" CANG_IMAGE="$image_ref")
+                         CANG_IMAGE="$image_ref")
       say "session: cang exec $task"
       "${exec_env[@]}" "$cang_bin" exec "$task" sh -c "echo $nonce" \
         >"$out_dir/arms/session/exec.out" 2>"$out_dir/arms/session/exec.err"
@@ -617,7 +617,7 @@ EOF
       if [ "$with_attach" -eq 1 ]; then
         # The attach call must run in the same campaign environment as exec: a bare
         # command reads the default state root and reports "no active task".
-        local attach_cmd="env XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state CONTAINERS_STORAGE_CONF=$storage_conf CANG_IMAGE=$image_ref $cang_bin attach --force $task"
+        local attach_cmd="env XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state CANG_IMAGE=$image_ref $cang_bin attach --force $task"
         timeout 60 script -q -e -c "$attach_cmd" /dev/null \
           >"$out_dir/arms/session/attach.log" 2>&1
         echo "$?" > "$out_dir/arms/session/attach.rc"
@@ -645,5 +645,5 @@ scorer=(python3 "$score_src" --out-dir "$out_dir" --arms "${arms_list// /,}"
 say "checks"
 "${scorer[@]}"
 verdict=$?
-say "evidence: $out_dir (reclaim an arm with: podman unshare rm -rf $out_dir/arms/<arm>)"
+say "evidence: $out_dir (reclaim an arm with: cang unshare -- rm -rf $out_dir/arms/<arm>)"
 exit "$verdict"

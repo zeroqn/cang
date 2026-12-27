@@ -547,7 +547,7 @@ names the candidates; the rootless Podman graphroot is one, and a directory besi
 it works. The smoke needs roughly 10-15 GiB there, and it keeps a container store
 of its own under the out-dir: `du -sh` over-reports its size on btrfs (shared
 extents), while `df` shows what was actually released, and the directory only
-goes away with `podman unshare rm -rf` because its layer subvolumes are read-only.
+goes away with `cang unshare -- rm -rf` because its layer subvolumes are read-only.
 When a binary cannot be resolved at all, the smoke's
 `logs/resolve-<attr>.log` holds nix's own output for that build.
 

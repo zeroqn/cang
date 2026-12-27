@@ -8,9 +8,9 @@
 //! - where the farm's source comes from - the digest-keyed image cache entry this
 //!   launch's `/nix` overlay already materialised, so there is no second
 //!   materialisation;
-//! - what the image is built *by* - `cp`, `mkfs.btrfs` and `rm` inside the Buildah
-//!   storage namespace, because the farm's materialised rootfs belongs to that
-//!   storage's own uids;
+//! - what the image is built *by* - `cp`, `mkfs.btrfs` and `rm` inside cang's
+//!   keep-id user namespace, because the farm's materialised rootfs belongs to
+//!   the namespace's own uids;
 //! - and the disk id the launcher looks the attachment up by.
 //!
 //! The refusal's shape lives in the crate too, so a launch that wanted a block
@@ -26,14 +26,14 @@ use cang_rootfs::mode::RootMode;
 
 use crate::runtime::host_tools::{RuntimeTool, runtime_tool_program};
 use crate::runtime::launch::components::persistent_disks::nix_lower::{
-    mkfs_args, run_in_storage_namespace,
+    mkfs_args, run_in_keep_id_namespace,
 };
 use crate::runtime::launch::config::{DiskAttachment, HostNixOverlay, ROOT_IMAGE_DISK_ID};
 
 /// `cp` is coreutils, not one of cang's packaged helpers: it is resolved from
-/// `PATH` and only ever runs inside `buildah unshare`.
+/// `PATH` and only ever runs inside cang's keep-id user namespace.
 const COPY_PROGRAM: &str = "cp";
-/// `rm` is coreutils too, and runs in the storage namespace for the same reason
+/// `rm` is coreutils too, and runs in the keep-id namespace for the same reason
 /// the copy does: the staged tree is owned by the image's own uids.
 const REMOVE_PROGRAM: &str = "rm";
 
@@ -130,13 +130,12 @@ impl RootImageBuilder for HostRootImageBuilder {
         tmp_image: &Path,
         label: &str,
     ) -> Result<()> {
-        let buildah = runtime_tool_program(RuntimeTool::Buildah);
         // The caller clears a leftover tree (through `remove_staging`, in the
         // namespace); this only has to make sure the directory exists.
         std::fs::create_dir_all(staging)
             .with_context(|| format!("failed to create '{}'", staging.display()))?;
         let copy = image::staging_copy_args(source_rootfs, entries, staging);
-        run_in_storage_namespace(&buildah, OsStr::new(COPY_PROGRAM), &copy).with_context(|| {
+        run_in_keep_id_namespace(OsStr::new(COPY_PROGRAM), &copy).with_context(|| {
             format!(
                 "failed to stage the farm '{}' into '{}'",
                 source_rootfs.display(),
@@ -144,10 +143,14 @@ impl RootImageBuilder for HostRootImageBuilder {
             )
         })?;
         let args = mkfs_args(staging, tmp_image, label);
-        run_in_storage_namespace(
-            &buildah,
-            runtime_tool_program(RuntimeTool::MkfsBtrfs),
-            &args,
+        run_in_keep_id_namespace(runtime_tool_program(RuntimeTool::MkfsBtrfs), &args).with_context(
+            || {
+                format!(
+                    "mkfs.btrfs failed while building the guest root image '{}' from '{}'",
+                    tmp_image.display(),
+                    staging.display()
+                )
+            },
         )
     }
 
@@ -156,12 +159,8 @@ impl RootImageBuilder for HostRootImageBuilder {
             return Ok(());
         }
         let args = vec!["-rf".to_owned(), staging.display().to_string()];
-        let removed = run_in_storage_namespace(
-            runtime_tool_program(RuntimeTool::Buildah),
-            OsStr::new(REMOVE_PROGRAM),
-            &args,
-        )
-        .with_context(|| format!("failed to remove the staging tree '{}'", staging.display()));
+        let removed = run_in_keep_id_namespace(OsStr::new(REMOVE_PROGRAM), &args)
+            .with_context(|| format!("failed to remove the staging tree '{}'", staging.display()));
         // Cleaning up after a build is never the reason a launch fails, so the
         // crate discards this result; reporting it is the builder's, because the
         // builder is the side that knows why its own removal did not run.

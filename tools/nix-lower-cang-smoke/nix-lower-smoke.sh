@@ -50,7 +50,7 @@ Options:
   --no-host-arm         skip the no-workspace-disk boot (the block arm alone)
   -h, --help            show this help
 
-Prerequisites: /dev/kvm, podman/buildah, script (util-linux), nix, and a btrfs
+Prerequisites: /dev/kvm, script (util-linux), nix, and a btrfs
 --out-dir. Each missing prerequisite is a hard failure naming the build command,
 never a silent skip.
 USAGE
@@ -105,42 +105,28 @@ fi
 
 # ---- preflight -------------------------------------------------------------
 [ -e /dev/kvm ] || die "/dev/kvm is not accessible"
-command -v podman >/dev/null 2>&1 || die "podman is not on PATH (nix develop provides it)"
 command -v script >/dev/null 2>&1 || die "script(1) is not on PATH (util-linux)"
 
 mkdir -p "$out_dir/logs" "$out_dir/config/cang"
 if [ -n "$container_ref" ] && [ -f "$container_ref" ]; then
-  : "${CONTAINERS_STORAGE_CONF:=}"
-  if [ -z "$CONTAINERS_STORAGE_CONF" ]; then
-    container_storage_dir="$out_dir/container-storage"
-    # A failed run leaves its btrfs graphroot behind, and the next run at this
-    # key cannot create the same layer subvolume ("file exists"), so clear it
-    # before reuse. Nothing in it is from a passing run.
-    podman unshare rm -rf "$container_storage_dir" 2>/dev/null || true
-    mkdir -p "$container_storage_dir/graph" "$container_storage_dir/run" "$container_storage_dir/tmp"
-    cat > "$container_storage_dir/storage.conf" <<EOF
-[storage]
-driver = "btrfs"
-graphroot = "$container_storage_dir/graph"
-runroot = "$container_storage_dir/run"
-EOF
-    export CONTAINERS_STORAGE_CONF="$container_storage_dir/storage.conf"
-    export TMPDIR="$container_storage_dir/tmp"
-  fi
-  say "loading image archive $container_ref"
-  podman load -i "$container_ref" >"$out_dir/logs/podman-load.log" 2>&1 || {
-    cat "$out_dir/logs/podman-load.log" >&2
-    die "podman load failed (log: $out_dir/logs/podman-load.log)"
+  say "importing image archive $container_ref"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images import "$container_ref" --name localhost/cang:latest \
+    >"$out_dir/logs/images-import.log" 2>&1 || {
+    cat "$out_dir/logs/images-import.log" >&2
+    die "cang images import failed (log: $out_dir/logs/images-import.log)"
   }
   container_ref="localhost/cang:latest"
 elif [ -n "$container_ref" ]; then
-  podman image exists "$container_ref" ||
-    die "image $container_ref is not in the current containers storage"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list | awk 'NR==1 || index($0, "'"$container_ref"'")' | grep -q . ||
+    die "image $container_ref is not in cang's shared image store"
 else
   container_ref="localhost/cang:latest"
-  podman image exists "$container_ref" ||
-    die "no --container given and $container_ref is not loaded;
-       load it first: podman load -i \$(nix build $repo_root#container --no-link --print-out-paths)"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list | grep -q . ||
+    die "no --container given and $container_ref is not imported;
+       import it first: cang images import \$(nix build $repo_root#container --no-link --print-out-paths) --name localhost/cang:latest"
 fi
 
 fs_type="$(stat -f -c %T "$out_dir" 2>/dev/null || echo unknown)"
@@ -343,8 +329,9 @@ if [ "$fail" -eq 0 ]; then
   # re-creatable. A release driver runs this smoke and the registry smoke back to
   # back on one btrfs filesystem, and the registry smoke's free-space gate is the
   # one that would otherwise read this run's leftovers.
-  podman unshare rm -rf "$out_dir/container-storage" "$out_dir/state" \
+  "$cang_bin" unshare -- rm -rf "$out_dir/state" \
     "$out_dir/workspaces" "$out_dir/block" "$out_dir/host" 2>/dev/null || true
+  echo "  reclaim: cang unshare -- rm -rf $out_dir"
   exit 0
 fi
 echo "VERDICT: FAIL"

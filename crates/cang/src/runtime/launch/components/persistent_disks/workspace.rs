@@ -151,7 +151,7 @@ enum OwnerVerdict {
     /// directory they made), which cang will not take over.
     CallerOwned,
     /// Another id in this machine's subordinate range: the user's, but not the one
-    /// cang writes as. Recoverable with `podman unshare chown -R 1:1`.
+    /// cang writes as. Recoverable with `cang unshare -- chown -R 1:1`.
     Subordinate,
     /// An id this machine's mapping cannot see at all, or the overflow id that is
     /// what such an owner *reads* as: either way only a privileged chown reaches it.
@@ -224,7 +224,7 @@ fn mapped_subid_start(map: &str) -> Option<u32> {
 }
 
 /// Refuse a directory whose owner cang cannot write as, with the remedy that
-/// actually applies to it (ticket `06`: `podman unshare` for a subordinate id, a
+/// actually applies to it (re-entry with `cang unshare` for a subordinate id, a
 /// privileged chown for an id this machine cannot see).
 fn refuse_foreign_unit(unit: &Path) -> Result<()> {
     let metadata = match std::fs::symlink_metadata(unit) {
@@ -267,7 +267,7 @@ fn owner_refusal(
         OwnerVerdict::Ours | OwnerVerdict::CallerOwned | OwnerVerdict::NoNamespace => None,
         OwnerVerdict::Subordinate => Some(anyhow!(
             "workspace disk directory '{}' is owned by uid {}, a subordinate id of yours but not \
-             the one cang writes as; hand it over with `podman unshare chown -R 1:1 {}` and \
+             the one cang writes as; hand it over with `cang unshare -- chown -R 1:1 {}` and \
              launch again, or name a directory that does not exist yet and cang will create it",
             unit.display(),
             owner,
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(classify_owner(4242, INITIAL_MAP), OwnerVerdict::NoNamespace);
         // The invoking user's own tree: never taken over.
         assert_eq!(classify_owner(1000, KEEP_ID_MAP), OwnerVerdict::CallerOwned);
-        // Another subordinate id: recoverable with `podman unshare`.
+        // Another subordinate id: recoverable with `cang unshare`.
         assert_eq!(classify_owner(1500, KEEP_ID_MAP), OwnerVerdict::Subordinate);
         // The overflow reading, and an id no range covers.
         assert_eq!(classify_owner(65534, KEEP_ID_MAP), OwnerVerdict::Unmapped);
@@ -521,9 +521,12 @@ mod tests {
         let subordinate = owner_refusal(unit, OwnerVerdict::Subordinate, 1500, KEEP_ID_MAP)
             .expect("a subordinate owner is refused");
         let message = format!("{subordinate:#}");
-        assert!(message.contains("podman unshare chown -R 1:1"), "{message}");
+        assert!(
+            message.contains("cang unshare -- chown -R 1:1"),
+            "{message}"
+        );
         assert!(message.contains("1500"), "{message}");
-        // An id this machine cannot see: `podman unshare` cannot reach it either, so
+        // An id this machine cannot see: `cang unshare` cannot reach it either, so
         // the privileged chown is the only remedy printed.
         let unmapped = owner_refusal(unit, OwnerVerdict::Unmapped, 65534, KEEP_ID_MAP)
             .expect("an unmapped owner is refused");

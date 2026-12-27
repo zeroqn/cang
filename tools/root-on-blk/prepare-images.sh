@@ -10,13 +10,15 @@
 #                                    magic-context seeds (they are not measured
 #                                    here and would cost gigabytes over FUSE)
 #
-# mkfs.btrfs runs inside the Buildah storage user namespace for the same reason
-# cang's own /nix lower does (`buildah unshare`): the source tree is owned by the
+# mkfs.btrfs runs inside cang's keep-id user namespace (`cang unshare --`), the
+# same namespace cang's own /nix lower uses: the source tree is owned by the
 # container subuid and only appears writable/readable as root in that namespace.
 set -euo pipefail
 
 camp="${1:?usage: prepare-images.sh <campaign-dir> <image-rootfs>}"
 rootfs="${2:?usage: prepare-images.sh <campaign-dir> <image-rootfs>}"
+cang_bin="${CANG_BIN:-cang}"
+command -v "$cang_bin" >/dev/null 2>&1 || { echo "prepare-images.sh: cang binary not found; pass CANG_BIN" >&2; exit 1; }
 tree_bytes="${TREE_BYTES:-256M}"
 ws_bytes="${WS_BYTES:-8G}"
 
@@ -44,8 +46,9 @@ du -sh "$farm" 2>/dev/null | cat
 truncate -s "$tree_bytes" "$camp/tree.raw"
 truncate -s "$ws_bytes" "$camp/ws.raw"
 
-buildah unshare mkfs.btrfs -q -L CANG_PROTO_TREE --rootdir="$farm" "$camp/tree.raw"
-buildah unshare mkfs.btrfs -q -L CANG_WORKSPACE --rootdir="$wsfarm" "$camp/ws.raw"
+"$cang_bin" unshare -- mkfs.btrfs -q -L CANG_PROTO_TREE --rootdir="$farm" "$camp/tree.raw"
+"$cang_bin" unshare -- mkfs.btrfs -q -L CANG_WORKSPACE --rootdir="$wsfarm" "$camp/ws.raw"
 
+echo "reclaim with: cang unshare -- rm -rf $camp"
 echo "images:"
 ls -l "$camp/tree.raw" "$camp/ws.raw"

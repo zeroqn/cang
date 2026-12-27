@@ -23,7 +23,7 @@ reimplemented. Arm 2 is new here, because nothing under `tools/` covered VA-API.
 
 ```bash
 # cang's only implemented task-rootfs backend is btrfs-snapshot, so the output
-# (hermetic podman graphroot + cang state) has to be on a btrfs filesystem
+# filesystem holding cang's state has to be on btrfs
 # (/home/dev/disp/disk on this host; no loop image needed):
 nix develop --command tools/virglrenderer-cang-smoke/virglrenderer-smoke.sh \
   --out-dir /home/dev/disp/disk/virglrenderer-smoke
@@ -57,12 +57,11 @@ VA-API side (one VM boot instead of two, and no compositor).
    cang built against a different virglrenderer fails before anything boots.
    For a raw-ELF `.#cang` it sources `.#cang-render-server-env` (the same rule
    the Chromium smoke uses; `.#cang-prebuilt`'s wrapper sets those itself).
-2. **One hermetic store**: a fresh btrfs-driver podman storage under `--out-dir`
-   (the ambient `~/.config/containers/storage.conf` is never read), the image
-   loaded once and shared by both arms, and an isolated
-   `<out-dir>/config/cang/cang.toml` pinning `[state].location` and
-   `backend = "btrfs-snapshot"`.
-3. **Arm 1** runs the Chromium smoke with `--waypipe` and the already-loaded
+2. **One shared image store**: cang's content-addressed store under `--out-dir`,
+   the image imported once with `cang images import` and shared by both arms,
+   and an isolated `<out-dir>/config/cang/cang.toml` pinning `[state].location`
+   and `backend = "btrfs-snapshot"`.
+3. **Arm 1** runs the Chromium smoke with `--waypipe` and the already-imported
    image reference; its exit status is arm 1's result and its own evidence and
    verdict are kept under `<out-dir>/chromium/`. It screenshots the compositor
    `--present-wait` seconds after weston starts (90 by default, then a second
@@ -177,10 +176,9 @@ happen to succeed.
 ## Prerequisites
 
 - `/dev/kvm` and a `/dev/dri/renderD*` node accessible to the user.
-- `podman`, `buildah`, `script` (util-linux) and `nix` on PATH (the dev shell
-  provides them).
+- `script` (util-linux), `nix`, and `cang` (or `--cang`) on PATH.
 - **A btrfs `--out-dir`.** `btrfs-snapshot` is the only implemented task-rootfs
-  backend and it snapshots the Buildah graphroot; `fuse-overlay` is not
+  backend and keeps its cache under the cang state home; `fuse-overlay` is not
   implemented. On a non-btrfs output the smoke exits 2 up front. On this host
   `/home/dev/disp/disk` is btrfs and already mounted, so it is the `--out-dir`
   parent.
@@ -194,9 +192,9 @@ happen to succeed.
   host's tens of thousands), so a host store path does not exist in the guest at
   all. If the run reports `failed to run command '<host path>'`, the image is
   older than this smoke's assumption - rebuild it.
-- A finished run cannot be removed with a plain `rm -rf` (rootless podman owns
-  the layer subvolumes through its subuid mapping): clean it inside that mapping
-  with `podman unshare chmod -R u+w <out-dir> && podman unshare rm -rf <out-dir>`.
+- A finished run's state root cannot be removed with a plain `rm -rf` when it
+  holds subuid-owned btrfs subvolumes: clean it inside the keep-id namespace
+  with `cang unshare -- rm -rf <out-dir>`.
 
 ## Triage
 
@@ -235,12 +233,12 @@ happen to succeed.
     cang-vaapi.console        arm 2's VM console
     vaapi-attribution.txt     sampled libvirglrenderer mappings (pid, comm, path)
     chromium-smoke.log        arm 1's full output
-    podman-load.log
+    images-import.log
   vaapi/workspace/            arm 2's guest /workspace
     smoke/                    the guest script + its staged inputs
     evidence/                 every scored file (see the checks table)
   chromium/                   arm 1's own smoke tree (logs + workspace/evidence)
-  container-storage/          the hermetic podman store
+  state/                      cang state, including the shared image store
   config/, state/             isolated cang config and state
 ```
 

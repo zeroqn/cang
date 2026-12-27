@@ -55,7 +55,8 @@ work="$(mktemp -d)"
 mkdir -p "$work/bin"
 cat > "$work/bin/cang" <<'FAKE'
 #!/usr/bin/env bash
-# A cang that only answers --help: the arms themselves are never launched here.
+# A cang that only answers --help and images list: the arms themselves are never
+# launched here.
 if [ "${1:-}" = "--help" ]; then
   echo "Usage: cang [OPTIONS]"
   echo "  --mem <GiB>  Set microvm memory in GiB"
@@ -64,23 +65,24 @@ if [ "${1:-}" = "--help" ]; then
   fi
   exit 0
 fi
+if [ "${1:-}" = "images" ] && [ "${2:-}" = "list" ]; then
+  if [ "${FAKE_CANG_IMAGE_EXISTS:-0}" = 1 ]; then
+    echo "REPOSITORY TAG DIGEST CACHE PATH"
+    echo "localhost/cang latest feedface0000 uncached <none>"
+    exit 0
+  fi
+  exit 1
+fi
 echo "fake cang: this selftest launches nothing"
 exit 0
 FAKE
 printf 'opt-out' > "$work/optout"
 export CANG_FAKE_OPT_OUT="$work/optout"
-# The fakes come first: this selftest must not consult the host's real podman (the
-# image is not loaded here, which would be a refusal for the wrong reason).
+# The fake cang comes first: this selftest must not consult the host's real
+# image store (the image is not imported here, which would be a refusal for the
+# wrong reason).
 export PATH="$work/bin:$PATH"
 chmod +x "$work/bin/cang"
-cat > "$work/bin/podman" <<'FAKE'
-#!/usr/bin/env bash
-if [ "${1:-}" = "image" ]; then
-  [ "${FAKE_PODMAN_IMAGE_EXISTS:-0}" = 1 ] && exit 0 || exit 1
-fi
-exit 0
-FAKE
-chmod +x "$work/bin/podman"
 python3 - "$work/root.raw" <<'PY'
 import sys
 data = bytearray(200 * 1024)
@@ -238,7 +240,7 @@ fi
 
 echo "== phase 4: --dry-run touches nothing and writes the plan"
 if [ -n "$btrfs_root" ]; then
-  FAKE_PODMAN_IMAGE_EXISTS=1 "$run" --dry-run --arms boot "${common[@]}" \
+  FAKE_CANG_IMAGE_EXISTS=1 "$run" --dry-run --arms boot "${common[@]}" \
     >"$work/dry.out" 2>&1
   rc=$?
   if [ "$rc" -eq 0 ] && grep -q 'dry run: preflight passed, nothing launched' "$work/dry.out"; then
@@ -321,7 +323,7 @@ echo "== phase 6: the harness runs end to end and refuses a launch that proves n
 # check that a campaign cannot pass by producing no evidence at all.
 if [ -n "$btrfs_root" ] && [ -n "$nonbtrfs" ]; then
   harness_campaign="$btrfs_root/selftest-harness-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-  FAKE_PODMAN_IMAGE_EXISTS=1 "$run" --arms boot,refusals \
+  FAKE_CANG_IMAGE_EXISTS=1 "$run" --arms boot,refusals \
     --cang "$work/bin/cang" --image localhost/cang:latest \
     --storage-conf "$work/storage.conf" --out-dir "$harness_campaign" --mem 4 \
     --root-image "$work/root.raw" --root-image-label CANG_ROOT \

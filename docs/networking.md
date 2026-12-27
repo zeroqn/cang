@@ -66,9 +66,9 @@ Cang still does not create a shared/global rootless network namespace.
 On a successful btrfs-snapshot run, cang then resolves the image's executable
 `cang-guest-init`, writes a private hex-encoded `launch.conf` under the task
 state directory, and supervises a keep-id helper namespace around
-`<cang-exe> internal libkrun-network-enter <launch.conf>`. Buildah remains the
-OCI image/rootfs materialization and cleanup tool, but it is no longer the
-UID/GID namespace adapter for the libkrun helper. The helper wrapper requires
+`<cang-exe> internal libkrun-network-enter <launch.conf>`. Cang's own image
+store and layer extractor materialize and clean up OCI rootfs trees inside the
+same keep-id user namespace; the helper wrapper requires
 util-linux `unshare`, `newuidmap`, `newgidmap`, and usable `/etc/subuid` plus
 `/etc/subgid` entries for the invoking user. It maps the invoking host UID and
 GID to the same IDs inside the helper namespace, maps the lower and upper ID

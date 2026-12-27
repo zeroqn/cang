@@ -16,8 +16,8 @@
 //!
 //! Building it is `mkfs.btrfs --rootdir --reflink --shrink`, which populates the
 //! image without mounting it and clones the file data instead of copying it (the
-//! image's data extents *are* the source files' extents), run inside the Buildah
-//! storage user namespace where the store appears owned by root. `mkfs.btrfs`
+//! image's data extents *are* the source files' extents), run inside cang's
+//! keep-id user namespace where the store appears owned by root. `mkfs.btrfs`
 //! prints one harmless `ERROR: zoned: unable to stat` line for a non-zoned target
 //! and still exits 0, so the outcome is judged by exit status alone.
 //!
@@ -70,7 +70,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::runtime::digest::sha256_hex;
 use crate::runtime::host_tools::{RuntimeTool, runtime_tool_program};
@@ -392,7 +391,7 @@ impl NixLowerImageBuilder for HostNixLowerImageBuilder {
     fn build_image(&self, source_nix_dir: &Path, tmp_image: &Path, label: &str) -> Result<()> {
         let program = runtime_tool_program(RuntimeTool::MkfsBtrfs);
         let args = mkfs_args(source_nix_dir, tmp_image, label);
-        run_in_storage_namespace(runtime_tool_program(RuntimeTool::Buildah), program, &args)
+        run_in_keep_id_namespace(program, &args)
     }
 }
 
@@ -415,33 +414,9 @@ pub(crate) fn mkfs_args(source_nix_dir: &Path, tmp_image: &Path, label: &str) ->
 /// which is every target cang builds - and still exits 0; a launch that treated
 /// that line as failure would never build an image. The output is kept for
 /// diagnostics and logged, never parsed.
-pub(crate) fn run_in_storage_namespace(
-    unshare_program: impl AsRef<OsStr>,
-    program: impl AsRef<OsStr>,
-    args: &[String],
-) -> Result<()> {
-    let unshare_program = unshare_program.as_ref();
+pub(crate) fn run_in_keep_id_namespace(program: impl AsRef<OsStr>, args: &[String]) -> Result<()> {
     let program = program.as_ref();
-    let output = Command::new(unshare_program)
-        .arg("unshare")
-        .arg(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => anyhow!(
-                "'{}' and buildah are required to run a command inside the Buildah storage namespace; install both and retry",
-                program.to_string_lossy()
-            ),
-            _ => err.into(),
-        })
-        .with_context(|| {
-            format!(
-                "failed to run '{}' inside the Buildah storage namespace",
-                program.to_string_lossy()
-            )
-        })?;
-
+    let output = crate::runtime::maintenance::namespace::run_program(program, args)?;
     judge_mkfs_output(program, &output)
 }
 
@@ -1442,7 +1417,7 @@ mod tests {
             let overlay = intent(&nix_dir, &generation_root(&temp));
 
             // The fake builder, not the host one: a unit test must never need
-            // `mkfs.btrfs` or `buildah` on PATH (the Nix check phase has neither),
+            // `mkfs.btrfs` or `unshare` on PATH (the Nix check phase has neither),
             // and the decision under test is the placement, not the recipe.
             let block = prepare_block_with(&overlay, placement, &FakeBuilder::default())
                 .expect("the lower is built")

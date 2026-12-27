@@ -223,13 +223,13 @@ impl NixOverlayCommands for HostNixOverlayCommands {
             .status()
             .with_context(|| {
                 format!(
-                    "failed to run cang host /nix overlay mount inside buildah-unshare VM worker namespace for '{}'",
+                    "failed to run cang host /nix overlay mount inside cang's keep-id VM worker namespace for '{}'",
                     intent.mergeddir.display()
                 )
             })?;
         if !status.success() {
             bail!(
-                "cang host /nix overlay mount inside buildah-unshare VM worker namespace lowerdir='{}' upperdir='{}' workdir='{}' merged='{}' failed with {status}; verify the helper was launched through `buildah unshare`, buildah is installed on PATH, and kernel overlayfs is allowed in the rootless Buildah user namespace",
+                "cang host /nix overlay mount inside cang's keep-id VM worker namespace lowerdir='{}' upperdir='{}' workdir='{}' merged='{}' failed with {status}; verify the helper was launched through cang's keep-id user namespace and kernel overlayfs is allowed in that namespace",
                 intent.lowerdir.display(),
                 intent.upperdir.display(),
                 intent.workdir.display(),
@@ -242,7 +242,7 @@ impl NixOverlayCommands for HostNixOverlayCommands {
     fn unmount_overlay(&self, intent: &HostNixOverlay) -> Result<()> {
         umount_path(&intent.mergeddir).with_context(|| {
             format!(
-                "cang host /nix overlay unmount inside buildah-unshare VM worker namespace '{}' failed; retaining lease/state for diagnostics and manual cleanup with `buildah unshare umount <merged>`",
+                "cang host /nix overlay unmount inside cang's keep-id VM worker namespace '{}' failed; retaining lease/state for diagnostics and manual cleanup with `cang unshare -- umount <merged>`",
                 intent.mergeddir.display()
             )
         })

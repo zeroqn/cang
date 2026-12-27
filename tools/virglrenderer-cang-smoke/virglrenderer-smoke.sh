@@ -96,7 +96,7 @@ Options:
                              own 30 default captures an empty compositor)
       --out-dir <path>       output root (default: .smoke/virglrenderer-cang/<ts>).
                              Must be on btrfs: cang's only implemented task-rootfs
-                             backend snapshots the Buildah graphroot.
+                             backend keeps its cache on the cang state home.
       --mem <gib>            guest memory (default: 4)
       --timeout <secs>       per-VM timeout (default: 900)
       --frames <n>           frames per VA-API arm (default: 60)
@@ -106,7 +106,7 @@ Options:
       --skip-chromium        run only the VA-API arm (arm 1 needs weston/waypipe)
   -h, --help                 show this help
 
-Prerequisites: /dev/kvm, a /dev/dri/renderD* node, podman/buildah, script
+Prerequisites: /dev/kvm, a /dev/dri/renderD* node, script
 (util-linux), nix, and a btrfs --out-dir. Each missing prerequisite is a hard
 failure naming the build command, never a silent skip.
 USAGE
@@ -233,15 +233,13 @@ fi
 [ -e /dev/kvm ] || die "/dev/kvm is not accessible"
 ls /dev/dri/renderD* >/dev/null 2>&1 || die "no /dev/dri/renderD* node; --gpu=drm needs a DRM render node"
 
-mkdir -p "$out_dir/logs" "$out_dir/config/cang" "$out_dir/state" "$out_dir/container-storage/graph"
-# cang's only implemented task-rootfs backend is btrfs-snapshot and it snapshots
-# the Buildah graphroot, so both the graphroot and the cang state home must be on
-# btrfs. Check after mkdir: findmnt --target fails on a path that does not exist.
-for required_btrfs_dir in "$out_dir/container-storage/graph" "$out_dir/state"; do
+mkdir -p "$out_dir/logs" "$out_dir/config/cang" "$out_dir/state"
+# cang's only implemented task-rootfs backend is btrfs-snapshot and it keeps
+# its cache on the cang state home, which must therefore be on btrfs.
+for required_btrfs_dir in "$out_dir/state"; do
   if ! findmnt -t btrfs --target "$required_btrfs_dir" >/dev/null 2>&1; then
     echo "FATAL: $required_btrfs_dir must be on btrfs; the btrfs-snapshot task-rootfs backend" >&2
-    echo "       snapshots the Buildah graphroot and fuse-overlay is not implemented, so a" >&2
-    echo "       live cang VM needs a btrfs filesystem for --out-dir (and --state-home)." >&2
+    echo "       needs a btrfs state root, so a live cang VM needs a btrfs filesystem for --out-dir (and --state-home)." >&2
     echo "       Mount one first, e.g. the host's btrfs image:" >&2
     echo "         sudo mount -o loop /home/dev/cang/btrfs.img <mountpoint>" >&2
     exit 2
@@ -259,48 +257,34 @@ echo "guest-init:     ${guest_init:-<image default>}"
 echo "virglrenderer:  $virglrenderer_path"
 echo "render helper:  ${helper_resolved:-<missing>}"
 echo "out-dir:        $out_dir"
+echo "reclaim:        cang unshare -- rm -rf $out_dir"
 
 # ---- one hermetic store, loaded once, shared by both arms ------------------
-# An OCI archive path is loaded once into a fresh btrfs-driver store under the
-# out-dir, and both arms run against it: the ambient
-# ~/.config/containers/storage.conf is never read, and the btrfs driver is
-# required because btrfs-snapshot needs one subvolume per layer.
+# An OCI archive path is imported once into cang's shared image store under the
+# out-dir, and both arms run against it.
 #
-# An already-loaded image reference keeps the caller's store instead, so the
-# (slow, and on a full filesystem fragile) load can be done once by hand and
-# reused across runs:
-#   CONTAINERS_STORAGE_CONF=<store>/storage.conf podman load -i .#container
-#   CONTAINERS_STORAGE_CONF=<store>/storage.conf virglrenderer-smoke.sh \
-#     --container localhost/cang:latest ...
+# An already-imported image reference reuses that shared store, so the import
+# can be done once by hand and reused across runs:
+#   cang images import .#container --name localhost/cang:latest
+#   virglrenderer-smoke.sh --container localhost/cang:latest ...
 if [ -z "$container_ref" ]; then
   container_ref="$(nix build "$repo_root#container" --no-link --print-out-paths)"
 fi
 if [[ "$container_ref" == /* ]]; then
-  container_storage_dir="$out_dir/container-storage"
-  mkdir -p "$container_storage_dir/graph" "$container_storage_dir/run" "$container_storage_dir/tmp"
-  cat > "$container_storage_dir/storage.conf" <<EOF
-[storage]
-driver = "btrfs"
-graphroot = "$container_storage_dir/graph"
-runroot = "$container_storage_dir/run"
-EOF
-  export CONTAINERS_STORAGE_CONF="$container_storage_dir/storage.conf"
-  export TMPDIR="$container_storage_dir/tmp"
-  echo "loading image archive $container_ref into $container_storage_dir"
-  podman load -i "$container_ref" >"$out_dir/logs/podman-load.log" 2>&1 || {
-    cat "$out_dir/logs/podman-load.log" >&2
-    die "podman load failed (log: $out_dir/logs/podman-load.log)"
+  echo "importing image archive $container_ref into cang's shared image store"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" TMPDIR="$out_dir/tmp" \
+    "$cang_bin" images import "$container_ref" --name localhost/cang:latest \
+    >"$out_dir/logs/images-import.log" 2>&1 || {
+    cat "$out_dir/logs/images-import.log" >&2
+    die "cang images import failed (log: $out_dir/logs/images-import.log)"
   }
   container_ref="localhost/cang:latest"
 else
-  # A reference means the caller already loaded it: check it is actually there,
-  # so a missing image fails here instead of inside the guest.
-  echo "using already-loaded image $container_ref (storage: ${CONTAINERS_STORAGE_CONF:-<ambient>})"
-  if ! podman image exists "$container_ref"; then
-    die "image $container_ref is not in the current containers storage
-       load it first, e.g.:
-         CONTAINERS_STORAGE_CONF=<store>/storage.conf podman load -i .#container"
-  fi
+  echo "using already-imported image $container_ref"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list | grep -q . || die "image $container_ref is not in cang's shared image store
+       import it first:
+         cang images import <archive> --name $container_ref"
 fi
 
 cat > "$out_dir/config/cang/cang.toml" <<EOF

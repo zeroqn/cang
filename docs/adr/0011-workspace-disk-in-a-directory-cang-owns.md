@@ -15,7 +15,7 @@ to get there - the same keep-id namespace that already runs the VM worker create
 them, so ownership is a consequence of *who ran the code*.
 
 The protection is deliberately an **accident barrier, not a security boundary**.
-The same user re-enters that mapping with `podman unshare rm -rf PATH`, which is also
+The same user re-enters that mapping with `cang unshare -- rm -rf PATH`, which is also
 the only reclaim cang offers (there is no `cang workspace delete`), and the ids are
 host-local by construction.
 
@@ -44,7 +44,7 @@ Four candidates were measured or priced before this decision
 - **A directory owned by another id.** Measured as the one that works: a directory
   owned by the subordinate id with a child inside survives `rm -rf` at mode `0700`
   **and** at `0755` (the caller never has write on it), `mv` of it fails (rename
-  needs write on the directory for its `..` entry), and `podman unshare rm -rf`
+  needs write on the directory for its `..` entry), and `cang unshare -- rm -rf`
   removes it. An *empty* such directory is removable - `rmdir` needs only write on
   the parent - which is the one hole, and it is measured rather than argued
   (`notes/06-live-arm-2026-12-01.md`, row 8).
@@ -81,12 +81,12 @@ mutating operations run as the id the keep-id namespace maps.**
   healthy image). `0700` protects identically and hides every read-out; `0750` is
   `0700` for any caller whose gid is not the mapping's.
 - A refused path says what to do: a regular file gets the move
-  (`mkdir bar; mv work.raw bar/workspace.raw; podman unshare chown -R 1:1 bar`), a
-  directory owned by another subordinate id gets `podman unshare chown -R 1:1 PATH`,
+  (`mkdir bar; mv work.raw bar/workspace.raw; cang unshare -- chown -R 1:1 bar`), a
+  directory owned by another subordinate id gets `cang unshare -- chown -R 1:1 PATH`,
   one owned by an id this machine cannot see gets
   `sudo chown -R <subuid-start>:<subgid-start> PATH`.
 - There is no delete path for a workspace image. The reclaim is
-  `podman unshare rm -rf PATH` and it is documented, not offered as a verb.
+  `cang unshare -- rm -rf PATH` and it is documented, not offered as a verb.
 
 ## Consequences
 
@@ -96,10 +96,10 @@ mutating operations run as the id the keep-id namespace maps.**
   `chown`.
 - **Diagnostics that assume an openable image lose meaning**: everything that
   printed "extend it with `truncate -s`" or "delete it" now names `cang disk resize
-  --workspace-disk PATH` or the `podman unshare` reclaim, and a size read-out
+  --workspace-disk PATH` or the `cang unshare` reclaim, and a size read-out
   distinguishes "no image here" (`ENOENT`, `ENOTDIR`) from "cannot reach it".
 - **The image is host-local.** A caller-side `cp`/`rsync` is impossible; the move
-  recipe is `podman unshare cp -a` on both sides, and the destination either shares
+  recipe is `cang unshare -- cp -a` on both sides, and the destination either shares
   the ids or needs the drift remedy. `cang disk export` was considered and left out
   of this decision.
 - **An empty directory is removable.** A failed `mkfs` removes the image and leaves
@@ -119,7 +119,7 @@ mutating operations run as the id the keep-id namespace maps.**
 
 - `docs/wayfinder/workspace-disk-protection/notes/01-ownership-vs-directory-probe-2026-12-01.md`
   - what stops `rm`, measured: the file, the directory, 0700 vs 0755, an empty
-  directory, `mv`, and the `podman unshare` re-entry.
+  directory, `mv`, and the `cang unshare` re-entry.
 - `.../notes/02-path-contract-recipe-2026-12-01.md` - the migration recipe executed
   as the refusal prints it, and why the `mv` precedes the `chown`.
 - `.../notes/03-namespace-seam-arm-2026-12-01.md` and `.../notes/06-live-arm-2026-12-01.md`

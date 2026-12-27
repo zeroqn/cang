@@ -60,8 +60,7 @@ image, so a file written there is invisible to the host.
 nix develop --command tools/workspace-trim-smoke/workspace-trim-smoke.sh \
   --out-dir /home/dev/disp/workspace-trim-smoke/run1
 
-# reuse an image that is already loaded (the load is the slow part):
-CONTAINERS_STORAGE_CONF=/path/to/store/storage.conf \
+# reuse an image that is already imported (the import is the slow part):
 nix develop --command tools/workspace-trim-smoke/workspace-trim-smoke.sh \
   --container localhost/cang:latest --out-dir /home/dev/disp/workspace-trim-smoke/run2
 ```
@@ -71,10 +70,10 @@ Options: `--cang <path>`, `--guest-init <path>`, `--container <path>` (default
 Everything else is resolved from the flake (`.#cang`, `.#cang-musl`'s
 guest-init).
 
-Prerequisites: `/dev/kvm`, `podman`/`buildah`, `script(1)` (util-linux),
-`base64`, `nix`, an image loaded as `localhost/cang:latest` (or passed with
-`--container`), and a btrfs `--out-dir`. Each missing prerequisite is a hard
-failure.
+Prerequisites: `/dev/kvm`, `script(1)` (util-linux), `base64`, `nix`, a cang
+binary (or `--cang`), an image imported as `localhost/cang:latest` (or passed
+with `--container`), and a btrfs `--out-dir`. Each missing prerequisite is a
+hard failure.
 
 The default threshold for the real trim's reclaim is 16 MiB; override it with
 `CANG_SMOKE_TRIM_MIN_RECLAIM_MIB=<MiB>`.
@@ -90,7 +89,7 @@ Everything stays under `--out-dir` and the script prints its paths:
 | `logs/cang-seed.console`, `logs/cang-free.console`, `logs/cang-verify.console` | guest console for each boot |
 | `logs/seed.rc`, `logs/free.rc`, `logs/verify.rc` | guest exit codes |
 | `logs/trim-dry.log`, `logs/trim-real.log` | `cang disk trim` logs, with `logs/trim-dry.rc` and `logs/trim-real.rc` |
-| `workspace-disk/workspace.raw` | the smoke's own temporary workspace image (kept; remove with `podman unshare rm -rf <out-dir>/workspace-disk`) |
+| `workspace-disk/workspace.raw` | the smoke's own temporary workspace image (kept; remove with `cang unshare -- rm -rf <out-dir>/workspace-disk`) |
 | `config/`, `state/`, `roots/`, `logs/resolve-*.log` | isolated cang config/state, rooted builds, and build resolution logs |
 
 ## Score
