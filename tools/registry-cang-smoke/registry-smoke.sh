@@ -303,7 +303,7 @@ status_guest_addr="$(sed -n 's/^[[:space:]]*guests use:[[:space:]]*//p' "$out_di
 
 say "registering the services"
 foo_pid="$(start_foo foo cang-ws 18090 30 0)"
-expiring_pid="$(start_foo expiring cang-ws 18091 60 1)"
+expiring_pid="$(start_foo expiring cang-ws 18091 240 1)"
 foreign_pid="$(start_foo foreign cang-someone-else 18092 30 0)"
 sleep 3
 for log in foo-foo foo-expiring foo-foreign; do

@@ -68,7 +68,7 @@ done
 echo "RESULT conditional_rc=${code}"
 echo "RESULT conditional_attempts=${attempt}"
 
-# 5. a lease nobody renews disappears. `expiring` is registered (ttl 60s, no
+# 5. a lease nobody renews disappears. `expiring` is registered (ttl 240s, no
 # keepalive) before the boot, so the TTL has to outlive the boot for the probe to
 # see it at all; it then watches it go within the reaper interval.
 seen="$(grep -c '"name":"expiring"' "$tmp/d1" | tr -d ' ')"
@@ -76,7 +76,7 @@ echo "RESULT expiring_seen=${seen}"
 if [ "${seen:-0}" -gt 0 ]; then
   start="$(date +%s)"
   gone=no
-  while [ $(( $(date +%s) - start )) -lt 90 ]; do
+  while [ $(( $(date +%s) - start )) -lt 240 ]; do
     n="$(curl -sS -H "$auth" "$R/v1/discover" | grep -c '"name":"expiring"' | tr -d ' ')"
     if [ "${n:-1}" = 0 ]; then gone=yes; break; fi
     sleep 2
