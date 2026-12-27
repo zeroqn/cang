@@ -594,7 +594,7 @@ The directory is cang's, not yours: it and the image inside it belong to your
 first subordinate uid/gid, mode `0755` and `0644`, so a `rm -rf` of the tree above
 it stops at that directory and leaves the image alone. `cang unshare -- rm -rf
 PATH` is how a workspace disk is reclaimed (or hand it over with
-`cang unshare -- chown -R 1:1 PATH`; `cang unshare -- cang disk resize
+`cang unshare -- chown -R 0:0 PATH`; `cang unshare -- cang disk resize
 --workspace-disk ./work 100G` grows it) - cang never deletes a workspace disk,
 and there is no `cang workspace reclaim` (`docs/usage.md` states the refusals,
 `docs/security.md` the limit).
