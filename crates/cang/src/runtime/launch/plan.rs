@@ -1461,7 +1461,6 @@ mod tests {
         let disk = dir.path().join("work");
         fs::create_dir_all(&workspace).expect("workspace should exist");
         fs::create_dir_all(&source).expect("source dir");
-        fs::create_dir_all(&disk).expect("workspace disk directory");
 
         for target in ["/workspace", "/workspace/config.json"] {
             let mut options = runtime_options();

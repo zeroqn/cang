@@ -74,8 +74,11 @@ pub(crate) fn validate_launch_unit(unit: &Path) -> Result<()> {
     }
     use std::os::unix::fs::MetadataExt;
     let owner = metadata.uid();
-    let launcher = crate::runtime::session::supervisor::identity::KeepIdLauncher::from_current_system()?;
-    let expected = launcher.mapped_uid_start().unwrap_or_else(|| launcher.host_uid());
+    let launcher =
+        crate::runtime::session::supervisor::identity::KeepIdLauncher::from_current_system()?;
+    let expected = launcher
+        .mapped_uid_start()
+        .unwrap_or_else(|| launcher.host_uid());
     if owner == expected {
         return Ok(());
     }

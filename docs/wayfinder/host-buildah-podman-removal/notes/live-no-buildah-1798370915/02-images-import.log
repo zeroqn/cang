@@ -1,9 +1,0 @@
-COMMAND: /nix/store/yvxxnpcdas9bjfz9vfdlxf4612kmc21i-cang-0.32.7/bin/cang images import /nix/store/ksbpdzy7kkwndq330fzdzb4j4bp52nbs-cang.tar.gz --name localhost/cang:arena-370718
-CWD: /home/dev/disp/.cang-arena-live-421624-1798370718
-RC: 1 timed_out=False duration_s=45.14 error=
-
---- STDOUT ---
-
---- STDERR ---
-cang: failed to import image archive '/nix/store/ksbpdzy7kkwndq330fzdzb4j4bp52nbs-cang.tar.gz': image archive exceeds the 8589934592-byte limit
-
