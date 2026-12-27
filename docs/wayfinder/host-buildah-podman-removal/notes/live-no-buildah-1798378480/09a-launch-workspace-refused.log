@@ -1,9 +1,0 @@
-COMMAND: /nix/store/zj8xi98xq2p8is1mx0db4xba401wh9fa-cang-0.32.7/bin/cang --workspace-disk /home/dev/disp/.cang-arena-live-639748-1798377770/ws-protected --workspace-size 2G --image localhost/cang:arena-377770 --registry off -- true
-CWD: /home/dev/disp/.cang-arena-live-639748-1798377770/launch-ws
-RC: 1 timed_out=False duration_s=0.01 error=
-
---- STDOUT ---
-
---- STDERR ---
-cang: workspace disk directory '/home/dev/disp/.cang-arena-live-639748-1798377770/ws-protected' is owned by uid 165537, a subordinate id of yours but not the one cang writes as; hand it over with `cang unshare -- chown -R 0:0 /home/dev/disp/.cang-arena-live-639748-1798377770/ws-protected` and launch again, or name a directory that does not exist yet and cang will create it
-

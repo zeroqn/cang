@@ -1,9 +1,0 @@
-COMMAND: /nix/store/zj8xi98xq2p8is1mx0db4xba401wh9fa-cang-0.32.7/bin/cang images import /nix/store/7jffjrsjdgv6icjdw32859gdgf88f5r4-cang.tar.gz --name localhost/cang:arena-377770
-CWD: /home/dev/disp/.cang-arena-live-639748-1798377770
-RC: 0 timed_out=False duration_s=65.33 error=
-
---- STDOUT ---
-imported	localhost/cang:arena-377770	sha256:4d3fcf3a4206ab5daaa5c4a231173699edd1707a86954f58a8de836ea3f29432	(images=1)
-
---- STDERR ---
-
