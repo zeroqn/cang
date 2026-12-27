@@ -1,7 +1,7 @@
 ---
 label: wayfinder:prototype
 title: Can cang extract an OCI rootfs and compose the host path in its keep-id namespace without Buildah?
-status: claimed
+status: resolved
 blocked_by: []
 claimed_by: "pi (2026-12-27)"
 ---
@@ -61,3 +61,14 @@ Recommendation: **OK to proceed without Buildah's storage namespace**, with
 extraction translating `.wh..wh..opq` to `user.overlay.opaque`, whiteouts to
 char `0:0`, filtering `trusted.*` PAX xattrs, and skipping non-FIFO devices on
 EPERM. Awaiting bob's verdict to resolve this prototype gate.
+
+## Answer
+
+Gate accepted by bob's continuation on 2026-12-27 after the recommendation.
+All probe arms in `notes/02-keep-id-rootfs-probe.md` passed: keep-id namespace
+capabilities, btrfs subvolume create/snapshot/delete, whiteout `0:0`,
+`user.overlay.opaque`, ownership rewrite including `/nix/store` `0:30000`,
+overlay mount with `userxattr`, and outside `rm -rf` refusal. Extraction must
+translate `.wh..wh..opq` to `user.overlay.opaque`, whiteouts to char `0:0`,
+filter `trusted.*` xattrs, and skip non-FIFO devices on EPERM. The prototype is
+throwaway and was cleaned.

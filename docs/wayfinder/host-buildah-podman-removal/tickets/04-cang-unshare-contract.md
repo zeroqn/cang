@@ -1,9 +1,9 @@
 ---
 label: wayfinder:grilling
 title: What exact `cang unshare` contract replaces `podman unshare`?
-status: open
+status: resolved
 blocked_by: []
-claimed_by:
+claimed_by: "pi (2026-12-27)"
 ---
 
 ## Question
@@ -31,3 +31,29 @@ Decide:
   `docs/security.md`, and whether it is covered by a unit test and a live arm.
 
 Record the decision in this ticket; do not implement it here.
+
+## Answer
+
+Settled with bob on 2026-12-27:
+
+- **Name and grammar:** top-level public command `cang unshare -- <command>
+  [args...]`. The `--` separates cang's arguments from the child argv; no shell
+  string is parsed. Document examples include `cang unshare -- rm -rf PATH`,
+  `cang unshare -- chown -R 1:1 PATH`, and `cang unshare -- cang disk resize
+  --workspace-disk ./work 100G`.
+- **Namespace:** reuse `KeepIdLauncher::namespace_args()` unchanged:
+  `--user --mount --fork --kill-child --propagation private`, the full uid/gid
+  maps (inner 0 -> caller subuid, caller uid identity, upper subuid range),
+  `--setuid 0 --setgid 0 --keep-caps`. A nested `cang disk resize` detects the
+  existing user namespace and skips its own wrap.
+- **Execution:** direct exec of the child argv, no shell; inherit working
+  directory, environment, stdin/stdout/stderr, and tty; forward SIGINT/SIGTERM
+  to the child; exit with the child's status. `unshare --forward-signals` is
+  available on this host and can carry signal forwarding.
+- **Visibility and documentation:** public top-level command in `cang --help`,
+  documented in README/usage/security, named in workspace-disk and image
+  errors. Replace `podman unshare` in docs/usage.md:204-218,820,
+  docs/security.md:69, docs/maintenance.md:550, the 2026-12-01 workspace-disk
+  design note, `crates/cang-workspace-disk/src/workspace.rs:394,417,641`,
+  `persistent_disks/workspace.rs:154,270`, and smoke remediation text. Add CLI
+  parse tests and one live arm for reclaim, chown, and resize.
