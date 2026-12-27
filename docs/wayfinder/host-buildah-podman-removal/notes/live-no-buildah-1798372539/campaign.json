@@ -1,0 +1,17 @@
+{
+  "run_id": "20261227T113933Z-489051",
+  "timestamp": "2026-12-27T11:44:59Z",
+  "preflight_ok": true,
+  "notes_write_attempted": true,
+  "notes_write_ok": true,
+  "path_has_buildah": false,
+  "path_has_podman": false,
+  "path_nonvacuity_which_ok": true,
+  "campaign_dir": "/home/dev/disp/.cang-arena-live-489051-1798371899",
+  "trap_control_ok": true,
+  "pull_policy_mode": "local-image-no-flag",
+  "pull_policy_flag_advertised": false,
+  "pull_policy_args": [],
+  "trap_cang_hits": 0,
+  "pull_policy_local_launch_ok": true
+}

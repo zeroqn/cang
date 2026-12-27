@@ -1,0 +1,17 @@
+[
+  "/nix/store/ki8cvkf63z2nk58az89ycfk5zrgj9qvv-cang-0.32.7/bin/cang",
+  "--workspace-disk",
+  "/home/dev/disp/.cang-arena-live-489051-1798371899/ws-protected",
+  "--workspace-size",
+  "2G",
+  "--image",
+  "localhost/cang:arena-371899",
+  "--mem",
+  "4",
+  "--registry",
+  "off",
+  "--",
+  "sh",
+  "-c",
+  "echo ZWNobyBSRVNVTFQgd3NfcHJvYmVfZG9uZT0xOyBlY2hvIFJFU1VMVCB3c190b3VjaD0kKHRvdWNoIC93b3Jrc3BhY2UvY2FuZ193c19tYXJrZXIgMj4vZGV2L251bGwgJiYgZWNobyAxIHx8IGVjaG8gMCk7IHNsZWVwIDE= | base64 -d | sh"
+]
