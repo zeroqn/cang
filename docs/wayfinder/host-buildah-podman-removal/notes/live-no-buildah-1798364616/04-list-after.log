@@ -1,0 +1,10 @@
+COMMAND: /nix/store/liwy76b0fpls4wprsn36mdzrp7759533-cang-0.32.7/bin/cang images list
+CWD: /home/dev/disp/.cang-arena-live-332937-1798364107
+RC: 0 timed_out=False duration_s=0.01 error=
+
+--- STDOUT ---
+REPOSITORY      TAG           DIGEST        CACHE     PATH                                                                                   
+localhost/cang  arena-364107  81c750ebba53  complete  btrfs-snapshots/sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9
+
+--- STDERR ---
+

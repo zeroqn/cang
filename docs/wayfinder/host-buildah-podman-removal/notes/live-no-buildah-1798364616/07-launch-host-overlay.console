@@ -1,0 +1,55 @@
+[2m2026-12-27T09:37:02.213293Z[0m [33m WARN[0m [2mcang::runtime::launch::components::persistent_disks::nix_lower[0m[2m:[0m cang could not build the /nix block lower [3mlowerdir[0m[2m=[0m/home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9/rootfs/nix [3merror[0m[2m=[0mfailed to create '/home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/nix-lower': File exists (os error 17)
+[2m2026-12-27T09:37:02.213332Z[0m [33m WARN[0m [2mcang::runtime::launch::components::persistent_disks::nix_lower[0m[2m:[0m cang /nix lower: keeping the host-composed overlay [3mselected_image[0m[2m=[0mlocalhost/cang:arena-364107 [3mreason[0m[2m=[0mcould not build the /nix block lower image: failed to create '/home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/nix-lower': File exists (os error 17)
+cang: /nix block lower unavailable, keeping the host-composed overlay: could not build the /nix block lower image: failed to create '/home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/nix-lower': File exists (os error 17)
+[2m2026-12-27T09:37:02.213483Z[0m [32m INFO[0m [2mcang::runtime::session::rootfs::root_image[0m[2m:[0m cang guest root: read-only farm image on virtio-blk [3mimage[0m[2m=[0m/home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/root-images/sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9.raw [3midentity[0m[2m=[0msha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9 [3mentries[0m[2m=[0m23 [3mstatus[0m[2m=[0m"reused"
+cang: automatic balloon inflation enabled; status: /home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/launch-nix/tasks/launch-nix-336803-1798364221966580748/balloon.status
+[?1049l[m[H[J[?25h[m[H[J[?25h[H[m[?1l[?2004lRESULT probe_done=1
+RESULT nix_readable=1
+RESULT nix_mount=56 38 0:40 / /nix rw,relatime shared:24 - virtiofs none rw
+RESULT nix_lower_mount=
+RESULT root_mount=38 27 0:34 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work,redirect_dir=on,uuid=on
+RESULT nix_block_env=0
+RESULT nix_host_env=1
+RESULT uname_r=7.3.6-hardened1
+[?9l[?1000l[?1002l[?1003l[?1005l[?1006l[?1049lcang host profile
+  task_rootfs_backend: btrfs-snapshot
+  image: localhost/cang:arena-364107
+  nix_overlay_seed: reused
+  nix_overlay_lowerdir: /home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9/rootfs/nix
+  nix_overlay_merged: /home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/launch-nix/nix-overlay/merged
+  image_digest: sha256:81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9
+  task_rootfs_cache_status: hit
+  task_rootfs_cache_digest_key: sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9
+  task_rootfs_cache_path: /home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9
+  workspace_disk_status: disabled
+  nix_lower_block_status: disabled
+  root_image_status: reused
+  root_image_path: /home/dev/disp/.cang-arena-live-332937-1798364107/state/cang/microvm/images/btrfs-snapshots/root-images/sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9.raw
+  root_image_identity: sha256-81c750ebba53c9194e8725d8b85b7b4ef4030d0f5fcd89ad83b7dc88319079f9
+  root_image_entries: 23
+  nix_host_overlay: grafted-at-/nix
+  workspace_relay: disabled
+  workspace_canonicalization: 0.026ms
+  launch_plan_build: 0.266ms
+  workspace_task_gate: 0.064ms
+  task_rootfs_materialization:reset_task_dir: 0.007ms
+  task_rootfs_materialization:image_source_version: 0.000ms
+  task_rootfs_materialization:image_resolve: 7.089ms
+  task_rootfs_materialization:cache_entry_read: 6.348ms
+  task_rootfs_materialization:cache_snapshot: 214.208ms
+  task_rootfs_materialization: 227.665ms
+  nix_overlay_lease: 0.342ms
+  guest_init_resolution: 12.432ms
+  workspace_disk_preparation: 0.000ms
+  nix_lower_block_preparation: 6.317ms
+  root_image_preparation: 0.152ms
+  retired_build_disk_reclaim: 0.004ms
+  persistent_disk_preparation: 4.235ms
+  launch_config_build: 0.222ms
+  helper_command_build: 0.096ms
+  helper_spawn_process: 1.223ms
+  helper_managed_attach_ready: 2056.126ms
+  helper_initial_attach: 2805.698ms
+  helper_session: 5146.228ms
+  task_state_cleanup: 0.006ms
+  total_profiled_host_runtime: 5398.617ms
