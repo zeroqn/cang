@@ -1,9 +1,9 @@
 ---
 label: wayfinder:research
 title: What does `kiri-image` cover, and what would adopting it cost?
-status: open
+status: resolved
 blocked_by: []
-claimed_by:
+claimed_by: "pi (2026-12-27)"
 ---
 
 ## Question
@@ -37,3 +37,25 @@ workspace. Deliverable: `notes/03-kiri-image-evaluation.md` with a requirement
 versus capability table, exact upstream paths/line numbers and pinned commit,
 open risks, and one recommendation (adopt Kiri, in-tree, or hybrid) with its
 cost. Do not settle the final implementation choice; ticket 06 does that.
+
+## Answer
+
+`notes/03-kiri-image-evaluation.md` evaluates upstream `libracoder/kiri` at
+commit `3d37e029730b0d939c4f1ccd3620c447530bab40` (2026-12-27). `kiri-image` is
+an Apache-2.0 library crate, `publish = false` / version `0.0.0`, with registry
+pull/push, reference and platform parsing, auth/credentials, mirrors and
+insecure registries, a `redb`-backed content-addressed blob store with locking,
+digest/diff-ID verification, zstd/gzip handling, Docker archive and OCI layout
+import/export, and OCI process config (`RunConfig`). It does not extract a
+rootfs; extraction lives privately in the binary crate `kiri-init`
+(`linux/layers.rs:887-1012`). It does not provide btrfs snapshots, cang's
+ownership rewrite, `/nix` overlay, or Buildah-compatible image IDs.
+
+Adopting it costs a pinned workspace dependency (it also pulls `kiri-proto` and
+`kiri-zstd`), process-global config/proxy hooks (`set_config_source`,
+`set_proxy_source`), an explicit `Store::open` root under cang state, and a
+ported or new layer extractor. It saves implementing registry/auth/TLS and
+verified archive handling. The evidence supports a hybrid recommendation:
+`kiri-image` for references/pull/import/blob verification, cang-owned layer
+extraction, ownership, cache, and btrfs/overlay. No cang build, live pull, or
+`.#container` import was run; those remain ticket 06 work.

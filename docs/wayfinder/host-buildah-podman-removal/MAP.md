@@ -143,7 +143,7 @@ finds rather than resolved against today's `buildah unshare` shape.
 
 <!-- one line per closed ticket, gist plus link -->
 
-None yet.
+- [Which host Buildah behaviours must a replacement preserve?](tickets/01-host-buildah-parity.md): the parity inventory is in notes/01-host-buildah-parity.md. Required: selection/pull/digest fields, digest-keyed btrfs cache and ownership rewrite (uid/gid 0 -> 1, /nix/store 30000/1775), root image and /nix lower/overlay behaviour, cang images list/selectors/guarded removal, and diagnostics/smoke cleanup. Buildah working containers, storage-namespace ownership, inventory rows, and rmi are implementation artifacts.
 
 ## Not yet specified
 
@@ -173,3 +173,4 @@ None yet.
   `podman unshare` as evidence: they are decision records, not user
   instructions; only current user docs, errors, ADRs, and design notes are
   rewritten.
+- [What does `kiri-image` cover, and what would adopting it cost?](tickets/03-kiri-image-evaluation.md): upstream commit 3d37e029 is an Apache-2.0, unpublished library with registry pull/push, auth/mirrors, verified redb blob store, zstd/gzip, Docker/OCI archive import/export, and OCI config; it has no rootfs extractor (private in kiri-init), no btrfs/ownership/overlay code, and Buildah image IDs do not map. Recommendation: hybrid use for registry/import plus cang-owned extraction and cache, pinned/vendored.
