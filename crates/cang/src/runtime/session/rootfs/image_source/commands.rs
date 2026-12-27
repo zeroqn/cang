@@ -562,6 +562,12 @@ fn sync_image_cache(
     if reference.is_empty() {
         bail!("image reference must not be empty");
     }
+    let selected_name = match resolve_local_selector(image_cache_root, reference)? {
+        SelectorResolution::One(row) if row_digest_selector_match(&row, reference).is_some() => {
+            row.selected_reference.clone()
+        }
+        _ => None,
+    };
     let reference = resolve_sync_reference(reference, image_cache_root)?;
 
     let staging = ImageCacheStagingDir::create(image_cache_root)?;
@@ -576,7 +582,7 @@ fn sync_image_cache(
     );
     let cleanup = staging.cleanup(btrfs);
 
-    let rootfs = match (materialized, cleanup) {
+    let mut rootfs = match (materialized, cleanup) {
         (Ok(rootfs), Ok(())) => rootfs,
         (Ok(_), Err(cleanup_err)) => return Err(cleanup_err),
         (Err(err), Ok(())) => return Err(err),
@@ -587,6 +593,9 @@ fn sync_image_cache(
         }
     };
 
+    if let Some(name) = selected_name {
+        rootfs.selected_reference = name;
+    }
     Ok(ImageSyncReport {
         reference: rootfs.selected_reference,
         digest: rootfs.image_digest,

@@ -522,6 +522,13 @@ fn pull_reference(store: &KiriStore, reference: &str) -> Result<KiriImage> {
         eprintln!("cang: warning: {warning}");
     }
     let platform = Platform::host_linux();
+    if let Some(blocked) = settings.blocked_registry_for(&parsed.registry) {
+        bail!(
+            "registry '{}' is blocked by containers registries.conf (entry '{}')",
+            parsed.registry,
+            blocked
+        );
+    }
     let credentials = settings.credentials_for(&parsed.registry);
     let mut mirror_error = None;
     for mirror in settings.mirrors_for(&parsed.registry) {

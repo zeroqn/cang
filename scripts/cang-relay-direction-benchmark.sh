@@ -226,7 +226,7 @@ if [ -e "$workspace_disk" ] && [ ! -d "$workspace_disk" ]; then
   die "--workspace-disk must be a directory (cang refuses a regular file and says how to move it)"
 fi
 # Deliberately not created here: cang owns the directory from its user namespace
-# and refuses one the caller made (`cang unshare -- chown -R 1:1 PATH` repairs it),
+# and refuses one the caller made (`cang unshare -- chown -R 0:0 PATH` repairs it),
 # so an absent path is left for the launch to create on first use.
 [ -d "$workspace_disk" ] || say "note: $workspace_disk does not exist yet; the launch creates it"
 

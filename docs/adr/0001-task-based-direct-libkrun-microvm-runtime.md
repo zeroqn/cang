@@ -4,7 +4,10 @@ Date: 2026-05-26
 
 ## Status
 
-Accepted
+Accepted, superseded in part (2026-12-27): the host image source no longer uses
+Buildah or Podman; the host distribution is Buildah/Podman-free while the guest
+keeps its rootless Podman tooling. Current image behaviour lives in
+`docs/images-and-storage.md`.
 
 ## Context
 

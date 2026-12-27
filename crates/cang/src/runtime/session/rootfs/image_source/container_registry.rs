@@ -34,6 +34,7 @@ pub(crate) struct ContainerRegistrySettings {
     credentials: BTreeMap<String, Credentials>,
     pub(crate) config: RegistryConfig,
     non_hub_mirrors: BTreeMap<String, Vec<Mirror>>,
+    blocked_registries: Vec<String>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -49,6 +50,23 @@ impl ContainerRegistrySettings {
             .get(&normalize_registry_key(registry))
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn blocked_registry_for(&self, registry: &str) -> Option<String> {
+        let host = normalize_registry_key(registry);
+        self.blocked_registries.iter().find_map(|blocked| {
+            let blocked = normalize_registry_key(blocked);
+            if blocked == host {
+                return Some(blocked);
+            }
+            if let Some(suffix) = blocked.strip_prefix("*.") {
+                return host
+                    .strip_suffix(suffix)
+                    .filter(|prefix| prefix.ends_with('.'))
+                    .map(|_| blocked.clone());
+            }
+            None
+        })
     }
 }
 
@@ -251,6 +269,7 @@ pub(crate) fn parse_auth_json(text: &str) -> anyhow::Result<ParsedAuth> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedRegistriesConf {
     pub(crate) v1_insecure: Vec<String>,
+    pub(crate) v1_blocked: Vec<String>,
     pub(crate) registries: Vec<RegistryEntry>,
     pub(crate) warnings: Vec<String>,
 }
@@ -271,6 +290,7 @@ pub(crate) struct MirrorEntry {
 
 fn merge_registries_conf(into: &mut ParsedRegistriesConf, other: ParsedRegistriesConf) {
     into.v1_insecure.extend(other.v1_insecure);
+    into.v1_blocked.extend(other.v1_blocked);
     into.registries.extend(other.registries);
     into.warnings.extend(other.warnings);
 }
@@ -342,13 +362,7 @@ pub(crate) fn parse_registries_conf(text: &str) -> anyhow::Result<ParsedRegistri
                 }
             }
             Mode::Block if key == "registries" => {
-                let blocked = parse_string_array(value)?;
-                if !blocked.is_empty() {
-                    parsed.warnings.push(format!(
-                        "blocked registries are not enforced by cang: {}",
-                        blocked.join(", ")
-                    ));
-                }
+                parsed.v1_blocked.extend(parse_string_array(value)?);
             }
             Mode::Registry => {
                 if let Some(index) = current_registry
@@ -467,6 +481,9 @@ fn apply_registries_conf(parsed: &ParsedRegistriesConf, settings: &mut Container
     for entry in &parsed.v1_insecure {
         add_insecure(&mut settings.config, entry, &mut settings.warnings);
     }
+    settings
+        .blocked_registries
+        .extend(parsed.v1_blocked.iter().cloned());
     for registry in &parsed.registries {
         if registry.location.is_empty() {
             settings
@@ -479,10 +496,7 @@ fn apply_registries_conf(parsed: &ParsedRegistriesConf, settings: &mut Container
             add_insecure(&mut settings.config, &host, &mut settings.warnings);
         }
         if registry.blocked {
-            settings.warnings.push(format!(
-                "blocked registry '{}' is not enforced by cang",
-                registry.location
-            ));
+            settings.blocked_registries.push(registry.location.clone());
         }
         let is_hub = normalize_registry_key(&host) == "docker.io";
         for mirror in &registry.mirrors {
@@ -689,6 +703,9 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("unqualified-search"))
         );
-        assert!(settings.warnings.iter().any(|w| w.contains("blocked")));
+        assert_eq!(
+            settings.blocked_registry_for("blocked.local"),
+            Some("blocked.local".to_owned())
+        );
     }
 }

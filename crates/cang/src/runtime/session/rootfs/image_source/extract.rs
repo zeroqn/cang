@@ -267,7 +267,8 @@ impl LayerExtractor {
 
     /// Resolves `rel`'s parent components inside the rootfs, following only
     /// symlinks whose targets stay inside the rootfs. Absolute symlink targets
-    /// and `..` that would leave the rootfs are refused. With `create`, missing
+    /// resolve from the rootfs root; `..` that would leave the rootfs is
+    /// refused. With `create`, missing
     /// parent directories are created as 0755 directories. The final component
     /// is never followed, so callers act on the entry itself (removing a
     /// symlink rather than its target).
@@ -323,15 +324,20 @@ impl LayerExtractor {
                         );
                     }
                     let target = fs::read_link(&candidate)?;
+                    if target.is_absolute() {
+                        // OCI extraction confines an absolute symlink target to the
+                        // rootfs root (RESOLVE_IN_ROOT): `/b` means `<rootfs>/b`.
+                        resolved.clear();
+                    }
                     let mut parts: Vec<OsString> = Vec::new();
                     for component in target.components() {
                         match component {
-                            Component::CurDir => {}
+                            Component::CurDir | Component::RootDir => {}
                             Component::Normal(name) => parts.push(name.to_os_string()),
                             Component::ParentDir => parts.push(OsString::from("..")),
-                            Component::RootDir | Component::Prefix(_) => {
+                            Component::Prefix(_) => {
                                 bail!(
-                                    "layer path '{}' traverses absolute symlink '{}' outside the rootfs",
+                                    "layer path '{}' traverses unsupported symlink prefix '{}'",
                                     rel.display(),
                                     candidate.display()
                                 )
