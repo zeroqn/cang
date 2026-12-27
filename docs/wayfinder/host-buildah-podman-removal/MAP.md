@@ -147,17 +147,7 @@ finds rather than resolved against today's `buildah unshare` shape.
 
 ## Not yet specified
 
-- The cache migration and refusal shape for existing Buildah-backed cache
-  entries and old Buildah local image state: askable once ticket 06 fixes the
-  image store and ticket 07 fixes `cang images`.
-- Whether `cang images remove` needs a new digest guard or one-time cleanup
-  path once Buildah inventory is gone: askable after ticket 06 and ticket 07.
-- Whether `cang unshare` should also replace `podman unshare` in smoke scripts
-  or only in user diagnostics: askable once ticket 04 fixes the helper and
-  ticket 05 fixes the dev/test surface.
-- Which release/CI checks must assert the prebuilt closure before a release, and
-  whether the prebuilt's existing rpath tests change: askable once ticket 05
-  settles the package surfaces.
+None. Tickets 01-07 settled the decisions; remaining details are implementation choices bounded by the Destination arms and ticket answers.
 
 ## Out of scope
 
@@ -178,3 +168,4 @@ finds rather than resolved against today's `buildah unshare` shape.
 - [What exact `cang unshare` contract replaces `podman unshare`?](tickets/04-cang-unshare-contract.md): top-level public `cang unshare -- <command> [args...]`, no shell; reuse exact KeepIdLauncher flags; direct exec inheriting cwd/env/stdio/tty, forward SIGINT/SIGTERM, child exit status; document in help/README/usage/security and replace all `podman unshare` instructions and errors.
 - [Which flake and dev-tool surfaces keep a Buildah or Podman name?](tickets/05-flake-surface-decisions.md): remove `.#podman` and both Buildah/Podman from the devShell; convert all host smoke scripts to cang-native image import and `cang unshare`; prove `.#cang`/`.#cang-rust` closures clean, `nix develop` lacks both commands, smoke runs without them, docs drop `.#podman`, guest `.#container` unchanged.
 - [Which host image-source implementation and cache contract replaces Buildah?](tickets/06-host-image-source-choice.md): pin `kiri-image` at commit 3d37e029 with Apache-2.0 notice; adapt Kiri `untar_in` rules into cang-owned extraction (whiteout char 0:0, user.overlay.opaque, filter trusted.*, keep user.*/security.capability, skip non-FIFO devices on EPERM, ownership and /nix/store rewrite); keep existing btrfs-snapshots digest cache and add a shared kiri-image Store; run extraction/ownership/btrfs/overlay in keep-id namespace; drop image_id/image_local_digest and rename Buildah profile keys; remove RuntimeTool::Buildah.
+- [What is the `cang images` CLI and host-smoke contract once Buildah inventory is gone?](tickets/07-images-cli-and-smoke.md): list columns REPOSITORY TAG DIGEST CACHE PATH with cache + store rows and CACHE=uncached; selectors match reference/digest prefixes only; remove is guarded cache + store record with shared blobs retained; add `cang images import <archive> [--name REF]` for Docker archive/OCI layout and use it plus `cang unshare` in all host smoke scripts.

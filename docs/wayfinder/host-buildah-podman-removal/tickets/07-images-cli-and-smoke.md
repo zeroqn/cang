@@ -1,9 +1,9 @@
 ---
 label: wayfinder:grilling
 title: What is the `cang images` CLI and host-smoke contract once Buildah inventory is gone?
-status: open
+status: resolved
 blocked_by: ["05-flake-surface-decisions", "06-host-image-source-choice"]
-claimed_by:
+claimed_by: "pi (2026-12-27)"
 ---
 
 ## Question
@@ -27,3 +27,33 @@ user-visible surface that depended on Buildah inventory. Decide:
   profile keys are renamed or removed.
 
 Record the decisions; do not implement them here.
+
+## Answer
+
+Settled with bob on 2026-12-27:
+
+- **`cang images list`:** columns `REPOSITORY TAG DIGEST CACHE PATH`. Show cached
+  rootfs entries and store images that are not yet extracted as
+  `CACHE=uncached`. Drop `IMAGE ID`, `BUILDAH`, and all Buildah local-only
+  vocabulary.
+- **Selectors:** `sync` and `remove` match unique repository/tag prefixes and
+  digest prefixes against cache and store images; ambiguous matches fail before
+  work. Drop image-ID-prefix selectors; add no synthetic image ID.
+- **`cang images remove`:** guarded cache + store removal. Remove the btrfs
+  cache entry and the matching store image record only when the recorded digest
+  matches the target digest; skip with a reason when missing or mismatched.
+  Keep shared blobs still referenced by another image. Dry-run and real output
+  report every action.
+- **Host smoke import:** add public `cang images import <archive> [--name REF]`
+  using `kiri-image` archive/OCI-layout import into the shared store. It prints
+  the reference and digest and rejects malformed or oversized archives. Host
+  smoke scripts import the Nix `.#container` archive, launch with `--image REF`
+  and no-pull behavior, and use `cang unshare` for reclaim/re-entry. No host
+  smoke script requires Podman or Buildah.
+- **Docs/errors:** update `docs/images-and-storage.md`, `docs/diagnostics.md`,
+  `docs/build.md`, `README.md`, `docs/usage.md`, and smoke READMEs to remove
+  Buildah inventory/rmi instructions and show the new list, selector, remove,
+  import, and `cang unshare` recipes.
+
+All map tickets are now resolved; implementation can proceed against the
+acceptance arms in `MAP.md`.
