@@ -394,7 +394,11 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
     if env_contract.cang.nix_overlay && env_contract.cang.nix_lower.is_some() && !command.is_empty()
     {
         profiler.measure_result("wait-nix-prep-before-command", || {
-            crate::guest_init::components::nix::user::wait_for_prep()
+            crate::guest_init::components::nix::root::wait_for_block_overlay(
+                std::time::Duration::from_secs(
+                    crate::guest_init::components::env::NIX_WAIT_TIMEOUT_SECS,
+                ),
+            )
         })?;
     }
     profile::clear_guest_profile_env();
