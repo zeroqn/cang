@@ -1,0 +1,7 @@
+setup unshare rc=0 out= err=
+cang unshare -- chown -R 1:1 rc=0 out= err=
+inside stat rc=0 id=1:1
+cang unshare -- rm -rf rc=0 outside_refused=True err=
+cang unshare -- cang disk resize rc=1 out= err=cang: failed to grow the cang workspace disk '/home/dev/disp/.cang-arena-live-421624-1798370718/ws-protected': cang internal: no cang workspace disk at '/home/dev/disp/.cang-arena-live-421624-1798370718/ws-protected': a launch creates '/home/dev/disp/.cang-arena-live-421624-1798370718/ws-protected/workspace.raw', and `cang disk resize --workspace-disk` only grows one that exists - launch cang with that --workspace-disk path first
+
+wsdir outside rm rc=1 refused=True; cang unshare rm rc=0 gone=True

@@ -1,0 +1,8 @@
+COMMAND: /nix/store/yvxxnpcdas9bjfz9vfdlxf4612kmc21i-cang-0.32.7/bin/cang unshare -- true
+CWD: /home/dev/disp/.cang-arena-live-421624-1798370718
+RC: 0 timed_out=False duration_s=0.01 error=
+
+--- STDOUT ---
+
+--- STDERR ---
+

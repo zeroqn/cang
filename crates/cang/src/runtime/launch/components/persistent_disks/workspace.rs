@@ -55,6 +55,58 @@ pub(crate) fn attachment(disk: &WorkspaceDisk) -> DiskAttachment {
     }
 }
 
+/// Validate a `--workspace-disk` directory before any image materialization:
+/// shape first, then owner against the keep-id namespace cang will use.
+pub(crate) fn validate_launch_unit(unit: &Path) -> Result<()> {
+    cang_workspace_disk::workspace::validate_launch_unit(unit)?;
+    if is_block_device(unit) {
+        return Ok(());
+    }
+    let metadata = match std::fs::symlink_metadata(unit) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect '{}'", unit.display()));
+        }
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let owner = metadata.uid();
+    let launcher = crate::runtime::session::supervisor::identity::KeepIdLauncher::from_current_system()?;
+    let expected = launcher.mapped_uid_start().unwrap_or_else(|| launcher.host_uid());
+    if owner == expected {
+        return Ok(());
+    }
+    if owner == launcher.host_uid() {
+        bail!(
+            "workspace disk directory '{}' is owned by uid {} and cang is writing as inner uid 0 in its keep-id namespace; hand it over with `cang unshare -- chown -R 0:0 {}` and launch again, or name a directory that does not exist yet and cang will create it",
+            unit.display(),
+            owner,
+            unit.display()
+        );
+    }
+    if launcher.outer_uid_is_mapped(owner) {
+        bail!(
+            "workspace disk directory '{}' is owned by uid {}, a subordinate id of yours but not the one cang writes as; hand it over with `cang unshare -- chown -R 0:0 {}` and launch again, or name a directory that does not exist yet and cang will create it",
+            unit.display(),
+            owner,
+            unit.display()
+        );
+    }
+    let uid_start = launcher.mapped_uid_start().unwrap_or(0);
+    let gid_start = launcher.mapped_gid_start().unwrap_or(0);
+    bail!(
+        "workspace disk directory '{}' is owned by an id this machine's user namespace cannot see (uid {}), so no unprivileged process here can open it - the directory came from another machine or from an earlier subordinate range. Only a privileged chown can hand it over: `sudo chown -R {}:{} {}`, after which it belongs to cang rather than to you",
+        unit.display(),
+        owner,
+        uid_start,
+        gid_start,
+        unit.display()
+    )
+}
+
 /// Create or validate the workspace disk, in the namespace that owns it.
 pub(crate) fn prepare(path: &Path, request: WorkspaceRequest) -> Result<WorkspaceDisk> {
     if is_block_device(path) {

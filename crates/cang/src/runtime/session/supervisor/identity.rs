@@ -107,6 +107,32 @@ impl KeepIdLauncher {
         })
     }
 
+    pub(crate) fn host_uid(&self) -> u32 {
+        self.host_uid
+    }
+
+    pub(crate) fn mapped_uid_start(&self) -> Option<u32> {
+        self.map
+            .uid_ranges
+            .iter()
+            .find(|range| range.inner_id == 0)
+            .map(|range| range.outer_id)
+    }
+
+    pub(crate) fn mapped_gid_start(&self) -> Option<u32> {
+        self.map
+            .gid_ranges
+            .iter()
+            .find(|range| range.inner_id == 0)
+            .map(|range| range.outer_id)
+    }
+
+    pub(crate) fn outer_uid_is_mapped(&self, outer: u32) -> bool {
+        self.map.uid_ranges.iter().any(|range| {
+            outer >= range.outer_id
+                && u64::from(outer) < u64::from(range.outer_id) + u64::from(range.count)
+        })
+    }
     pub(crate) fn program(&self) -> OsString {
         OsString::from(UNSHARE_PROGRAM)
     }

@@ -144,7 +144,7 @@ impl LaunchPlan {
             options.workspace_format,
         )?;
         if let Some((path, _)) = &workspace_disk {
-            cang_workspace_disk::workspace::validate_launch_unit(path)?;
+            workspace::validate_launch_unit(path)?;
         }
         let workspace_server = options.workspace_serve;
         let workspace_relay = resolve_workspace_relay(

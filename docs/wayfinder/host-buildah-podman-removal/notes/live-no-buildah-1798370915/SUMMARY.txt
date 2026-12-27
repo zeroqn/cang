@@ -1,0 +1,18 @@
+LIVE-ARM-EVIDENCE FAIL local imported image launch under pull-policy probe did not succeed; import.rc missing or nonzero (got 1); sync.rc missing or nonzero (got 1); launch-block.rc missing or nonzero (got 1); launch-host-overlay.rc missing or nonzero (got 1); launch-ws.rc missing or nonzero (got 1); unshare-resize.rc missing or nonzero (got 1); import log lacks imported reference or sha256 digest; imported unextracted store row not listed as CACHE uncached before sync; synced image row not listed as cached after images sync; btrfs-snapshots cache entry rootfs/metadata/1775 proof failed: {'cache_rootfs_dir_present': '0', 'cache_metadata_present': '0', 'nix_store_mode': ''}; block-lower arm guest probe failed: {}; block-lower arm guest /nix is not overlay over /run/cang/nix-lower: ; block-lower arm guest /run/cang/nix-lower mount missing
+{
+  "run_id": "20261227T111636Z-421624",
+  "timestamp": "2026-12-27T11:25:18Z",
+  "preflight_ok": true,
+  "notes_write_attempted": true,
+  "notes_write_ok": true,
+  "path_has_buildah": false,
+  "path_has_podman": false,
+  "path_nonvacuity_which_ok": true,
+  "campaign_dir": "/home/dev/disp/.cang-arena-live-421624-1798370718",
+  "trap_control_ok": true,
+  "pull_policy_mode": "local-image-no-flag",
+  "pull_policy_flag_advertised": false,
+  "pull_policy_args": [],
+  "trap_cang_hits": 0,
+  "pull_policy_local_launch_ok": false
+}

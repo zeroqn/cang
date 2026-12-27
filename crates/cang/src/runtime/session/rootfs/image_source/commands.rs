@@ -25,7 +25,7 @@ const STAGING_DIR: &str = ".staging";
 /// decompressed tar stream. Normal large images fit below this; a sparse or
 /// streaming bomb is refused from metadata or the capped reader before the
 /// store grows without bound.
-const MAX_IMAGE_ARCHIVE_BYTES: u64 = 8 << 30;
+const MAX_IMAGE_ARCHIVE_BYTES: u64 = 64 << 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ImageCacheCommand {
