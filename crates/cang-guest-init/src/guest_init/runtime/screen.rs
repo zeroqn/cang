@@ -363,6 +363,17 @@ mod tests {
         assert_eq!(model.size(), (6, 30));
     }
 
+    /// A wide character whose continuation cell is cut off by a shrinking
+    /// resize must not panic when the next byte overwrites its last column.
+    #[test]
+    fn a_shrinking_resize_does_not_panic_on_a_wide_char_at_the_last_column() {
+        let mut model = ScreenModel::inline(4, 6, 0);
+        model.record("abcd中".as_bytes());
+        model.resize(4, 5);
+        model.record(b"x");
+        assert_eq!(model.size(), (4, 5));
+    }
+
     #[test]
     fn the_worker_applies_every_batch_before_answering_a_snapshot() {
         let mut model = ScreenModel::spawned(4, 20, 10);
