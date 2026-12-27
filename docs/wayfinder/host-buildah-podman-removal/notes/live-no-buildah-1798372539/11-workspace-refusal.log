@@ -1,9 +1,0 @@
-COMMAND: /nix/store/ki8cvkf63z2nk58az89ycfk5zrgj9qvv-cang-0.32.7/bin/cang --workspace-disk /home/dev/disp/.cang-arena-live-489051-1798371899/refusal-owned -- true
-CWD: /home/dev/disp/.cang-arena-live-489051-1798371899
-RC: 1 timed_out=False duration_s=0.01 error=
-
---- STDOUT ---
-
---- STDERR ---
-cang: workspace disk directory '/home/dev/disp/.cang-arena-live-489051-1798371899/refusal-owned' is owned by uid 165537, a subordinate id of yours but not the one cang writes as; hand it over with `cang unshare -- chown -R 0:0 /home/dev/disp/.cang-arena-live-489051-1798371899/refusal-owned` and launch again, or name a directory that does not exist yet and cang will create it
-

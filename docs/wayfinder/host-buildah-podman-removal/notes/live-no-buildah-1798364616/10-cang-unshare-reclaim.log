@@ -1,9 +1,0 @@
-setup unshare rc=0 out= err=
-cang unshare -- chown -R 1:1 rc=0 out= err=
-inside stat rc=0 id=1:1
-cang unshare -- rm -rf rc=0 outside_refused=True err=
-cang unshare -- cang disk resize rc=0 out=Resize device id 1 (/dev/vda) from 2.00GiB to max
-resized-workspace-disk	/home/dev/disp/.cang-arena-live-332937-1798364107/ws-protected	3221225472
- err=[2026-12-27T09:43:34.607312Z ERROR init_or_kernel] Warning: dummy interface socket failed
-
-wsdir outside rm rc=1 refused=True; cang unshare rm rc=0 gone=True

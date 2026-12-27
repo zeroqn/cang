@@ -1,9 +1,0 @@
-COMMAND: /nix/store/ki8cvkf63z2nk58az89ycfk5zrgj9qvv-cang-0.32.7/bin/cang images sync localhost/cang:arena-371899
-CWD: /home/dev/disp/.cang-arena-live-489051-1798371899
-RC: 0 timed_out=False duration_s=67.50 error=
-
---- STDOUT ---
-synced	localhost/cang:arena-371899	sha256:c1917122c1d5addef460601bd288e002e7310b60cd8448686b8020d227cb061b	sha256-c1917122c1d5addef460601bd288e002e7310b60cd8448686b8020d227cb061b	miss-populated	/home/dev/disp/.cang-arena-live-489051-1798371899/state/cang/microvm/images/btrfs-snapshots/sha256-c1917122c1d5addef460601bd288e002e7310b60cd8448686b8020d227cb061b
-
---- STDERR ---
-
