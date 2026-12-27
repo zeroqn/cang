@@ -723,7 +723,15 @@ fn proxy_stdin(
             Err(err) => return Err(err).context("failed to read host terminal stdin"),
         };
         let mut output = Vec::with_capacity(n);
-        if filter.push(&buf[..n], &mut output) {
+        let detached = filter.push(&buf[..n], &mut output);
+        if stdin_is_tty {
+            // A terminal pty that hits EOF under a launcher such as `script`
+            // hands the reader a NUL byte before EOF; it is not a keystroke and
+            // must not be forwarded into the guest terminal (where echo would
+            // put it in front of the command's own first line).
+            output.retain(|byte| *byte != 0);
+        }
+        if detached {
             write_host_input_data_to_guest(
                 &sink,
                 &input_policy,

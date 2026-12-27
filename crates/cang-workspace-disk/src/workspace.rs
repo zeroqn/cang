@@ -346,6 +346,16 @@ pub fn prepare_with_runner(
     })
 }
 
+/// Validate a `--workspace-disk` path's unit before a launch creates any other
+/// state beside it: a symlink, a regular file, or a directory owned by another id
+/// is refused with the same message `prepare` gives, without creating state.
+pub fn validate_launch_unit(unit: &Path) -> Result<()> {
+    if block_device_size(unit)?.is_some() {
+        return Ok(());
+    }
+    unit_dir(unit, false)
+}
+
 /// Create the directory the image lives in, or accept the one that is there.
 ///
 /// Three things are refused, and each for a reason the caller can act on: a symlink

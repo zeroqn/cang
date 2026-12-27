@@ -143,6 +143,9 @@ impl LaunchPlan {
             &workspace_dir,
             options.workspace_format,
         )?;
+        if let Some((path, _)) = &workspace_disk {
+            cang_workspace_disk::workspace::validate_launch_unit(path)?;
+        }
         let workspace_server = options.workspace_serve;
         let workspace_relay = resolve_workspace_relay(
             options.workspace_relay,
@@ -1455,10 +1458,10 @@ mod tests {
         let workspace = dir.path().join("project");
         let home = dir.path().join("home");
         let source = dir.path().join("host-dir");
-        let disk = dir.path().join("work.raw");
+        let disk = dir.path().join("work");
         fs::create_dir_all(&workspace).expect("workspace should exist");
         fs::create_dir_all(&source).expect("source dir");
-        fs::write(&disk, "").expect("image file");
+        fs::create_dir_all(&disk).expect("workspace disk directory");
 
         for target in ["/workspace", "/workspace/config.json"] {
             let mut options = runtime_options();

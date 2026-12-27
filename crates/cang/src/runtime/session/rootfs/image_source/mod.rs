@@ -263,7 +263,7 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
         })
         .context("failed to verify cang's image source")?;
 
-    let resolved = profile.measure_result("task_rootfs_materialization:image_probe", || {
+    let resolved = profile.measure_result("task_rootfs_materialization:image_resolve", || {
         source.resolve(selection, image_cache_root)
     })?;
     let mut invalid_cached_entry = false;

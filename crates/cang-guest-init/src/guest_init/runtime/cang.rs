@@ -388,6 +388,15 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
         }
     })?;
 
+    // A trailing command is a scripted launch: its first command expects `/nix`
+    // to be composed already. Interactive shells keep the fast enter path and
+    // let the background prep finish while the prompt is drawn.
+    if env_contract.cang.nix_overlay && env_contract.cang.nix_lower.is_some() && !command.is_empty()
+    {
+        profiler.measure_result("wait-nix-prep-before-command", || {
+            crate::guest_init::components::nix::user::wait_for_prep()
+        })?;
+    }
     profile::clear_guest_profile_env();
     profiler.report_before_exec()?;
     let _pulse = match env_contract.pulse.as_ref() {
