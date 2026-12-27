@@ -84,7 +84,7 @@ Options:
                              (default: $CANG_BIN or nix build .#cang)
       --guest-init <path>    guest-init override (default: $CANG_GUEST_INIT, else
                              nix build .#cang-musl -> bin/cang-guest-init)
-      --container <path>     OCI archive to load, or an already-loaded image
+      --container <path>     OCI archive to import, or an already-imported image
                              reference (default: nix build .#container)
       --out-dir <path>       output root (default: .smoke/zg-vulkan-cang/<ts>).
                              Must be on btrfs: cang's only implemented task-rootfs
@@ -224,7 +224,7 @@ echo "render helper:  ${helper_resolved:-<missing>}"
 echo "out-dir:        $out_dir"
 echo "reclaim:        cang unshare -- rm -rf $out_dir"
 
-# ---- one hermetic store, image loaded once --------------------------------
+# ---- one hermetic store, image imported once ------------------------------
 # An OCI archive path is imported once into cang's shared image store under the
 # out-dir.
 #
@@ -233,7 +233,27 @@ echo "reclaim:        cang unshare -- rm -rf $out_dir"
 if [ -z "$container_ref" ]; then
   container_ref="$(nix build "$repo_root#container" --no-link --print-out-paths)"
 fi
-if [[ "$container_ref" == /* ]]; then
+image_in_store() { # image_in_store <reference>
+  local ref="$1"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list 2>/dev/null |
+    awk -v ref="$ref" '
+      NR == 1 { next }
+      {
+        row = $1 ":" $2
+        if ($2 == "<none>" || $2 == "<unknown>") row = $1
+        if (row == ref || $1 == ref) found = 1
+        else if (ref ~ /^sha256:/ && substr(ref, 8, 12) == $3) found = 1
+        else if (ref ~ /@sha256:/) {
+          split(ref, parts, "@")
+          if ($1 == parts[1] && substr(parts[2], 8, 12) == $3) found = 1
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    '
+}
+
+if [ -f "$container_ref" ] || [ -d "$container_ref" ]; then
   echo "importing image archive $container_ref into cang's shared image store"
   env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" TMPDIR="$out_dir/tmp" \
     "$cang_bin" images import "$container_ref" --name localhost/cang:latest \
@@ -244,8 +264,7 @@ if [[ "$container_ref" == /* ]]; then
   container_ref="localhost/cang:latest"
 else
   echo "using already-imported image $container_ref"
-  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
-    "$cang_bin" images list | grep -q . || die "image $container_ref is not in cang's shared image store
+  image_in_store "$container_ref" || die "image $container_ref is not in cang's shared image store
        import it first:
          cang images import <archive> --name $container_ref"
 fi

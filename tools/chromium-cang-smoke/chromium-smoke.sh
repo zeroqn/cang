@@ -212,9 +212,8 @@ for required_btrfs_dir in "$state_home"; do
 done
 backend="btrfs-snapshot"
 
-# Image: build the flake container (which runs image wrapper checks) and load
-# the OCI archive into a hermetic storage, never the host's ambient
-# ~/.config/containers/storage.conf (which may point at a broken btrfs path).
+# Image: build the flake container (which runs image wrapper checks) and import
+# the archive into cang's shared image store, never a host container store.
 if [ -z "$container_ref" ]; then
   container_path="$(nix build "$repo_root#container" --no-link --print-out-paths)"
   container_ref="$container_path"

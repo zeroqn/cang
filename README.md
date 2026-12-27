@@ -403,12 +403,15 @@ Show the CLI help:
 nix develop --command cargo run -p cang -- --help
 ```
 
-Build the image and the cang binary, then load the image and run a task:
+Build the cang binary, then build the guest image and import it into cang's
+shared image store before running a task. `nix build .#container` produces a
+Docker image archive (`cang.tar.gz`); `cang images import` loads it directly
+without host container tooling:
 
 ```bash
-nix build .#container
-podman load < result
 nix build .#cang
+nix build .#container -o container
+./result/bin/cang images import ./container --name localhost/cang:latest
 ./result/bin/cang -- bash -lc 'echo ok'
 ```
 
@@ -864,10 +867,9 @@ cold `cargo build --workspace --all-targets` spends 20 s linking rather than
 `CARGO_TARGET_<TRIPLE>_LINKER`, so a link in a guest and a link in `nix develop`
 are the same command.
 
-Container task launches use Podman `--userns=keep-id`; libkrun task launches
-use cang's keep-id helper namespace to provide the same `/workspace` ownership
-contract for the guest dev user. The `--root` flag keeps the final shell as
-root, but does not otherwise change the persistent host mount layout.
+Task launches use cang's keep-id helper namespace to provide the `/workspace`
+ownership contract for the guest dev user. The `--root` flag keeps the final
+shell as root, but does not otherwise change the persistent host mount layout.
 
 ---
 

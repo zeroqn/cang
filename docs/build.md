@@ -251,12 +251,13 @@ goes to the input instead of the checkout:
 - `.#container-lib-policy-seccomp-json`: install the pinned
   `containers/container-libs` `common/pkg/seccomp/seccomp.json` policy at
   `share/containers/seccomp.json` for downstream flakes or image reuse.
-- `.#container`: cang Podman image archive named `localhost/cang:latest`;
-  includes rootless Podman tooling such as Podman, crun, netavark,
-  aardvark-dns, passt, and docker-compose, and Nix formatting tooling such as
-  `nixfmt`. Host image loading uses `cang images import <archive>`; the
-  devShell and flake outputs expose no host Podman or image-build package, so
-  downstream flakes take Podman from nixpkgs directly when needed.
+- `.#container`: cang guest image archive (`cang.tar.gz`, a Docker archive)
+  named `localhost/cang:latest`; includes rootless Podman tooling such as
+  Podman, crun, netavark, aardvark-dns, passt, and docker-compose, and Nix
+  formatting tooling such as `nixfmt`. Host image loading uses
+  `cang images import <archive>`; the devShell and flake outputs expose no host
+  Podman or image-build package, so downstream flakes take Podman from nixpkgs
+  directly when needed.
 
 ### Image layer layout
 
@@ -286,15 +287,18 @@ Two kinds of content are deliberately not in that shared bottom layer:
 
 Anything else version-coupled belongs in `compatLayerPaths`, not in the base rest.
 
-Keep a GC root for any image you build and load: an unrooted `nix build` output
-that `podman load` has consumed is not protected, so `nix-collect-garbage` can
-delete the layer store paths that the image's `/usr/lib/cang-*` symlinks point
-into. The loaded image keeps working from the podman graph while the guest
-silently falls back to the next `LIBVA_DRIVERS_PATH` entry - with a dangling
-`/usr/lib/cang-va-runtime` the guest's VA driver loses cang's encode patch and
-every `h264_vaapi` encode stalls at `frame= 0`. Build with
-`nix build .#container -o <path outside the store>` and keep that symlink
-(see `docs/wayfinder/guest-vaapi-video/notes/encode-measurement-hazards.md`).
+Keep a GC root for the image archive until you import it: an unrooted
+`nix build .#container` output is not protected, so `nix-collect-garbage` can
+delete `cang.tar.gz` before `cang images import` reads it. Build with
+`nix build .#container -o <path outside the store>` and keep that symlink until
+the import succeeds. Once imported, the image lives in cang's shared image store
+and digest-keyed btrfs snapshot cache under its state root, so collecting the
+flake output no longer affects it. If the guest reports a dangling
+`/usr/lib/cang-va-runtime`, the image is stale or was built without that layer:
+rebuild and re-import it. A dangling `/usr/lib/cang-va-runtime` makes the
+guest's VA driver lose cang's encode patch and every `h264_vaapi` encode stalls
+at `frame= 0` (see
+`docs/wayfinder/guest-vaapi-video/notes/encode-measurement-hazards.md`).
 
 ## Host VA-API driver override (opt-in)
 

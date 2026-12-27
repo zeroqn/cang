@@ -164,8 +164,9 @@ result of the embeddings rather than their side effects.
   environment, the ICD manifests) and `evidence/zg-vulkaninfo.txt`; a guest
   started without `--gpu=drm` has no venus ICD at all.
 - **`zg-model-local` fails**: the image's `~/.zvec-grep/models` link is dangling —
-  a collected GC root, so the image build has to be rooted (`nix build
-  .#container -o <path outside the store>`) and kept.
+  the image is stale or incomplete, so rebuild and re-import it (`nix build
+  .#container -o <path outside the store>`, then `cang images import <path>
+  --name localhost/cang:latest`).
 - **`zg-throughput` fails while every device line passes**: the run used venus but
   spent the time somewhere else — check the index log for a long
   shader-compilation phase, and whether `--min-tokens-per-second` is simply too

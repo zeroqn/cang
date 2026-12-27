@@ -201,11 +201,11 @@ happen to succeed.
 - **`--skip-chromium` first.** If only one arm fails, the other's evidence tells
   you whether the GPU path was alive at all.
 - **Arm 2 hangs at `frame= 0`**: read `evidence/vaapi-guest-driver.txt`. An empty
-  or unresolved driver means the image's `/usr/lib/cang-va-runtime` layer is a
-  dangling store symlink (a collected GC root), so libva fell through to the
-  unpatched mesa runtime - the encode then stalls identically for every cang
-  build. Root the image build (`nix build .#container -o <path outside the
-  store>`) and keep the symlink.
+  or unresolved driver means the image's `/usr/lib/cang-va-runtime` layer is
+  missing or dangling, so libva fell through to the unpatched mesa runtime - the
+  encode then stalls identically for every cang build. Rebuild the image and
+  re-import it (`nix build .#container -o <path outside the store>`, then
+  `cang images import <path> --name localhost/cang:latest`).
 - **`vaapi-profiles` fails with `VAProfileNone` only**: the request never reached
   the renderer (vrend's video path was not enabled), not a guest kernel problem.
 - **`vaapi-psnr-*` fails on `u`/`v` only**: the chroma-plane class of bug.

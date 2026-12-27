@@ -19,7 +19,6 @@ shift 2
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cang_bin="${CANG_BIN:?set CANG_BIN to the cang binary under test}"
 image="${CANG_IMAGE:-localhost/cang:latest}"
-storage_conf="${CONTAINERS_STORAGE_CONF:?set CONTAINERS_STORAGE_CONF}"
 mem="${CANG_MEM_GIB:-4}"
 timeout_seconds="${CANG_BOOT_TIMEOUT:-900}"
 
@@ -51,7 +50,6 @@ console="$camp/logs/cang-$label.console"
 echo "== boot $label" >&2
 ( cd "$camp/launch/$label" \
     && env XDG_CONFIG_HOME="$camp/config" XDG_STATE_HOME="$camp/state" \
-       CONTAINERS_STORAGE_CONF="$storage_conf" \
        CANG_IMAGE="$image" \
        CANG_PROTO_EXTRA_DISK="$camp/tree.raw" \
        timeout "$timeout_seconds" \

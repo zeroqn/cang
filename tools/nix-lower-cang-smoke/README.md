@@ -48,8 +48,8 @@ is invisible to the host, and the host is what scores the run.
 nix develop --command tools/nix-lower-cang-smoke/nix-lower-smoke.sh \
   --out-dir /home/dev/disp/nix-lower-smoke/run1
 
-# reuse an image that is already loaded (the load is the slow part):
-CONTAINERS_STORAGE_CONF=/path/to/store/storage.conf \
+# reuse an image already imported into cang's shared image store (the import is
+# the slow part):
 nix develop --command tools/nix-lower-cang-smoke/nix-lower-smoke.sh \
   --container localhost/cang:latest --out-dir /home/dev/disp/nix-lower-smoke/run2
 ```

@@ -99,7 +99,6 @@ data = bytearray(200 * 1024)
 data[0x10040:0x10048] = b"_BHRfS_M"
 open(sys.argv[1], "wb").write(data)
 PY
-printf '[storage]\n' > "$work/storage.conf"
 mkdir -p "$work/nonbtrfs"
 
 # A btrfs directory for --out-dir (cang's task-rootfs backend needs one) and for
@@ -124,7 +123,7 @@ for candidate in /dev/shm/cang-selftest-$$ "$work/nonbtrfs"; do
 done
 
 common=(--cang "$work/bin/cang" --image localhost/cang:latest
-        --storage-conf "$work/storage.conf" --out-dir "$campaign" --mem 4
+        --out-dir "$campaign" --mem 4
         --root-image "$work/root.raw" --root-image-label CANG_ROOT
         --root-image-id d6d24c30a115 --expect-root-entries 4580
         --rendezvous-path /cang-share --min-walk-ratio 2.0
@@ -192,20 +191,20 @@ echo "== phase 3: every refusal path"
 expect_refuse "unknown-arm" "bogus" "an unknown arm is refused" --print-plan --arms boot,bogus
 expect_refuse "relative-path" "--root-image=root.raw" "a relative artifact path is refused" \
   --dry-run --arms boot --root-image root.raw --cang "$work/bin/cang" \
-  --image x --storage-conf "$work/storage.conf" --out-dir "$campaign" --mem 4
+  --image x --out-dir "$campaign" --mem 4
 expect_refuse "missing-input" "--min-walk-ratio" "arm compare without --min-walk-ratio is refused" \
   --dry-run --arms compare --cang "$work/bin/cang" --image x \
-  --storage-conf "$work/storage.conf" --out-dir "$campaign" --mem 4 \
+  --out-dir "$campaign" --mem 4 \
   --root-image "$work/root.raw" --root-image-label L --expect-root-entries 4580
 expect_refuse "missing-input" "--task" "arm session without --task is refused" \
   --dry-run --arms session --cang "$work/bin/cang" --image x \
-  --storage-conf "$work/storage.conf" --out-dir "$campaign" --mem 4
+  --out-dir "$campaign" --mem 4
 expect_refuse "missing-input" "--rendezvous-path" "arm compose without --rendezvous-path is refused" \
   --dry-run --arms compose --cang "$work/bin/cang" --image x \
-  --storage-conf "$work/storage.conf" --out-dir "$campaign" --mem 4 \
+  --out-dir "$campaign" --mem 4 \
   --root-image "$work/root.raw" --root-image-label L --expect-root-entries 4580
 expect_refuse "bad-mem" "four" "a non-numeric --mem is refused" --dry-run --arms boot \
-  --cang "$work/bin/cang" --image x --storage-conf "$work/storage.conf" \
+  --cang "$work/bin/cang" --image x \
   --out-dir "$campaign" --mem four --root-image "$work/root.raw" --root-image-label L
 expect_refuse "root-image-missing" "absent.raw" "a missing root image is refused" --dry-run \
   --arms boot "${common[@]}" --root-image "$work/absent.raw"
@@ -325,7 +324,7 @@ if [ -n "$btrfs_root" ] && [ -n "$nonbtrfs" ]; then
   harness_campaign="$btrfs_root/selftest-harness-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   FAKE_CANG_IMAGE_EXISTS=1 "$run" --arms boot,refusals \
     --cang "$work/bin/cang" --image localhost/cang:latest \
-    --storage-conf "$work/storage.conf" --out-dir "$harness_campaign" --mem 4 \
+    --out-dir "$harness_campaign" --mem 4 \
     --root-image "$work/root.raw" --root-image-label CANG_ROOT \
     --non-btrfs-dir "$nonbtrfs" --empty-root-image "$work/empty.raw" \
     >"$work/harness.out" 2>&1

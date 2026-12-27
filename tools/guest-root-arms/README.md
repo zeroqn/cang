@@ -47,7 +47,6 @@ nix develop /home/dev/cang/cang-rootblk --command \
   tools/guest-root-arms/run-arms.sh \
     --cang /path/to/cang \
     --image localhost/cang:latest \
-    --storage-conf /path/to/storage.conf \
     --out-dir "$camp/run1" \
     --root-image /path/to/root-farm.raw \
     --root-image-label CANG_ROOT \

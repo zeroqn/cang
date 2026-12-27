@@ -44,8 +44,8 @@ Options:
   --cang <path>         cang binary, wrapper script, or package prefix
                         (default: $CANG_BIN or nix build .#cang)
   --guest-init <path>   cang-guest-init to run (default: .#cang-musl's)
-  --container <path>    OCI archive to load, or an already-loaded image reference
-                        (default: localhost/cang:latest must be loaded)
+  --container <path>    OCI archive to import, or an already-imported image reference
+                        (default: localhost/cang:latest must be imported)
   --out-dir <path>      output root (default: .smoke/registry-cang/<ts>)
   --mem <gib>           guest memory (default: 4)
   --timeout <secs>      per-VM timeout (default: 600)
@@ -104,9 +104,9 @@ if [ -z "$container_ref" ]; then
   [ -n "$container_ref" ] || die "could not build $repo_root#container; pass --container <archive>"
 fi
 
-# A run builds a task root image (tens of GB) and, when it has to make its own
-# containers storage, an unpacked graphroot beside it. Running out of space half
-# way leaves both behind and reports a failure that is not cang's.
+# A run builds a task root image (tens of GB) and cang's shared image store and
+# btrfs snapshot cache beside it. Running out of space half way leaves both
+# behind and reports a failure that is not cang's.
 min_free_gb="${CANG_SMOKE_MIN_FREE_GB:-20}"
 free_gb="$(df -Pk "$out_dir" | awk 'NR==2 {print int($4/1048576)}')"
 [ "${free_gb:-0}" -ge "$min_free_gb" ] ||
@@ -117,6 +117,27 @@ command -v script >/dev/null 2>&1 || die "script(1) is not on PATH (util-linux)"
 command -v python3 >/dev/null 2>&1 || die "python3 is not on PATH (the stub service is python)"
 
 mkdir -p "$out_dir/config/cang"
+
+image_in_store() { # image_in_store <reference>
+  local ref="$1"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list 2>/dev/null |
+    awk -v ref="$ref" '
+      NR == 1 { next }
+      {
+        row = $1 ":" $2
+        if ($2 == "<none>" || $2 == "<unknown>") row = $1
+        if (row == ref || $1 == ref) found = 1
+        else if (ref ~ /^sha256:/ && substr(ref, 8, 12) == $3) found = 1
+        else if (ref ~ /@sha256:/) {
+          split(ref, parts, "@")
+          if ($1 == parts[1] && substr(parts[2], 8, 12) == $3) found = 1
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    '
+}
+
 if [ -n "$container_ref" ] && [ -f "$container_ref" ]; then
   say "importing image archive $container_ref"
   env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
@@ -127,12 +148,10 @@ if [ -n "$container_ref" ] && [ -f "$container_ref" ]; then
   }
   container_ref="localhost/cang:latest"
 elif [ -n "$container_ref" ]; then
-  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
-    "$cang_bin" images list | grep -q . || die "image $container_ref is not in cang's shared image store"
+  image_in_store "$container_ref" || die "image $container_ref is not in cang's shared image store"
 else
   container_ref="localhost/cang:latest"
-  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
-    "$cang_bin" images list | grep -q . || die "no --container given and $container_ref is not imported;
+  image_in_store "$container_ref" || die "no --container given and $container_ref is not imported;
        import it first: cang images import \$(nix build $repo_root#container --no-link --print-out-paths) --name localhost/cang:latest"
 fi
 
@@ -388,9 +407,9 @@ stop_pid "$foreign_pid"
 kill "$serve_pid" 2>/dev/null || true
 "$cang_bin" registry stop >/dev/null 2>&1 || true
 
-# The task root image and an unpacked containers graphroot are tens of GB each;
-# a passing run keeps the evidence and gives the disk back. A failing run keeps
-# everything, because that is what gets investigated.
+# The task root image, shared image store and snapshot cache are tens of GB
+# each; a passing run keeps the evidence and gives the disk back. A failing run
+# keeps everything, because that is what gets investigated.
 if [ "$fail" -eq 0 ] && [ "${CANG_SMOKE_KEEP_STATE:-0}" != 1 ]; then
   "$cang_bin" unshare -- rm -rf "$out_dir/state" "$out_dir/arms" 2>/dev/null || true
   rm -rf "$out_dir/boot-contract" "$out_dir/boot-off" 2>/dev/null || true

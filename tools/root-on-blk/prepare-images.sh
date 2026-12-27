@@ -12,7 +12,7 @@
 #
 # mkfs.btrfs runs inside cang's keep-id user namespace (`cang unshare --`), the
 # same namespace cang's own /nix lower uses: the source tree is owned by the
-# container subuid and only appears writable/readable as root in that namespace.
+# image subuid and only appears writable/readable as root in that namespace.
 set -euo pipefail
 
 camp="${1:?usage: prepare-images.sh <campaign-dir> <image-rootfs>}"

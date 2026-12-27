@@ -34,9 +34,9 @@ gets an arm here:
 Two boots: `boot-contract` with `--registry auto` (the daemon it starts is what the
 arms talk to), and `boot-off` with `--registry off`.
 
-A run needs about 20 GB free (a task root image plus an unpacked containers
-storage) and checks before starting; on success it reclaims those and keeps the
-logs, so evidence survives without leaving 100 GB behind.
+A run needs about 20 GB free (a task root image plus cang's shared image store
+and btrfs snapshot cache) and checks before starting; on success it reclaims
+those and keeps the logs, so evidence survives without leaving 100 GB behind.
 
 ## Evidence
 

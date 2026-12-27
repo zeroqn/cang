@@ -529,25 +529,25 @@ GPU smokes (chromium, virglrenderer, zg-vulkan). The block-lower smoke runs with
 blocking a release (the region-spanning descriptor fault that caused it is fixed
 in `deps/libkrun`, and the flag can be dropped once a run is clean without it);
 every other check in it is cang's own and fails the release. Its output root must be on btrfs (cang's only
-task-rootfs backend snapshots the graphroot), so point
+task-rootfs backend is btrfs-snapshot and keeps its image cache on the state
+root), so point
 `CANG_RELEASE_SMOKE_DIR` at one when the checkout itself is not:
 `CANG_RELEASE_SMOKE_DIR=/home/dev/disp/release-smoke just release 0.19.2`.
 
 The checkout's own `.smoke/` is on whatever filesystem the repo is, which on a
-typical host is **not** btrfs — the release then dies inside the smoke's
-`podman load` with
+typical host is **not** btrfs — the release then dies in the smoke's btrfs
+preflight with
 
 ```
-Error: configure storage: ".../container-storage/graph/btrfs" is not on a
-btrfs filesystem: prerequisites for driver not satisfied (wrong filesystem?)
+<out-dir> is on <fs>; cang's only task-rootfs backend is btrfs-snapshot and it needs btrfs
 ```
 
-(the cang image's `storage.conf` selects the btrfs driver). `findmnt -t btrfs`
-names the candidates; the rootless Podman graphroot is one, and a directory beside
-it works. The smoke needs roughly 10-15 GiB there, and it keeps a container store
-of its own under the out-dir: `du -sh` over-reports its size on btrfs (shared
+`findmnt -t btrfs` names the candidates; any directory on one works. The smoke
+needs roughly 10-15 GiB there, and it keeps cang's shared image store and btrfs
+snapshot cache under the out-dir: `du -sh` over-reports its size on btrfs (shared
 extents), while `df` shows what was actually released, and the directory only
-goes away with `cang unshare -- rm -rf` because its layer subvolumes are read-only.
+goes away with `cang unshare -- rm -rf` because its rootfs entries are
+subuid-owned.
 When a binary cannot be resolved at all, the smoke's
 `logs/resolve-<attr>.log` holds nix's own output for that build.
 
