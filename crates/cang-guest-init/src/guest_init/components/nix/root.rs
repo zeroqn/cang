@@ -5,7 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::guest_init::command;
 use crate::guest_init::components::env::{
@@ -525,19 +525,96 @@ fn mount_block_lower(
     }
     let options = overlay_options(mount, &contract.upperdir, &contract.workdir);
     profiler.measure_result(PROFILE_MOUNT_BLOCK_OVERLAY, || {
-        command::run(
-            "mount",
-            &["-t", "overlay", "overlay", "-o", &options, "/nix"],
-        )
-        .with_context(|| {
-            format!(
-                "failed to mount the guest /nix overlay lowerdir='{}' upperdir='{}' workdir='{}'",
-                mount.display(),
-                contract.upperdir.display(),
-                contract.workdir.display()
+        // The root-image init binds the prepared root's /nix into the composed
+        // root so the init blob can reach the store before the guest runs; when
+        // the guest composes its own overlay, detach that bootstrap bind so /nix
+        // has exactly one mount, then mount the overlay with the syscall (the
+        // mount binary lives on the store the bind provides).
+        if findmnt(Path::new("/nix"))? {
+            // SAFETY: valid NUL-terminated path constant; MNT_DETACH is safe.
+            let rc = unsafe { libc::umount2(c"/nix".as_ptr(), libc::MNT_DETACH) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINVAL) {
+                    return Err(err).context("failed to detach the bootstrap /nix bind");
+                }
+            }
+        }
+        let data = std::ffi::CString::new(options.as_str())
+            .map_err(|_| anyhow!("overlay options contain an interior NUL byte"))?;
+        // SAFETY: valid NUL-terminated strings and a valid options buffer for
+        // the duration of the call.
+        let rc = unsafe {
+            libc::mount(
+                c"overlay".as_ptr(),
+                c"/nix".as_ptr(),
+                c"overlay".as_ptr(),
+                0,
+                data.as_ptr().cast(),
             )
-        })
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to mount the guest /nix overlay lowerdir='{}' upperdir='{}' workdir='{}'",
+                    mount.display(),
+                    contract.upperdir.display(),
+                    contract.workdir.display()
+                )
+            });
+        }
+        Ok(())
     })
+}
+
+/// Wait until the guest-composed block lower has `/nix` mounted as its overlay,
+/// or fail fast if the prep worker reports failure. This is the readiness a
+/// scripted command needs (mount present and usable); the daemon handshake
+/// continues in the background.
+pub(in crate::guest_init) fn wait_for_block_overlay(timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if block_overlay_is_mounted()? {
+            return Ok(());
+        }
+        let status = status::read_status(Path::new(NIX_STATUS_PATH))?;
+        if status.state == NixPrepState::Failed {
+            bail!(
+                "internal /nix overlay prep failed: {}",
+                status.error.as_deref().unwrap_or("unknown error")
+            );
+        }
+        if let Some(pid) = status.pid
+            && !crate::guest_init::process::pid_alive(pid)
+        {
+            bail!(
+                "internal /nix overlay prep exited before composing /nix (status={})",
+                NIX_STATUS_PATH
+            );
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out waiting for the guest /nix overlay mount");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn block_overlay_is_mounted() -> Result<bool> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .context("failed to read /proc/self/mountinfo")?;
+    Ok(mountinfo.lines().any(|line| {
+        let Some((left, right)) = line.split_once(" - ") else {
+            return false;
+        };
+        let mount_point = left.split_whitespace().nth(4);
+        let mut right_fields = right.split_whitespace();
+        let fs_type = right_fields.next();
+        let _source = right_fields.next();
+        let super_options = right_fields.next().unwrap_or("");
+        mount_point == Some("/nix")
+            && fs_type == Some("overlay")
+            && super_options.contains("lowerdir=/run/cang/nix-lower")
+    }))
 }
 
 fn overlay_options(lower_dir: &Path, upper_dir: &Path, work_dir: &Path) -> String {

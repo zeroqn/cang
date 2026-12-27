@@ -83,6 +83,10 @@ pub(crate) fn run_image_command(command: ImageCacheCommand) -> Result<String> {
     session::run_image_command(command)
 }
 
+pub(crate) fn run_unshare_command(command: Vec<OsString>) -> Result<ExitCode> {
+    session::run_unshare_command(command)
+}
+
 pub(crate) fn run_disk_command(
     command: DiskCommand,
     options: DiskMaintenanceOptions,

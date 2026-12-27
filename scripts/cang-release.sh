@@ -316,14 +316,15 @@ require_smoke_ack() {
       say "/nix lower surface moved since $previous, block-lower smoke skipped on request"
     else
       # The smoke's output root must be on btrfs (cang's only task-rootfs
-      # backend snapshots the graphroot), and the repo checkout need not be.
+      # backend keeps its image cache on the state root), and the repo checkout
+      # need not be.
       local out
       out="${CANG_RELEASE_SMOKE_DIR:-$repo_root/.smoke/nix-lower-release}/$(git rev-parse --short HEAD)"
       say "/nix lower surface moved since $previous: running tools/nix-lower-cang-smoke"
       # A lost page is the runtime's descriptor handling, not this change; it is
       # recorded as KNOWN so that defect cannot block a release forever.
-      # Load its own image from the flake: the driver's containers storage need
-      # not hold one, and the smoke is hermetic when it loads `.#container`.
+      # Import its own image from the flake: cang's shared image store need not
+      # already hold one, and the smoke is hermetic when it imports `.#container`.
       # Root both the image and the smoke's own builds: this gate runs several
       # boots, and a store GC in between must not pull them out from under it.
       local container

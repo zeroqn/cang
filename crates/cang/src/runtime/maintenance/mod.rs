@@ -34,8 +34,8 @@ pub(crate) fn run_nix_command(
 /// Its own process because preparing the root, mounting the disk and starting
 /// `libkrun` need the keep-id user namespace - the same one a task VM's worker gets,
 /// with this user's subordinate ID ranges mapped - while the rootfs materialization
-/// in front of it must stay outside one: a rootless Buildah snapshot sets up a
-/// namespace of its own and cannot run inside cang's.
+/// in front of it runs in cang's keep-id user namespace; the maintenance VM
+/// step takes the same namespace shape.
 pub(crate) fn run_maintenance_vm(config_path: &Path) -> Result<()> {
     disk_resize::run_maintenance_vm(config_path)
 }

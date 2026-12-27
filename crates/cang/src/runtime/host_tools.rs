@@ -17,7 +17,6 @@ const REGISTRY_SECCOMP_POLICY: &str = "share/cang/seccomp/registry.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeTool {
-    Buildah,
     Btrfs,
     MkfsBtrfs,
     Blkid,
@@ -31,7 +30,6 @@ pub(crate) enum RuntimeTool {
 impl RuntimeTool {
     pub(crate) fn basename(self) -> &'static str {
         match self {
-            Self::Buildah => "buildah",
             Self::Btrfs => "btrfs",
             Self::MkfsBtrfs => "mkfs.btrfs",
             Self::Blkid => "blkid",
@@ -45,7 +43,6 @@ impl RuntimeTool {
 
     fn override_env(self) -> &'static str {
         match self {
-            Self::Buildah => "CANG_BUILDAH",
             Self::Btrfs => "CANG_BTRFS",
             Self::MkfsBtrfs => "CANG_MKFS_BTRFS",
             Self::Blkid => "CANG_BLKID",
@@ -143,10 +140,10 @@ mod tests {
         assert_eq!(
             package_helper_path_for_exe(
                 Path::new("/nix/store/hash-cang/bin/cang"),
-                RuntimeTool::Buildah
+                RuntimeTool::Btrfs
             ),
             Some(PathBuf::from(
-                "/nix/store/hash-cang/libexec/cang-helpers/buildah"
+                "/nix/store/hash-cang/libexec/cang-helpers/btrfs"
             ))
         );
     }

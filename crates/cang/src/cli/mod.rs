@@ -1,4 +1,5 @@
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::logging::{LogLevel, LogSettings};
@@ -94,11 +95,16 @@ impl PtyOptions {
   cang --landlock=best-effort -- bash -lc 'echo ok'
   cang --seccomp=off -- bash -lc 'echo ok'
   cang images list
+  cang images import ./image.tar.gz --name localhost/cang:dev
+  cang images list
   cang images sync ghcr.io/example/cang:dev
-  cang images sync ba5a514
-  cang images remove --dry-run feedfacecafe
-  cang images remove feedfacecafe
-  cang images remove ghcr.io/example/cang:d
+  cang images sync sha256:ba5a514
+  cang images remove --dry-run sha256:feedfacecafe
+  cang images remove sha256:feedfacecafe
+  cang images remove ghcr.io/example/cang:dev
+  cang unshare -- rm -rf ./work
+  cang unshare -- chown -R 0:0 ./work
+  cang unshare -- cang disk resize --workspace-disk ./work 100G
   cang disk resize --workspace-disk work.raw 96G
   cang disk resize --containers 128G
   cang disk reset --containers --force
@@ -124,7 +130,7 @@ pub(crate) struct Cli {
         long,
         conflicts_with = "image",
         help = "Refresh and use ghcr.io/zeroqn/cang:latest for this run",
-        long_help = "Refresh and use ghcr.io/zeroqn/cang:latest for this run when --image is not set. The future runtime implementation will perform this refresh through Buildah, not host Podman."
+        long_help = "Refresh and use ghcr.io/zeroqn/cang:latest for this run when --image is not set. The refresh pulls through cang's own image source into its shared image store."
     )]
     pull_latest: bool,
 
@@ -234,7 +240,7 @@ pub(crate) struct Cli {
         value_name = "PATH",
         conflicts_with = "workspace_disk_path",
         help = "Serve /workspace from a btrfs image inside this directory (or a block device) instead of the host directory",
-        long_help = "Serve /workspace from a btrfs image in this directory (created on first use at --workspace-size, as PATH/workspace.raw) or from a block device, instead of the host directory over virtio-fs. A bare positional argument means the same thing: `cang ./work` is `cang --workspace-disk ./work`.\n\nPATH is a directory cang creates and owns from its user namespace, so the image inside it cannot be deleted by accident: `podman unshare chown -R 1:1 PATH` hands cang an existing directory, and `podman unshare rm -rf PATH` reclaims one. A path to a regular file is refused, with the move spelled out.\n\nThe guest mounts it at /workspace and everything a build writes stays on it: sources, cargo's own ./target, the cargo home (a directory inside the tree, bind mounted at ~/.cargo in the guest) and the agent's magic-context store (cargo/magic-context inside the tree, bind mounted over ~/.local/share/cortexkit/magic-context and seeded once from the share's copy). The host-directory /workspace bind mount and the ~/.cargo bind mount are dropped for such a launch, as is the build disk - nothing is left for it to hold.\n\nA path holding a filesystem other than btrfs is refused rather than reformatted, and so is one smaller than the requested size. An interactive launch also mounts the launch directory on the host, served by the guest's tree - the reverse share is on by default (see --workspace-relay and --no-workspace-relay): `cang workspace serve PATH` keeps that mount up between launches from a long-lived workspace server VM."
+        long_help = "Serve /workspace from a btrfs image in this directory (created on first use at --workspace-size, as PATH/workspace.raw) or from a block device, instead of the host directory over virtio-fs. A bare positional argument means the same thing: `cang ./work` is `cang --workspace-disk ./work`.\n\nPATH is a directory cang creates and owns from its user namespace, so the image inside it cannot be deleted by accident: `cang unshare -- chown -R 0:0 PATH` hands cang an existing directory, and `cang unshare -- rm -rf PATH` reclaims one. A path to a regular file is refused, with the move spelled out.\n\nThe guest mounts it at /workspace and everything a build writes stays on it: sources, cargo's own ./target, the cargo home (a directory inside the tree, bind mounted at ~/.cargo in the guest) and the agent's magic-context store (cargo/magic-context inside the tree, bind mounted over ~/.local/share/cortexkit/magic-context and seeded once from the share's copy). The host-directory /workspace bind mount and the ~/.cargo bind mount are dropped for such a launch, as is the build disk - nothing is left for it to hold.\n\nA path holding a filesystem other than btrfs is refused rather than reformatted, and so is one smaller than the requested size. An interactive launch also mounts the launch directory on the host, served by the guest's tree - the reverse share is on by default (see --workspace-relay and --no-workspace-relay): `cang workspace serve PATH` keeps that mount up between launches from a long-lived workspace server VM."
     )]
     workspace_disk: Option<PathBuf>,
 
@@ -474,11 +480,30 @@ pub(crate) enum CliCommand {
 
     #[command(
         name = "images",
-        about = "Manage cang's local Buildah-backed image snapshot cache"
+        about = "Manage cang's local image store and btrfs rootfs snapshot cache"
     )]
     Images {
         #[command(subcommand)]
         command: ImagesCommand,
+    },
+
+    #[command(
+        name = "unshare",
+        about = "Run a command inside cang's keep-id user namespace",
+        long_about = "Run a command inside cang's keep-id user namespace (reusing the same user/mount id map the microVM worker uses). The command runs directly with no shell wrapper, inherits the current working directory, environment, standard streams and tty, forwards SIGINT/SIGTERM to the child, and exits with the child's status.
+
+Use it to reclaim or re-own directories cang created, or to nest a cang maintenance command such as `cang disk resize`."
+    )]
+    Unshare {
+        #[arg(
+            value_name = "COMMAND",
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            help = "Command and arguments to run directly inside the keep-id namespace"
+        )]
+        command: Vec<OsString>,
     },
 
     #[command(
@@ -673,8 +698,23 @@ pub(crate) enum DiskCommand {
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 pub(crate) enum ImagesCommand {
     #[command(
+        name = "import",
+        about = "Import a Docker archive or OCI layout into cang's local image store"
+    )]
+    Import {
+        #[arg(value_name = "ARCHIVE")]
+        archive: PathBuf,
+        #[arg(
+            long = "name",
+            value_name = "REFERENCE",
+            help = "Record the imported image under this reference"
+        )]
+        name: Option<String>,
+    },
+
+    #[command(
         name = "sync",
-        about = "Sync one Buildah image reference or unique local image selector into cang's local image cache"
+        about = "Sync one image reference or unique local selector into cang's btrfs rootfs cache"
     )]
     Sync {
         #[arg(value_name = "REFERENCE_OR_SELECTOR")]
@@ -683,20 +723,20 @@ pub(crate) enum ImagesCommand {
 
     #[command(
         name = "list",
-        about = "List cang's local image cache and Buildah image rows"
+        about = "List cached rootfs entries and shared-store images (CACHE=uncached)"
     )]
     List,
 
     #[command(
         name = "remove",
-        about = "Remove a cang image cache entry by unique visible image selector"
+        about = "Remove a cached rootfs entry and its shared-store image record by unique selector"
     )]
     Remove {
         #[arg(
             long = "dry-run",
             action = ArgAction::SetTrue,
-            help = "Preview the exact cache entry and local Buildah image removal without mutating state",
-            long_help = "Preview the exact cang cache entry and final guarded local Buildah image target that would be removed, without mutating cache or local Buildah state. Dry-run is stricter than real remove: it fails when local Buildah removal would be skipped."
+            help = "Preview the cache and store removal without mutating state",
+            long_help = "Preview the cache entry and shared-store image record that would be removed, without mutating either."
         )]
         dry_run: bool,
 
@@ -889,6 +929,9 @@ pub(crate) enum CliAction {
         command: SeccompCommand,
         log_settings: LogSettings,
     },
+    Unshare {
+        command: Vec<OsString>,
+    },
     Doctor {
         task: Option<String>,
         timeout_secs: Option<u64>,
@@ -930,6 +973,7 @@ impl Cli {
                     options: self.disk_maintenance_options(),
                 },
                 CliCommand::DecodeLaunchConf { path } => CliAction::DecodeLaunchConf { path },
+                CliCommand::Unshare { command } => CliAction::Unshare { command },
                 CliCommand::Images { command } => CliAction::Images {
                     command,
                     log_settings: LogSettings::from_process_env(self.log_level, self.debug),
@@ -3103,7 +3147,60 @@ fn images_remove_help_mentions_dry_run() {
 
     assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
     assert!(rendered.contains("--dry-run"));
-    assert!(rendered.contains("fails when local Buildah removal would be skipped"));
+    assert!(rendered.contains("without mutating either"));
+}
+
+#[test]
+fn images_import_cli_accepts_required_archive_and_optional_name() {
+    let named = Cli::try_parse_from([
+        "cang",
+        "images",
+        "import",
+        "/tmp/image.tar.gz",
+        "--name",
+        "localhost/cang:latest",
+    ])
+    .expect("images import with --name should parse");
+    match named.try_into_action().expect("valid action") {
+        crate::cli::CliAction::Images { command, .. } => assert_eq!(
+            command,
+            crate::cli::ImagesCommand::Import {
+                archive: PathBuf::from("/tmp/image.tar.gz"),
+                name: Some("localhost/cang:latest".to_owned()),
+            }
+        ),
+        other => panic!("expected images import action, got {other:?}"),
+    }
+    let unnamed = Cli::try_parse_from(["cang", "images", "import", "/tmp/image.tar.gz"])
+        .expect("images import without --name should parse");
+    match unnamed.try_into_action().expect("valid action") {
+        crate::cli::CliAction::Images { command, .. } => assert_eq!(
+            command,
+            crate::cli::ImagesCommand::Import {
+                archive: PathBuf::from("/tmp/image.tar.gz"),
+                name: None,
+            }
+        ),
+        other => panic!("expected images import action, got {other:?}"),
+    }
+}
+
+#[test]
+fn unshare_cli_requires_command_after_separator_and_keeps_argv_direct() {
+    let parsed = Cli::try_parse_from(["cang", "unshare", "--", "echo", "a; touch /tmp/x"])
+        .expect("cang unshare -- command should parse");
+    match parsed.try_into_action().expect("valid action") {
+        crate::cli::CliAction::Unshare { command } => assert_eq!(
+            command,
+            vec![
+                std::ffi::OsString::from("echo"),
+                std::ffi::OsString::from("a; touch /tmp/x"),
+            ]
+        ),
+        other => panic!("expected unshare action, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from(["cang", "unshare"]).is_err());
+    assert!(Cli::try_parse_from(["cang", "unshare", "--"]).is_err());
 }
 
 #[test]

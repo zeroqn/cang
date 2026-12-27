@@ -279,8 +279,8 @@ fn crun_fork_is_removed_from_the_flake_and_image_modules() {
         "the image should still ship the nixpkgs crun for guest podman"
     );
     assert!(
-        FLAKE_NIX.contains("podman = pkgs.podman;"),
-        "the flake should expose the plain nixpkgs podman"
+        !FLAKE_NIX.contains("podman = pkgs.podman;"),
+        "the flake must not expose a host podman re-export after host removal"
     );
 }
 
@@ -596,7 +596,6 @@ fn cang_package_exposes_stable_raw_elf_payload_for_release_workflow() {
         "ciSccacheAttrs = pkgs.lib.optionalAttrs enableCiSccache {",
         r#"SCCACHE_IGNORE_SERVER_IO_ERROR = "1";"#,
         r#"mkdir -p "$out/libexec/cang-helpers" "$out/lib/cang""#,
-        r#"ln -s ${pkgs.buildah}/bin/buildah "$out/libexec/cang-helpers/buildah""#,
         r#"ln -s ${pkgs.btrfs-progs}/bin/btrfs "$out/libexec/cang-helpers/btrfs""#,
         r#"ln -s ${pkgs.btrfs-progs}/bin/mkfs.btrfs "$out/libexec/cang-helpers/mkfs.btrfs""#,
         r#"ln -s ${pkgs.util-linux}/bin/blkid "$out/libexec/cang-helpers/blkid""#,
@@ -834,7 +833,6 @@ fn cang_prebuilt_package_pins_and_patches_neutral_elf() {
         "pkgs.autoPatchelfHook",
         "pkgs.stdenv.cc.cc.lib",
         "pkgs.stdenv.cc.libc",
-        "pkgs.buildah",
         "pkgs.btrfs-progs",
         "pkgs.fuse-overlayfs",
         "pkgs.util-linux",
@@ -848,7 +846,6 @@ fn cang_prebuilt_package_pins_and_patches_neutral_elf() {
         r#"readelf -h "$src" >/dev/null"#,
         r#"install -Dm755 "$src" "$out/bin/cang""#,
         r#"mkdir -p "$out/libexec/cang-helpers" "$out/lib/cang""#,
-        r#"ln -s ${pkgs.buildah}/bin/buildah "$out/libexec/cang-helpers/buildah""#,
         r#"ln -s ${pkgs.util-linux}/bin/blkid "$out/libexec/cang-helpers/blkid""#,
         "Do not pin wrapper-script release assets",
         "after a neutral sha-* release is published",

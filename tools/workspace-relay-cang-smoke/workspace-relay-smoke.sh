@@ -39,7 +39,7 @@ checks a bidirectional host/guest file round trip through the reverse share.
 Options:
   --cang <path>         cang binary, wrapper script, or package prefix
                         (default: $CANG_BIN or nix build .#cang)
-  --container <path>    OCI archive to load, or an already-loaded image
+  --container <path>    OCI archive to import, or an already-imported image
                         reference such as localhost/cang:latest
                         (default: localhost/cang:latest)
   --out-dir <path>      fresh output root (default: .smoke/workspace-relay-smoke/<ts>).
@@ -49,13 +49,13 @@ Options:
   --wait <secs>         time to wait for the relay mount (default: 90)
   -h, --help            show this help
 
-Prerequisites: /dev/kvm, podman/buildah, findmnt (util-linux), base64, nix, and
+Prerequisites: /dev/kvm, findmnt (util-linux), base64, nix, and
 a btrfs --out-dir. Each missing prerequisite is a hard failure naming the build
 command, never a silent skip.
 
 This smoke creates and leaves only --out-dir; the workspace image under
 --out-dir/workspace-disk is owned by the subuid mapping and is removed with
-`podman unshare rm -rf --out-dir/workspace-disk`.
+`cang unshare -- rm -rf --out-dir/workspace-disk`.
 USAGE
 }
 
@@ -111,61 +111,48 @@ fi
 [ -x "$cang_bin" ] || die "cang is not executable: $cang_bin"
 
 [ -e /dev/kvm ] || die "/dev/kvm is not accessible"
-command -v podman >/dev/null 2>&1 || die "podman is not on PATH (nix develop provides it)"
 command -v findmnt >/dev/null 2>&1 || die "findmnt is not on PATH (util-linux)"
 command -v base64 >/dev/null 2>&1 || die "base64 is not on PATH"
 command -v timeout >/dev/null 2>&1 || die "timeout is not on PATH (coreutils)"
 command -v nix >/dev/null 2>&1 || die "nix is not on PATH"
 
-use_ambient_container_storage() {
-  if [ -n "${CONTAINERS_STORAGE_CONF:-}" ]; then
-    export CONTAINERS_STORAGE_CONF
-    return 0
-  fi
-  local graphroot runroot driver dir
-  graphroot="$(podman info --format '{{.Store.GraphRoot}}' 2>/dev/null || true)"
-  runroot="$(podman info --format '{{.Store.RunRoot}}' 2>/dev/null || true)"
-  driver="$(podman info --format '{{.Store.GraphDriverName}}' 2>/dev/null || true)"
-  [ -n "$graphroot" ] ||
-    die "cannot resolve the podman graphroot for the already-loaded image"
-  dir="$out_dir/container-storage"
-  mkdir -p "$dir"
-  cat > "$dir/storage.conf" <<EOF
-[storage]
-driver = "${driver:-btrfs}"
-graphroot = "$graphroot"
-runroot = "$runroot"
-EOF
-  export CONTAINERS_STORAGE_CONF="$dir/storage.conf"
+image_in_store() { # image_in_store <reference>
+  local ref="$1"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list 2>/dev/null |
+    awk -v ref="$ref" '
+      NR == 1 { next }
+      {
+        row = $1 ":" $2
+        if ($2 == "<none>" || $2 == "<unknown>") row = $1
+        if (row == ref || $1 == ref) found = 1
+        else if (ref ~ /^sha256:/ && substr(ref, 8, 12) == $3) found = 1
+        else if (ref ~ /@sha256:/) {
+          split(ref, parts, "@")
+          if ($1 == parts[1] && substr(parts[2], 8, 12) == $3) found = 1
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    '
 }
 
 if [ -n "$container_ref" ] && [ -f "$container_ref" ]; then
-  container_storage_dir="$out_dir/container-storage"
-  mkdir -p "$container_storage_dir/graph" "$container_storage_dir/run" "$container_storage_dir/tmp"
-  cat > "$container_storage_dir/storage.conf" <<EOF
-[storage]
-driver = "btrfs"
-graphroot = "$container_storage_dir/graph"
-runroot = "$container_storage_dir/run"
-EOF
-  export CONTAINERS_STORAGE_CONF="$container_storage_dir/storage.conf"
-  export TMPDIR="$container_storage_dir/tmp"
-  say "loading image archive $container_ref"
-  podman load -i "$container_ref" >"$out_dir/logs/podman-load.log" 2>&1 || {
-    cat "$out_dir/logs/podman-load.log" >&2
-    die "podman load failed (log: $out_dir/logs/podman-load.log)"
+  say "importing image archive $container_ref"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images import "$container_ref" --name localhost/cang:latest \
+    >"$out_dir/logs/images-import.log" 2>&1 || {
+    cat "$out_dir/logs/images-import.log" >&2
+    die "cang images import failed (log: $out_dir/logs/images-import.log)"
   }
   container_ref="localhost/cang:latest"
 elif [ -n "$container_ref" ]; then
-  podman image exists "$container_ref" ||
-    die "image $container_ref is not in the current containers storage"
-  use_ambient_container_storage
+  image_in_store "$container_ref" ||
+    die "image $container_ref is not in cang's shared image store"
 else
   container_ref="localhost/cang:latest"
-  podman image exists "$container_ref" ||
-    die "no --container given and $container_ref is not loaded;
-       load it first: podman load -i \$(nix build $repo_root#container --no-link --print-out-paths)"
-  use_ambient_container_storage
+  image_in_store "$container_ref" ||
+    die "no --container given and $container_ref is not imported;
+       import it first: cang images import \$(nix build $repo_root#container --no-link --print-out-paths) --name localhost/cang:latest"
 fi
 
 cat > "$out_dir/config/cang/cang.toml" <<EOF
@@ -292,6 +279,6 @@ else
 fi
 echo "  evidence: $out_dir"
 echo "  summary: $summary"
-echo "  image: $image (kept; remove with: podman unshare rm -rf $disk_dir)"
+echo "  image: $image (kept; remove with: cang unshare -- rm -rf $disk_dir)"
 echo "  logs: $out_dir/logs"
 exit "$fail"

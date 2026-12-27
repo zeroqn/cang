@@ -416,7 +416,7 @@ run_one() {
         launch_guest_arm "$dir" "$log" "$result" sh -c '
             set -eu
             # RAM-backed and FUSE-free: a plain cang guest mounts no
-            # containers disk (/dev/vdb is absent unless podman runs) and
+            # containers disk (/dev/vdb is absent unless the guest container store exists) and
             # /home is the image root, so /dev/shm is the guest-local
             # location that actually exists. This is the CPU/IO floor of the
             # VM itself.

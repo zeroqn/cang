@@ -39,25 +39,25 @@ nix develop --command tools/workspace-relay-cang-smoke/workspace-relay-smoke.sh 
 
 With no `--cang`, the smoke builds `.#cang` and roots it under `--out-dir`.
 With no `--container`, it uses `localhost/cang:latest`, which must already be
-loaded:
+imported:
 
 ```sh
-podman load -i "$(nix build .#container --no-link --print-out-paths)"
+cang images import "$(nix build .#container --no-link --print-out-paths)" --name localhost/cang:latest
 ```
 
 Options:
 
 - `--cang PATH` — cang binary, wrapper, or package prefix (`CANG_BIN`).
-- `--container PATH_OR_REF` — OCI archive to load or loaded image reference
+- `--container PATH_OR_REF` — OCI archive to import or imported image reference
   (`CANG_IMAGE`).
 - `--out-dir PATH` — fresh output root on btrfs.
 - `--mem GIB` — guest memory, default `4`.
 - `--timeout SECS` — whole cang launch timeout, default `120`.
 - `--wait SECS` — time to wait for the FUSE mount, default `90`.
 
-Prerequisites: `/dev/kvm`, podman/buildah, `findmnt` from util-linux, `base64`,
-`nix`, and a btrfs `--out-dir`. Each missing prerequisite fails with a message;
-nothing is silently skipped.
+Prerequisites: `/dev/kvm`, `findmnt` from util-linux, `base64`, `nix`, a cang
+binary (or `--cang`), and a btrfs `--out-dir`. Each missing prerequisite fails
+with a message; nothing is silently skipped.
 
 ## Scoring
 
@@ -75,4 +75,4 @@ The script writes `summary.txt` and ends with `VERDICT: PASS` or
 
 Evidence stays under `--out-dir`: `logs/cang.console`, `logs/host-*`, `summary.txt`,
 and the task's `helper.stderr.log`. The workspace image is owned by the subuid
-mapping and is removed with `podman unshare rm -rf --out-dir/workspace-disk`.
+mapping and is removed with `cang unshare -- rm -rf --out-dir/workspace-disk`.

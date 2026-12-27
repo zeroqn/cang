@@ -95,10 +95,9 @@ session's own child (and how `notes/12` proved the OOM-score inheritance fix).
 - **An explicit `--mem`.** A guest defaults to 80% of host RAM; two of those do
   not fit on one host, and a host whose only swap is zram gains no capacity from
   it.
-- **Fresh `--out-dir` per arm.** A rootless podman btrfs graphroot cannot be
-  removed with `rm -rf`; reclaim it with `podman unshare rm -rf <out-dir>`, and a
-  half-deleted one makes the next `podman load` die with "payload does not match
-  any of the supported image formats".
+- **Fresh `--out-dir` per arm.** A cang state root holding subuid-owned btrfs
+  subvolumes cannot be removed with `rm -rf`; reclaim it with
+  `cang unshare -- rm -rf <out-dir>`.
 - **Nothing is salvaged by hand afterwards.** Every claim in a note points at a
   file the driver copied: `host/driver.log` (gates and phase boundaries),
   `host/cang-<mode>.log`, `host/cang-exec.log`, `host/vmm/*.helper.stderr.log`

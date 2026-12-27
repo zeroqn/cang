@@ -46,7 +46,6 @@ pkgs.mkShell {
 
   packages = [
     pkgs.btrfs-progs
-    pkgs.buildah
     cargoDeny
     pkgs.curl
     pkgs.fish
@@ -55,7 +54,6 @@ pkgs.mkShell {
     pkgs.just
     pkgs.nixfmt
     pkgs.passt
-    pkgs.podman
     pkgs.python3
     pkgs.starship
     pkgs.strace

@@ -2,14 +2,15 @@
 
 ## Image selection
 
-Image selection is materialized through Buildah for the btrfs-snapshot path: with no
-image option, cang first inspects `localhost/cang:latest` and uses it with
-`--pull=never` when present, otherwise cang uses `ghcr.io/zeroqn/cang:latest`
-with `--pull=missing`. The flake's canonical `.#container` output builds that
-local `localhost/cang:latest` image with `cang-guest-init enter` as its guest
-contract. `--pull-latest` refreshes the canonical image through Buildah before
-cache lookup, and `--image` uses exactly the supplied image reference with
-`--pull=missing`. `--image` and `--pull-latest` are mutually exclusive.
+Cang resolves and pulls images through its own shared image store (`kiri-image`)
+and extracts layers with cang's own OCI layer extractor: with no image option,
+cang first checks `localhost/cang:latest` in its local store/cache and uses it
+without pulling when present, otherwise uses `ghcr.io/zeroqn/cang:latest` with
+pull-if-missing. The flake's canonical `.#container` output builds that local
+`localhost/cang:latest` archive; import it with `cang images import <archive>
+--name localhost/cang:latest`. `--pull-latest` refreshes the canonical image
+before cache lookup, and `--image` uses exactly the supplied image reference
+with pull-if-missing. `--image` and `--pull-latest` are mutually exclusive.
 
 ### Published image compression
 
@@ -20,70 +21,67 @@ The flake's `.#container` archive carries uncompressed layer tars, and Docker
 publishes those as they are - a pull of this image used to transfer all 8.4 GB of
 layers. Per-layer zstd brings the same ten layers to 2.5 GB (measured; per-layer
 `gzip -6` would be 3.0 GB), so the published manifest is OCI with
-`application/vnd.oci.image.layer.v1.tar+zstd` layers. Buildah - and so every cang
-pull path - reads that media type; Docker Engine's graphdriver does not, so
+`application/vnd.oci.image.layer.v1.tar+zstd` layers. Cang's image client reads
+that media type and sniffs each layer's real compression (gzip, zstd, or plain
+tar) before extraction; Docker Engine's graphdriver does not read zstd layers, so
 `docker pull` is not a supported way to obtain the cang image.
 
 `--dest-force-compress-format` matters because GHCR still holds these layers as
 the uncompressed tars the pre-zstd pushes uploaded. Without it skopeo finds a blob
 by its uncompressed digest, reuses it, and records it under a `+gzip`/`+zstd`
-media type that its bytes do not have; buildah happens to sniff the real
-compression and pulls it anyway, but the manifest then lies about every one of
-those layers.
+media type that its bytes do not have; cang's extractor sniffs the real
+compression and reads the layer anyway, but the manifest then lies about every
+one of those layers.
 
 Compressing layers does not by itself make a changed layer cheaper: a layer whose
-content changed is still re-downloaded in full. Only `zstd:chunked` layers
-together with `pull_options.enable_partial_images` in the containers storage
-config let a puller reuse the files it already has, and cang inherits the user's
-containers configuration rather than setting that option.
+content changed is still re-downloaded in full. Cang's shared store keeps blobs
+content-addressed and verifies each digest and layer diff ID when it imports or
+pulls them.
 
 ## Image cache management
 
-Cang also exposes a local image-cache management surface:
+Cang exposes a local image-store and cache management surface:
 
 ```bash
+cang images import ./image.tar.gz --name localhost/cang:local
 cang images list
 cang images sync ghcr.io/example/cang:dev
-cang images sync ba5a514
-cang images remove --dry-run feedfacecafe
-cang images remove feedfacecafe
+cang images sync sha256:ba5a514
+cang images remove --dry-run sha256:feedfacecafe
+cang images remove sha256:feedfacecafe
 cang images remove ghcr.io/example/cang:d
 ```
 
-`cang images list` is read-only and reports a Buildah-aligned table with
-`REPOSITORY`, `TAG`, short `IMAGE ID`, short `DIGEST`, `CACHE`, `BUILDAH`, and
-`PATH` columns. Cached rows remain digest-keyed internally, but the default view
-omits the redundant digest key and shows about twelve digest/image-id characters
-for copyable selectors. Buildah inventory rows that do not have a matching cang
-cache entry are included as `CACHE=uncached` and `BUILDAH=local-only`; old or
-untagged local Buildah rows preserve Buildah's literal `<none>` repository/tag
-display.
+`cang images import <archive> [--name REF]` accepts a Docker archive or an OCI
+layout (directory or tar) and imports it into the shared content-addressed store
+under `$STATE/cang/microvm/images/oci`, verifying blob digests and layer diff
+IDs. It prints the recorded reference and digest. Malformed, truncated, missing,
+or oversized archives are rejected. `--name` records the imported image under
+the given reference; without it the archive's own tags (or config digest) are
+kept.
 
-`cang images sync <reference-or-selector>` preserves full image-reference sync
-behavior and can also resolve a unique visible local selector, such as a
-repository/tag prefix, digest prefix, or Buildah image-id prefix, before
-materializing through Buildah. If no local visible row matches, the argument is
-treated as the image reference to sync; ambiguous local selectors fail before
-staging.
+`cang images list` is read-only and reports the five columns `REPOSITORY`,
+`TAG`, `DIGEST`, `CACHE`, and `PATH`. Cached rows are digest-keyed under
+`$STATE/cang/microvm/images/btrfs-snapshots/<digest-key>/{rootfs,metadata}` with
+status `complete`, `incomplete`, or `invalid`. Shared-store images without a
+cached rootfs appear as `CACHE=uncached`; `PATH` is the relative cache entry path
+for cached rows and `<none>` for uncached rows.
 
-`cang images remove <image-selector>` removes only a matching cang cache entry.
-It accepts exact full digests (`sha256:...`), exact digest keys
-(`sha256-...`), and unique visible-row prefixes from `images list` such as
-digest, repository/tag, selected reference, or Buildah image-id prefixes.
-Ambiguous selectors are refused with candidate rows, and selectors that match
-only `CACHE=uncached` Buildah rows are refused because there is no cang cache
-entry to delete. Removal remains cache-first: cang attempts
-`buildah rmi <selected-reference>` only when a fresh Buildah image inspect
-proves the selected reference still resolves to the same digest recorded in the
-cache metadata. Missing, digestless, ambiguous, or mismatched local Buildah
-images are left in place and reported as skipped.
+`cang images sync <reference-or-selector>` resolves a unique reference or
+selector against cached rows and shared-store images, then materializes the
+btrfs rootfs cache entry. Selectors match repository/tag prefixes and digest
+prefixes; ambiguous selectors fail before staging. If no local row matches, the
+argument is used as the image reference to resolve or pull.
 
-`cang images remove --dry-run <image-selector>` resolves the same selector and
-guard chain without mutating cache or local Buildah state. The preview reports
-the exact cang cache entry and the final local Buildah target that would be
-removed after the existing fallback chain (selected reference, cached image ID,
-then Buildah inventory reference). Unlike real remove, dry-run fails when that
-local Buildah removal would be skipped for any reason.
+`cang images remove <image-selector>` removes a matching btrfs cache entry and
+its matching shared-store image record. It accepts exact digests (`sha256:...`),
+digest keys (`sha256-...`), and unique repository/tag or digest prefixes.
+Ambiguous selectors fail before any mutation, and unrelated images are kept.
+The store record is removed only when its recorded digest matches the target
+digest; a missing or mismatched record is reported as skipped while the cache
+entry is removed. Shared layer blobs still referenced by another image are
+retained. `--dry-run` resolves the same selector and guards without mutating
+state and reports every cache/store action it would take.
 
 ## Task rootfs backend
 
@@ -91,18 +89,18 @@ Cang uses **task rootfs backend** terminology for the host-side mechanism that
 materializes the clean task root filesystem. The default backend is
 `btrfs-snapshot`: cang keeps a digest-keyed btrfs image-source snapshot cache
 under its per-user image state directory and snapshots that cached source into a
-fresh per-task rootfs on same-digest restarts. Cache misses still use one
-`buildah unshare` transaction to create a temporary Buildah working container,
-mount the selected image rootfs, validate exactly one executable
-`cang-guest-init`, snapshot the mounted rootfs into cang task state, and
-remove the Buildah working container; known-digest misses then snapshot that task
-rootfs into the digest-keyed source cache and write cache metadata. Cache hits
-may inspect/refresh image metadata but avoid the Buildah working-container
-lifecycle (`buildah from`, `mount`, `umount`, and `rm`). Unknown-digest runs use
-the direct Buildah materialization path and do not write cache entries. There is
-no `auto` backend, no initial cang `reflink` backend, and no copy/reflink
-fallback for the default btrfs path; choose `fuse-overlay` explicitly when the
-future portable overlay path is wanted.
+fresh per-task rootfs on same-digest restarts. Cache misses create a btrfs
+subvolume, run cang's OCI layer extractor inside cang's keep-id user namespace
+(whiteouts become char `0:0` nodes, opaque directories become
+`user.overlay.opaque=y`, `trusted.*` PAX xattrs are filtered while `user.*` and
+`security.capability` are preserved, uid/gid 0 is rewritten to 1 recursively, and
+`/nix/store` is set to `0:30000` mode 1775), validate exactly one executable
+`cang-guest-init`, and snapshot the task rootfs into the digest-keyed source
+cache with metadata. Cache hits snapshot the cached rootfs without
+re-extracting. Existing digest-keyed cache entries remain readable by digest and
+metadata; there is no `auto` backend and no copy/reflink fallback for the default
+btrfs path. The cache lives at
+`$STATE/cang/microvm/images/btrfs-snapshots/<digest-key>/`.
 
 The guest **root** is a separate object from the task rootfs material above, and
 it is served from a read-only, digest-keyed block image carrying the image's root
@@ -122,10 +120,9 @@ overlayfs rather than attaching `cang-nix.raw`. The lowerdir is the selected
 image cache rootfs under
 `$STATE/cang/microvm/images/btrfs-snapshots/<digest-key>/rootfs/nix`; the
 upper, work, merged, and lease files live under the workspace slug state root at
-`$STATE/cang/<workspace-slug>/nix-overlay/`. Host-overlay launches run the
-libkrun helper transaction through `buildah unshare`, so the VM worker mounts
-and later unmounts the overlay in the same rootless Buildah namespace that can
-see the selected image-cache lowerdir. The mount still happens immediately
+`$STATE/cang/<workspace-slug>/nix-overlay/`. Host-overlay launches run the VM worker in
+cang's keep-id user namespace, so the worker mounts and later unmounts the
+overlay in the namespace that can see the selected image-cache lowerdir. The mount still happens immediately
 before prepared-root grafting, and the merged view is bound to guest `/nix`.
 Existing `cang-nix.raw` files are not migrated or deleted automatically.
 When a mutable image tag resolves to a new digest, the host-overlay lowerdir
@@ -142,10 +139,10 @@ manual cleanup or a workspace overlay reset if they become inconsistent.
   for it to keep; a launch that serves both layers from the block disk sends only
   the first, because it grafts none (see the next section). No `/nix` disk
   id/label is emitted in either mode.
-- host-overlay `/nix` requires `buildah` on `PATH`; permission-denied kernel
-  overlay failures should be diagnosed from inside `buildah unshare`, because
-  plain outer-namespace `mount -t overlay` does not have the required rootless
-  idmap/storage context.
+- host-overlay `/nix` runs in cang's keep-id user namespace
+  (`unshare`/`newuidmap`/`newgidmap`); permission-denied kernel overlay failures
+  can be reproduced with `cang unshare -- sh -c ...`, because plain
+  outer-namespace `mount -t overlay` lacks the required idmap context.
 - Nested/rootless Podman storage uses the workspace-scoped
   `cang-containers.raw` btrfs disk by default. The host exposes that disk as
   `CANG_CONTAINERS` / `cang-containers` for guest rootless container storage,
@@ -222,7 +219,7 @@ largest files 8932 ms against 5894 ms - metadata work is what the disk wins, col
 data reads are what the host's page cache wins.
 
 - The image is built with `mkfs.btrfs -q -L CANG_NIX_LOWER
-  --rootdir=<image rootfs>/nix --reflink --shrink` inside the Buildah storage
+  --rootdir=<image rootfs>/nix --reflink --shrink` inside cang's keep-id user
   namespace and cached at
   `<state>/cang/microvm/images/btrfs-snapshots/nix-lower/<identity>.raw` with a
   `.state` sidecar naming the image and its store paths. It is ~12 GiB
@@ -230,8 +227,8 @@ data reads are what the host's page cache wins.
   launch after an image or store change pays the build (tens of seconds), and
   the guest's own work starts correspondingly later on that launch. Delete the
   `nix-lower` directory to reclaim the space or force a rebuild.
-- It needs `mkfs.btrfs`/`btrfs` (`btrfs-progs`) and `buildah` on the host, plus
-  free space under the state root for one image per cached image generation.
+- It needs `mkfs.btrfs`/`btrfs` (`btrfs-progs`) on the host, plus free space
+  under the state root for one image per cached image generation.
 - The guest half lives in the `cang-guest-init` the launch actually runs, so an
   image built by an older cang (guest-init 0.17.2 or earlier) ignores the
   switch; cang reads that binary before building anything and says so:

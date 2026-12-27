@@ -23,9 +23,9 @@ run-boot.sh "$camp" vfstore
 ```
 
 `run-boot.sh` needs `CANG_BIN` (a cang from this worktree: the arm needs the
-`CANG_PROTO_EXTRA_DISK` seam in `runtime/session/mod.rs`), `CONTAINERS_STORAGE_CONF`
-(a btrfs graphroot holding `localhost/cang:latest`) and is happiest inside
-`nix develop` (podman, script(1), buildah, mkfs.btrfs). Every launch runs with
+`CANG_PROTO_EXTRA_DISK` seam in `runtime/session/mod.rs`) with
+`localhost/cang:latest` imported into cang's shared image store, and is happiest
+inside `nix develop` (script(1), mkfs.btrfs, cang unshare). Every launch runs with
 `--seccomp=off --landlock=off --root`: the arms are compared with each other,
 not with the shipped confinement.
 

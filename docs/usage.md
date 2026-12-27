@@ -201,7 +201,7 @@ have no write bit on the directory, so a `rm -rf` of the tree around it stops
 there with `Permission denied` (exit 1) and the image survives. That is an
 accident barrier, not a security boundary: an empty directory - which is what a
 failed format leaves - is removable, and any user can enter that mapping again,
-so `podman unshare rm -rf PATH` reclaims the disk. Cang never deletes a workspace
+so `cang unshare -- rm -rf PATH` reclaims the disk. Cang never deletes a workspace
 image - there is no `cang workspace reclaim` (`docs/security.md` states the
 limit).
 
@@ -209,13 +209,13 @@ A `PATH` naming a regular file is refused, with the move printed:
 
 ```bash
 mkdir bar; mv work.raw bar/workspace.raw
-podman unshare chown -R 1:1 bar
+cang unshare -- chown -R 0:0 bar
 cang bar
 ```
 
 The move comes before the chown on purpose: it needs write on `bar`, which the
 chown takes away. A directory that already exists and is yours, or is owned by
-another of your subordinate ids, is refused with `podman unshare chown -R 1:1
+another of your subordinate ids, is refused with `cang unshare -- chown -R 0:0
 PATH`; one owned by an id this machine cannot see needs `sudo chown -R
 <subuid-start>:<subgid-start> PATH`. A directory that does not exist yet needs
 nothing: cang creates it, owned by the id cang writes as.
@@ -712,8 +712,7 @@ current workspace has running, pid-reused, unreadable, or unscannable task
 records, deletes an existing regular `cang-containers.raw`, and recreates the
 default 64 GiB sparse btrfs image without launching a VM. Stale-only task
 records are reported as cleanup information and do not block either command.
-For a manual smoke test on a host with Buildah, btrfs-progs, and libkrun
-available, run `cang --container-store raw-disk` once, then run the `resize`
+For a manual smoke test on a host with btrfs-progs and libkrun available, run `cang --container-store raw-disk` once, then run the `resize`
 and `reset --containers --force` commands above.
 
 ## The retired build disk
@@ -817,7 +816,7 @@ names the rerun command.
 Like the container-store command, `resize` prepares the maintenance VM's root on
 the host, and that step bind-mounts and so needs `CAP_SYS_ADMIN`: run it as root
 or inside a rootless user namespace, for example
-`podman unshare -- cang disk resize --workspace-disk ./work 100G`.
+`cang unshare -- cang disk resize --workspace-disk ./work 100G`.
 
 ## Trimming a workspace image
 

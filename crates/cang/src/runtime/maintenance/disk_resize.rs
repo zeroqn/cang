@@ -24,7 +24,7 @@ use crate::runtime::launch::components::persistent_disks::{
 use crate::runtime::launch::config::{DiskAttachment, LaunchConfig, NetworkMode};
 use crate::runtime::launch::plan::ImageSelection;
 use crate::runtime::session::rootfs::guest_init::resolve_guest_init_with_entrypoint;
-use crate::runtime::session::rootfs::image_source::{HostBuildahCommands, OciProcessConfig};
+use crate::runtime::session::rootfs::image_source::OciProcessConfig;
 use crate::runtime::session::rootfs::task::{
     HostBtrfsRootfsCommands, TaskRootfsLease, TaskRootfsManager,
 };
@@ -270,11 +270,10 @@ pub(crate) fn with_maintenance_guest<T>(
 ) -> Result<T> {
     let manager = TaskRootfsManager::new(layout.root_dir().to_path_buf(), layout.image_cache_dir());
     let task_id = maintenance_task_id(task_prefix)?;
-    let handle = manager.materialize_btrfs_from_buildah(
+    let handle = manager.materialize_btrfs_from_source(
         &image_selection(options),
         &task_id,
         false,
-        &HostBuildahCommands,
         &HostBtrfsRootfsCommands,
     )?;
     let lease = TaskRootfsLease::new(handle, HostBtrfsRootfsCommands);

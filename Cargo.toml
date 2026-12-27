@@ -76,6 +76,16 @@ tempfile = "3.23"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
 vt100 = "0.17"
+# kiri-image: OCI references, registry pull/push, content-addressed blob store and
+# Docker/OCI archive import, pinned to upstream libracoder/kiri commit
+# 3d37e029730b0d939c4f1ccd3620c447530bab40 (Apache-2.0; see
+# crates/cang/LICENSE.kiri). Its workspace companions carry the layer format and
+# zstd/gzip decoders cang's own layer extractor uses.
+kiri-image = { git = "https://github.com/libracoder/kiri", rev = "3d37e029730b0d939c4f1ccd3620c447530bab40" }
+kiri-proto = { git = "https://github.com/libracoder/kiri", rev = "3d37e029730b0d939c4f1ccd3620c447530bab40" }
+kiri-zstd = { git = "https://github.com/libracoder/kiri", rev = "3d37e029730b0d939c4f1ccd3620c447530bab40" }
+flate2 = "1"
+tar = "0.4"
 
 # libkrun's GPU device depends on `rutabaga_gfx`, which pins the fork differently
 # for cang than upstream does: the fork carries `VIRGL_RENDERER_USE_VIDEO`, the

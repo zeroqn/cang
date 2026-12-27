@@ -3,7 +3,7 @@
 # virtio-blk, composed by libkrun's init as overlayfs over a --mem-capped tmpfs
 # (docs/wayfinder/guest-root-on-blk/tickets/07-acceptance-arms.md).
 #
-#   run-arms.sh --cang <abs> --image <ref> --storage-conf <abs> --out-dir <abs> \
+#   run-arms.sh --cang <abs> --image <ref> --out-dir <abs> \
 #               --root-image <abs> --root-image-label <label> --mem <GiB> \
 #               --arms boot,compose,confined,copyup,compare,refusals,session
 #
@@ -14,14 +14,14 @@
 # Two modes touch nothing:
 #   --print-plan   print every arm, launch, argv shape, RESULT key, scored row and
 #                  refusal name, then exit. No filesystem access, no /dev/kvm, no
-#                  podman: this is what the offline self-test asserts against.
+#                  container tool: this is what the offline self-test asserts against.
 #   --dry-run      full preflight (every refusal armed) plus the plan written to
 #                  <out-dir>/plan.txt, then exit without launching anything.
 #
 # Each arm gets its own state root, config dir and launch dir under
 # <out-dir>/arms/<arm>/ and <out-dir>/launches/<label>/, so the per-workspace
 # "one task at a time" gate never blocks an arm and each arm can be reclaimed on
-# its own (`podman unshare rm -rf <out-dir>/arms/<arm>`, see the README).
+# its own (`cang unshare -- rm -rf <out-dir>/arms/<arm>`, see the README).
 set -uo pipefail
 
 tool_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,7 +39,6 @@ with_attach=0
 cang_bin=""
 guest_init=""
 image_ref=""
-storage_conf=""
 out_dir=""
 root_image=""
 root_image_label=""
@@ -69,8 +68,7 @@ one PASS/FAIL/RECORD/NOTRUN row per claim and a final VERDICT.
 
 Required (absolute paths; there is no default for any artifact):
   --cang PATH               cang under test (a binary, or a package prefix)
-  --image REF               OCI image reference already in containers storage
-  --storage-conf PATH       CONTAINERS_STORAGE_CONF file holding that image
+  --image REF               OCI image reference already in cang's shared image store
   --out-dir PATH            campaign directory; must be on btrfs
   --mem GiB                 guest memory; the upper's cap is 25% of it
   --root-image PATH         the read-only btrfs farm image (notes/06)
@@ -110,7 +108,6 @@ while [ $# -gt 0 ]; do
     --cang) need "${2:-}" --cang; cang_bin="$2"; shift 2 ;;
     --guest-init) need "${2:-}" --guest-init; guest_init="$2"; shift 2 ;;
     --image) need "${2:-}" --image; image_ref="$2"; shift 2 ;;
-    --storage-conf) need "${2:-}" --storage-conf; storage_conf="$2"; shift 2 ;;
     --out-dir) need "${2:-}" --out-dir; out_dir="$2"; shift 2 ;;
     --root-image) need "${2:-}" --root-image; root_image="$2"; shift 2 ;;
     --root-image-label) need "${2:-}" --root-image-label; root_image_label="$2"; shift 2 ;;
@@ -159,13 +156,13 @@ arm_mode() { # arm_mode <arm> -> the probe mode its launches run
 }
 arm_inputs() { # arm_inputs <arm> -> the inputs that arm needs
   case "$1" in
-    boot) echo "--cang --image --storage-conf --out-dir --mem --root-image --root-image-label" ;;
-    compose) echo "--cang --image --storage-conf --out-dir --mem --root-image --root-image-label --expect-root-entries --rendezvous-path" ;;
-    confined) echo "--cang --image --storage-conf --out-dir --mem --root-image --root-image-label" ;;
-    copyup) echo "--cang --image --storage-conf --out-dir --mem --root-image --root-image-label" ;;
-    compare) echo "--cang --image --storage-conf --out-dir --mem --root-image --root-image-label --expect-root-entries --min-walk-ratio" ;;
-    refusals) echo "--cang --image --storage-conf --out-dir --mem --root-image --root-image-label --non-btrfs-dir --empty-root-image" ;;
-    session) echo "--cang --image --storage-conf --out-dir --mem --task" ;;
+    boot) echo "--cang --image --out-dir --mem --root-image --root-image-label" ;;
+    compose) echo "--cang --image --out-dir --mem --root-image --root-image-label --expect-root-entries --rendezvous-path" ;;
+    confined) echo "--cang --image --out-dir --mem --root-image --root-image-label" ;;
+    copyup) echo "--cang --image --out-dir --mem --root-image --root-image-label" ;;
+    compare) echo "--cang --image --out-dir --mem --root-image --root-image-label --expect-root-entries --min-walk-ratio" ;;
+    refusals) echo "--cang --image --out-dir --mem --root-image --root-image-label --non-btrfs-dir --empty-root-image" ;;
+    session) echo "--cang --image --out-dir --mem --task" ;;
     *) echo "" ;;
   esac
 }
@@ -268,7 +265,6 @@ absolute() { # absolute <option> <value>
 absolute --cang "$cang_bin"
 absolute --out-dir "$out_dir"
 absolute --root-image "$root_image"
-absolute --storage-conf "$storage_conf"
 absolute --non-btrfs-dir "$non_btrfs_dir"
 absolute --empty-root-image "$empty_root_image"
 absolute --guest-init "$guest_init"
@@ -281,7 +277,7 @@ fi
 
 # Inputs the selected arms need, checked per arm so the message names the arm.
 declare -A have=(
-  [--cang]="$cang_bin" [--image]="$image_ref" [--storage-conf]="$storage_conf"
+  [--cang]="$cang_bin" [--image]="$image_ref"
   [--out-dir]="$out_dir" [--mem]="$mem_gib" [--root-image]="$root_image"
   [--root-image-label]="$root_image_label" [--expect-root-entries]="$expect_root_entries"
   [--rendezvous-path]="$rendezvous_path" [--min-walk-ratio]="$min_walk_ratio"
@@ -317,7 +313,6 @@ fi
 if [ -n "$guest_init" ] && [ ! -x "$guest_init" ]; then
   refuse guest-init-not-executable "$guest_init"
 fi
-[ -f "$storage_conf" ] || refuse storage-conf-missing "$storage_conf"
 [ -f "$probe_src" ] || refuse probe-missing "$probe_src"
 [ -f "$score_src" ] || refuse scorer-missing "$score_src"
 [ -f "$refusal_table" ] || refuse refusal-table-missing "$refusal_table"
@@ -370,11 +365,31 @@ esac
   refuse no-block-root-surface "$cang_bin --help does not advertise --no-block-root"
 
 [ -e /dev/kvm ] || refuse no-kvm "/dev/kvm is not accessible"
-command -v podman >/dev/null 2>&1 || refuse no-podman "podman is not on PATH (nix develop provides it)"
 command -v script >/dev/null 2>&1 || refuse no-script "script(1) is not on PATH (util-linux)"
 command -v timeout >/dev/null 2>&1 || refuse no-timeout "timeout(1) is not on PATH"
-CONTAINERS_STORAGE_CONF="$storage_conf" podman image exists "$image_ref" >/dev/null 2>&1 ||
-  refuse image-not-loaded "$image_ref is not in containers storage ($storage_conf)"
+
+image_in_store() { # image_in_store <reference>
+  local ref="$1"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$out_dir/state" \
+    "$cang_bin" images list 2>/dev/null |
+    awk -v ref="$ref" '
+      NR == 1 { next }
+      {
+        row = $1 ":" $2
+        if ($2 == "<none>" || $2 == "<unknown>") row = $1
+        if (row == ref || $1 == ref) found = 1
+        else if (ref ~ /^sha256:/ && substr(ref, 8, 12) == $3) found = 1
+        else if (ref ~ /@sha256:/) {
+          split(ref, parts, "@")
+          if ($1 == parts[1] && substr(parts[2], 8, 12) == $3) found = 1
+        }
+      }
+      END { exit(found ? 0 : 1) }
+    '
+}
+
+image_in_store "$image_ref" ||
+  refuse image-not-loaded "$image_ref is not in cang's shared image store ($out_dir/state)"
 
 # ---- the plan file, and the dry-run ---------------------------------------
 {
@@ -473,7 +488,7 @@ launch() { # launch <label> <shape:blk|vf> <mode|none> <reference-image-path> <c
   [ "${drop_state_env:-0}" = 1 ] && state_env=()
   ( cd "$dir" && env XDG_CONFIG_HOME="$root/config" "${state_env[@]}" \
       XDG_CACHE_HOME="$root/cache" TMPDIR="$root/tmp" \
-      CONTAINERS_STORAGE_CONF="$storage_conf" CANG_IMAGE="$image_ref" \
+      CANG_IMAGE="$image_ref" \
       timeout "$timeout_s" script -q -e -c "$cang_bin ${quoted[*]}" /dev/null ) \
     >"$dir/console.log" 2>&1
   rc=$?
@@ -603,7 +618,7 @@ EOF
       local nonce="cang-session-$(date -u +%s)-$$"
       printf '%s' "$nonce" > "$out_dir/session-nonce"
       local -a exec_env=(env XDG_CONFIG_HOME="$root/config" XDG_STATE_HOME="$root/state"
-                         CONTAINERS_STORAGE_CONF="$storage_conf" CANG_IMAGE="$image_ref")
+                         CANG_IMAGE="$image_ref")
       say "session: cang exec $task"
       "${exec_env[@]}" "$cang_bin" exec "$task" sh -c "echo $nonce" \
         >"$out_dir/arms/session/exec.out" 2>"$out_dir/arms/session/exec.err"
@@ -617,7 +632,7 @@ EOF
       if [ "$with_attach" -eq 1 ]; then
         # The attach call must run in the same campaign environment as exec: a bare
         # command reads the default state root and reports "no active task".
-        local attach_cmd="env XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state CONTAINERS_STORAGE_CONF=$storage_conf CANG_IMAGE=$image_ref $cang_bin attach --force $task"
+        local attach_cmd="env XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state CANG_IMAGE=$image_ref $cang_bin attach --force $task"
         timeout 60 script -q -e -c "$attach_cmd" /dev/null \
           >"$out_dir/arms/session/attach.log" 2>&1
         echo "$?" > "$out_dir/arms/session/attach.rc"
@@ -645,5 +660,5 @@ scorer=(python3 "$score_src" --out-dir "$out_dir" --arms "${arms_list// /,}"
 say "checks"
 "${scorer[@]}"
 verdict=$?
-say "evidence: $out_dir (reclaim an arm with: podman unshare rm -rf $out_dir/arms/<arm>)"
+say "evidence: $out_dir (reclaim an arm with: cang unshare -- rm -rf $out_dir/arms/<arm>)"
 exit "$verdict"

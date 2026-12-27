@@ -51,8 +51,7 @@ Options:
                           digest must differ from --image, otherwise there is no
                           generation switch to exercise)
       --out <dir>         artifact directory (default: a temp dir, printed)
-      --state-home <dir>  isolated XDG config/state home (default: the ambient one;
-                          an isolated home needs its own containers graphroot)
+      --state-home <dir>  isolated XDG config/state home (default: the ambient one)
       --state-root <dir>  cang state root holding the per-workspace
                           <slug>/nix-overlay generation (default: from
                           cang.toml, else $XDG_STATE_HOME/cang)
@@ -102,10 +101,10 @@ fi
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
 # A previous run's workspace holds files the guest created, which are owned by
-# the container's subuid and cannot be removed from the host's uid; clear it the
+# the namespace's subuid and cannot be removed from the host's uid; clear it the
 # same way cang does.
 if [ -d "$out_dir/workspace" ]; then
-  podman unshare rm -rf "$out_dir/workspace" 2>/dev/null || rm -rf "$out_dir/workspace" 2>/dev/null || true
+  "$cang_bin" unshare -- rm -rf "$out_dir/workspace" 2>/dev/null || rm -rf "$out_dir/workspace" 2>/dev/null || true
 fi
 state_home="${state_home:-$out_dir/home}"
 workspace="${workspace:-$out_dir/workspace}"
@@ -122,38 +121,31 @@ if [ -d "$cang_bin" ]; then
 fi
 [ -x "$cang_bin" ] || die "'$cang_bin' is not executable"
 
-command -v podman >/dev/null || die "podman is required to inspect the image digests"
 command -v stat >/dev/null || die "stat is required"
 
-image_digest() {
-  local digest=""
-  # A locally built image has no RepoDigests, and an unknown reference makes
-  # podman exit 125; both cases must fall through rather than kill the run.
-  for _ in 1 2 3; do
-    digest="$(podman image inspect --format '{{index .RepoDigests 0}}' "$1" 2>/dev/null || true)"
-    if [ -z "$digest" ] || [ "$digest" = "<no value>" ]; then
-      digest="$(podman image inspect --format '{{.Id}}' "$1" 2>/dev/null || true)"
-    fi
-    [ -n "$digest" ] && break
-    sleep 1
-  done
-  printf '%s' "$digest"
-}
-digest_current="$(image_digest "$image_current")"
-digest_previous="$(image_digest "$image_previous")"
-[ -n "$digest_current" ] || die "cannot resolve image '$image_current'"
-[ -n "$digest_previous" ] || die "cannot resolve image '$image_previous'"
-[ "$digest_current" != "$digest_previous" ] ||
-  die "both images resolve to the same digest ($digest_current); a generation switch needs two"
-
-# The state home is only narrowed when the caller asked for it. cang's task
-# rootfs is built from the containers graphroot, which lives beside the images
-# this smoke boots, so an isolated state home without that graphroot finds no
-# image and tries to pull `localhost/...` from a registry that is not there.
+# The state home is only narrowed when the caller asked for it.
 if [ "$isolate_state" = 1 ]; then
   export XDG_STATE_HOME="$state_home/state"
   export XDG_CONFIG_HOME="$state_home/config"
 fi
+
+image_digest() {
+  local ref="$1" repo tag digest
+  case "$ref" in
+    *@*) printf '%s' "${ref#*@}"; return ;;
+  esac
+  repo="${ref%:*}"
+  tag="${ref##*:}"
+  if [ "$repo" = "$ref" ]; then repo="$ref"; tag="latest"; fi
+  digest="$("$cang_bin" images list 2>/dev/null | awk -v r="$repo" -v t="$tag" 'NR>1 && $1==r && $2==t {print $3; exit}')"
+  printf '%s' "$digest"
+}
+digest_current="$(image_digest "$image_current")"
+digest_previous="$(image_digest "$image_previous")"
+[ -n "$digest_current" ] || die "cannot resolve image '$image_current' in cang's shared image store (import it with 'cang images import <archive> --name $image_current')"
+[ -n "$digest_previous" ] || die "cannot resolve image '$image_previous' in cang's shared image store (import it with 'cang images import <archive> --name $image_previous')"
+[ "$digest_current" != "$digest_previous" ] ||
+  die "both images resolve to the same digest ($digest_current); a generation switch needs two"
 
 # The smoke's own workspace state (the per-workspace generation, its task dirs)
 # must start empty: a generation left over from an earlier run is already one
@@ -166,12 +158,13 @@ if [ -z "$state_root" ]; then
 fi
 slug="$(basename "$workspace")"
 smoke_state="$state_root/$slug"
-podman unshare rm -rf "$smoke_state" 2>/dev/null || rm -rf "$smoke_state" 2>/dev/null || true
+"$cang_bin" unshare -- rm -rf "$smoke_state" 2>/dev/null || rm -rf "$smoke_state" 2>/dev/null || true
 
 run_start="$(date +%s)"
 note "current image:  $image_current ($digest_current)"
 note "previous image: $image_previous ($digest_previous)"
 note "artifacts:      $out_dir"
+note "reclaim state:  cang unshare -- rm -rf $out_dir"
 
 run_boot() { # $1 label, $2 image, $3 script
   local label=$1 image=$2 script=$3

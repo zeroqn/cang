@@ -44,8 +44,9 @@ store path holding another object's bytes.
 - a btrfs output filesystem for the state root (the smoke asserts inode 256); a
   non-btrfs state root falls back to the reflink clone and this smoke will not
   pass, by design
-- two locally available cang images with different digests (e.g. the previous
-  release and the current build, loaded with `podman load`)
+- two images with different digests imported into cang's shared image store
+  (e.g. the previous release and the current build, with
+  `cang images import <archive> --name localhost/cang:latest`)
 - the default imported closure is `hello` from `cache.nixos.org`; override it
   with `CANG_SMOKE_SOURCE_PATH` / `CANG_SMOKE_SOURCE_SUBSTITUTER`. The path must
   **not** already exist in either image's store, or the import copy-ups over a

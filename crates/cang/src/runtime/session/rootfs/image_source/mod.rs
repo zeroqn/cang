@@ -2,61 +2,65 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use crate::runtime::host_tools::{RuntimeTool, runtime_tool_program};
+use kiri_image::store::{Image as KiriImage, RunConfig};
+use kiri_image::{Client as KiriClient, Platform, Reference, Store as KiriStore};
+use kiri_proto::LayerFormat;
+
 use crate::runtime::launch::plan::ImageSelection;
+use crate::runtime::maintenance::namespace;
 use crate::runtime::session::profile::{
     DisabledRootfsMaterializationRecorder, RootfsMaterializationRecorder,
 };
 use crate::runtime::session::rootfs::task::{
-    BtrfsRootfsCommands, UnsharedBtrfsRootfsCommands, snapshot_mounted_rootfs,
+    BtrfsRootfsCommands, create_traversable_dir_all, ensure_traversable_dir,
+    snapshot_mounted_rootfs,
 };
 use crate::{DEFAULT_FALLBACK_IMAGE, DEFAULT_IMAGE};
 
 mod commands;
-#[cfg(test)]
-pub(crate) use commands::ImageCacheCommandOutput;
+mod container_registry;
+mod extract;
 pub(crate) use commands::{ImageCacheCommand, run_image_cache_command};
 
-const BTRFS_IMAGE_CACHE_DIR: &str = "btrfs-snapshots";
-const CACHE_ROOTFS_DIR: &str = "rootfs";
-const CACHE_METADATA_FILE: &str = "metadata";
+pub(crate) const BTRFS_IMAGE_CACHE_DIR: &str = "btrfs-snapshots";
+pub(crate) const INTERNAL_IMAGE_CACHE_DIRS: [&str; 2] = ["nix-lower", "root-images"];
+pub(crate) const OCI_STORE_DIR: &str = "oci";
+pub(crate) const CACHE_ROOTFS_DIR: &str = "rootfs";
+pub(crate) const CACHE_METADATA_FILE: &str = "metadata";
 const GUEST_INIT_BASENAME: &str = "cang-guest-init";
-const INTERNAL_BTRFS_ROOTFS_COMMAND: &str = "btrfs-rootfs";
-const OCI_PROCESS_CONFIG_TEMPLATE: &str = r#"{{range $index, $value := .OCIv1.Config.Env}}{{printf "oci_env.%d=%x\n" $index $value}}{{end}}{{range $index, $value := .OCIv1.Config.Cmd}}{{printf "oci_cmd.%d=%x\n" $index $value}}{{end}}{{range $index, $value := .OCIv1.Config.Entrypoint}}{{printf "oci_entrypoint.%d=%x\n" $index $value}}{{end}}{{if .OCIv1.Config.WorkingDir}}{{printf "oci_workdir=%x\n" .OCIv1.Config.WorkingDir}}{{end}}"#;
+const INTERNAL_IMAGE_EXTRACT_COMMAND: &str = "image-extract";
+const INTERNAL_IMAGE_REMOVE_TREE_COMMAND: &str = "image-remove-tree";
+const KIRI_IMAGE_COMMIT: &str = "3d37e029730b0d939c4f1ccd3620c447530bab40";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BuildahPullPolicy {
+pub(crate) enum ImagePullPolicy {
     Never,
     Missing,
     Always,
 }
 
-impl BuildahPullPolicy {
-    fn as_buildah_value(self) -> &'static str {
-        match self {
-            Self::Never => "never",
-            Self::Missing => "missing",
-            Self::Always => "always",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImageSourceAttempt {
     pub(crate) reference: String,
-    pub(crate) pull_policy: BuildahPullPolicy,
+    pub(crate) pull_policy: ImagePullPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedImage {
+    pub(crate) reference: String,
+    pub(crate) digest: Option<String>,
+    pub(crate) kiri_image: Option<KiriImage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImageSourceRootfs {
     pub(crate) selected_reference: String,
     pub(crate) image_digest: Option<String>,
-    pub(crate) image_local_digest: Option<String>,
-    pub(crate) image_id: Option<String>,
     pub(crate) rootfs_path: PathBuf,
     pub(crate) process_config: OciProcessConfig,
     pub(crate) cache_profile: ImageSourceCacheProfile,
@@ -130,87 +134,129 @@ pub(crate) struct OciProcessConfig {
     pub(crate) working_dir: Option<String>,
 }
 
-pub(crate) trait BuildahCommands {
-    fn run(&self, args: &[&str]) -> Result<String>;
-    fn status(&self, args: &[&str]) -> Result<bool>;
-    fn run_unshare_materializer(&self, args: &[&str]) -> Result<String>;
-}
-
-trait ChildBuildahCommands {
-    fn run(&self, args: &[&str]) -> Result<String>;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct HostChildBuildahCommands;
-
-impl ChildBuildahCommands for HostChildBuildahCommands {
-    fn run(&self, args: &[&str]) -> Result<String> {
-        run_buildah(args)
-    }
+/// The host-independent seam over cang's image source and layer extractor.
+pub(crate) trait ImageSourceClient {
+    fn version(&self) -> Result<String>;
+    fn resolve(&self, selection: &ImageSelection, image_cache_root: &Path)
+    -> Result<ResolvedImage>;
+    fn extract_layers(
+        &self,
+        image: &ResolvedImage,
+        image_cache_root: &Path,
+        destination: &Path,
+    ) -> Result<OciProcessConfig>;
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HostBuildahCommands;
+pub(crate) struct HostImageSource;
 
-impl BuildahCommands for HostBuildahCommands {
-    fn run(&self, args: &[&str]) -> Result<String> {
-        run_buildah(args)
+impl ImageSourceClient for HostImageSource {
+    fn version(&self) -> Result<String> {
+        Ok(format!("kiri-image {KIRI_IMAGE_COMMIT}"))
     }
 
-    fn status(&self, args: &[&str]) -> Result<bool> {
-        run_buildah_status(args)
+    fn resolve(
+        &self,
+        selection: &ImageSelection,
+        image_cache_root: &Path,
+    ) -> Result<ResolvedImage> {
+        resolve_host_image(selection, image_cache_root)
     }
 
-    fn run_unshare_materializer(&self, args: &[&str]) -> Result<String> {
-        let executable = std::env::current_exe()
-            .context("failed to resolve current executable for buildah unshare materialization")?;
-        let executable = executable
-            .to_str()
-            .ok_or_else(|| anyhow!("cang executable path is not valid UTF-8"))?;
-        let mut command_args = vec![
-            "unshare".to_owned(),
-            executable.to_owned(),
-            "internal".to_owned(),
-            INTERNAL_BTRFS_ROOTFS_COMMAND.to_owned(),
-        ];
-        command_args.extend(args.iter().map(|arg| (*arg).to_owned()));
-        let borrowed = command_args.iter().map(String::as_str).collect::<Vec<_>>();
-        run_buildah(&borrowed)
+    fn extract_layers(
+        &self,
+        image: &ResolvedImage,
+        image_cache_root: &Path,
+        destination: &Path,
+    ) -> Result<OciProcessConfig> {
+        extract_host_layers(image, image_cache_root, destination)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BtrfsImageCacheEntry {
-    digest: String,
-    digest_key: String,
-    entry_dir: PathBuf,
-    rootfs_path: PathBuf,
-    metadata_path: PathBuf,
+pub(crate) struct BtrfsImageCacheEntry {
+    pub(crate) digest: String,
+    pub(crate) digest_key: String,
+    pub(crate) entry_dir: PathBuf,
+    pub(crate) rootfs_path: PathBuf,
+    pub(crate) metadata_path: PathBuf,
 }
 
 impl BtrfsImageCacheEntry {
-    fn new(cache_root: &Path, digest: &str) -> Result<Self> {
+    pub(crate) fn new(cache_root: &Path, digest: &str) -> Result<Self> {
         let digest_key = safe_digest_key(digest)?;
         let entry_dir = cache_root.join(BTRFS_IMAGE_CACHE_DIR).join(&digest_key);
         Ok(Self {
             digest: digest.to_owned(),
             digest_key,
+            entry_dir: entry_dir.clone(),
+            rootfs_path: entry_dir.join(CACHE_ROOTFS_DIR),
+            metadata_path: entry_dir.join(CACHE_METADATA_FILE),
+        })
+    }
+
+    pub(crate) fn from_entry_dir(
+        cache_root: &Path,
+        entry_dir: &Path,
+        digest_key: &str,
+    ) -> Result<Self> {
+        validate_digest_key_target(digest_key)?;
+        let digest = digest_from_digest_key_path_component(digest_key).ok_or_else(|| {
+            anyhow!("cang image cache digest key '{digest_key}' is not a valid digest key")
+        })?;
+        let entry_dir = if entry_dir.is_absolute() {
+            entry_dir.to_path_buf()
+        } else {
+            cache_root.join(entry_dir)
+        };
+        Ok(Self {
+            digest,
+            digest_key: digest_key.to_owned(),
             rootfs_path: entry_dir.join(CACHE_ROOTFS_DIR),
             metadata_path: entry_dir.join(CACHE_METADATA_FILE),
             entry_dir,
         })
     }
 
-    fn is_complete(&self) -> bool {
+    pub(crate) fn is_complete(&self) -> bool {
         self.rootfs_path.is_dir() && self.metadata_path.is_file()
     }
+}
+
+pub(crate) fn store_root(image_cache_root: &Path) -> PathBuf {
+    image_cache_root.join(OCI_STORE_DIR)
+}
+
+pub(crate) fn open_store(image_cache_root: &Path) -> Result<KiriStore> {
+    let root = store_root(image_cache_root);
+    KiriStore::open(root.clone()).with_context(|| {
+        format!(
+            "failed to open cang's shared image store '{}'",
+            root.display()
+        )
+    })
+}
+
+/// Opens the shared image store for a read-only command without creating it:
+/// `None` when no store index exists yet (a fresh or read-only state dir).
+pub(crate) fn open_existing_store(image_cache_root: &Path) -> Result<Option<KiriStore>> {
+    let root = store_root(image_cache_root);
+    if !root.is_dir() || (!root.join("images.db").is_file() && !root.join("images.json").is_file())
+    {
+        return Ok(None);
+    }
+    KiriStore::open(root.clone()).map(Some).with_context(|| {
+        format!(
+            "failed to open cang's shared image store '{}'",
+            root.display()
+        )
+    })
 }
 
 pub(crate) fn materialize_btrfs_source_rootfs(
     selection: &ImageSelection,
     destination: &Path,
     image_cache_root: &Path,
-    commands: &impl BuildahCommands,
     btrfs: &impl BtrfsRootfsCommands,
 ) -> Result<ImageSourceRootfs> {
     let mut profile = DisabledRootfsMaterializationRecorder;
@@ -218,7 +264,7 @@ pub(crate) fn materialize_btrfs_source_rootfs(
         selection,
         destination,
         image_cache_root,
-        commands,
+        &HostImageSource,
         btrfs,
         &mut profile,
     )
@@ -228,28 +274,22 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
     selection: &ImageSelection,
     destination: &Path,
     image_cache_root: &Path,
-    commands: &impl BuildahCommands,
+    source: &impl ImageSourceClient,
     btrfs: &impl BtrfsRootfsCommands,
     profile: &mut impl RootfsMaterializationRecorder,
 ) -> Result<ImageSourceRootfs> {
     profile
-        .measure_result("task_rootfs_materialization:buildah_version", || {
-            commands.run(&["--version"])
+        .measure_result("task_rootfs_materialization:image_source_version", || {
+            source.version()
         })
-        .context("failed to verify buildah; btrfs-snapshot task rootfs requires buildah")?;
+        .context("failed to verify cang's image source")?;
 
-    // One round trip answers "is the image there" and "which digest" together
-    // on the cache-hit path; only a probe buildah cannot answer falls back to
-    // the presence-then-digest sequence below.
-    let SelectedImageSource {
-        attempt,
-        digest: resolved_digest,
-    } = profile.measure_result("task_rootfs_materialization:image_probe", || {
-        select_and_resolve(selection, commands)
+    let resolved = profile.measure_result("task_rootfs_materialization:image_resolve", || {
+        source.resolve(selection, image_cache_root)
     })?;
     let mut invalid_cached_entry = false;
 
-    if let Some(digest) = resolved_digest.as_deref() {
+    if let Some(digest) = resolved.digest.as_deref() {
         let (entry, cached_entry) =
             profile.measure_result("task_rootfs_materialization:cache_entry_read", || {
                 let entry = BtrfsImageCacheEntry::new(image_cache_root, digest)?;
@@ -270,10 +310,8 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
                         )
                     })?;
                 return Ok(ImageSourceRootfs {
-                    selected_reference: attempt.reference,
+                    selected_reference: resolved.reference,
                     image_digest: Some(entry.digest.clone()),
-                    image_local_digest: cached.image_local_digest,
-                    image_id: cached.image_id,
                     rootfs_path: destination.to_path_buf(),
                     process_config: cached.process_config,
                     cache_profile: ImageSourceCacheProfile::hit(&entry),
@@ -292,9 +330,15 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
         }
     }
 
-    let materialized = profile
-        .measure_result("task_rootfs_materialization:buildah_materializer", || {
-            materialize_task_rootfs_from_buildah(&attempt, destination, commands)
+    let materialized =
+        profile.measure_result("task_rootfs_materialization:image_materializer", || {
+            materialize_task_rootfs_from_source(
+                &resolved,
+                destination,
+                image_cache_root,
+                source,
+                btrfs,
+            )
         })?;
     let Some(digest) = materialized.image_digest.as_deref() else {
         return Ok(ImageSourceRootfs {
@@ -323,73 +367,210 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
     })
 }
 
-fn materialize_task_rootfs_from_buildah(
-    attempt: &ImageSourceAttempt,
+fn materialize_task_rootfs_from_source(
+    resolved: &ResolvedImage,
     destination: &Path,
-    commands: &impl BuildahCommands,
+    image_cache_root: &Path,
+    source: &impl ImageSourceClient,
+    btrfs: &impl BtrfsRootfsCommands,
 ) -> Result<ImageSourceRootfs> {
-    let destination = destination
-        .to_str()
-        .ok_or_else(|| anyhow!("cang task rootfs path is not valid UTF-8"))?;
-    let output = commands
-        .run_unshare_materializer(&[
-            attempt.reference.as_str(),
-            attempt.pull_policy.as_buildah_value(),
-            destination,
-        ])
+    if resolved.kiri_image.is_none() {
+        bail!(
+            "image '{}' has an image-cache entry but no shared-store image record; re-import or pull the image before syncing it",
+            resolved.reference
+        );
+    }
+    if let Some(parent) = destination.parent() {
+        create_traversable_dir_all(parent)?;
+    }
+    btrfs.create_btrfs_subvolume(destination).with_context(|| {
+        format!(
+            "failed to create btrfs rootfs subvolume '{}' for image '{}'",
+            destination.display(),
+            resolved.reference
+        )
+    })?;
+    let process_config = source
+        .extract_layers(resolved, image_cache_root, destination)
         .with_context(|| {
             format!(
-                "failed to create btrfs task rootfs from Buildah image source '{}' with pull policy '{}'",
-                attempt.reference,
-                attempt.pull_policy.as_buildah_value()
+                "failed to materialize image '{}' rootfs into '{}'",
+                resolved.reference,
+                destination.display()
             )
         })?;
-    let mut rootfs = parse_materializer_output(&output)?;
-    rootfs.cache_profile = ImageSourceCacheProfile::direct_uncached("pending-cache-decision");
-    Ok(rootfs)
+    ensure_traversable_dir(destination)?;
+    find_cang_guest_init(destination).with_context(|| {
+        format!(
+            "image '{}' rootfs '{}' is not cang-compatible",
+            resolved.reference,
+            destination.display()
+        )
+    })?;
+    Ok(ImageSourceRootfs {
+        selected_reference: resolved.reference.clone(),
+        image_digest: resolved.digest.clone(),
+        rootfs_path: destination.to_path_buf(),
+        process_config,
+        cache_profile: ImageSourceCacheProfile::direct_uncached("pending-cache-decision"),
+    })
 }
 
-fn resolve_attempt_digest(
-    attempt: &ImageSourceAttempt,
-    commands: &impl BuildahCommands,
-) -> Result<Option<String>> {
-    if let Some(digest) = digest_from_reference(&attempt.reference) {
-        return Ok(Some(digest.to_owned()));
-    }
-
-    if attempt.pull_policy == BuildahPullPolicy::Always {
-        commands
-            .run(&["pull", attempt.reference.as_str()])
-            .with_context(|| format!("failed to refresh Buildah image '{}'", attempt.reference))?;
-    }
-
-    inspect_image_digest(&attempt.reference, commands)
-}
-
-fn inspect_image_digest(
-    reference: &str,
-    commands: &impl BuildahCommands,
-) -> Result<Option<String>> {
-    for template in ["{{.Digest}}", "{{.FromImageDigest}}"] {
-        match commands.run(&[
-            "inspect", "--type", "image", "--format", template, reference,
-        ]) {
-            Ok(output) => {
-                if let Some(digest) = optional_digest(output) {
-                    return Ok(Some(digest));
-                }
-            }
+fn resolve_host_image(
+    selection: &ImageSelection,
+    image_cache_root: &Path,
+) -> Result<ResolvedImage> {
+    let store = open_store(image_cache_root)?;
+    let attempts = selection_attempts(selection);
+    let mut last_error = None;
+    for (index, attempt) in attempts.iter().enumerate() {
+        match resolve_attempt(attempt, image_cache_root, &store) {
+            Ok(resolved) => return Ok(resolved),
             Err(err) => {
+                let is_last = index + 1 == attempts.len();
+                if is_last {
+                    return Err(err);
+                }
                 tracing::debug!(
-                    image = reference,
-                    template,
+                    image = attempt.reference,
                     error = %format!("{err:#}"),
-                    "Buildah image digest inspect did not resolve a digest"
+                    "image selection attempt failed; trying fallback"
                 );
+                last_error = Some(err);
             }
         }
     }
-    Ok(None)
+    Err(last_error.unwrap_or_else(|| anyhow!("no image source selection attempt was made")))
+}
+
+fn selection_attempts(selection: &ImageSelection) -> Vec<ImageSourceAttempt> {
+    match selection {
+        ImageSelection::CanonicalWithRefresh => vec![ImageSourceAttempt {
+            reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
+            pull_policy: ImagePullPolicy::Always,
+        }],
+        ImageSelection::Explicit { reference } => vec![ImageSourceAttempt {
+            reference: reference.clone(),
+            pull_policy: ImagePullPolicy::Missing,
+        }],
+        ImageSelection::PreferLocalhostThenCanonical => vec![
+            ImageSourceAttempt {
+                reference: DEFAULT_IMAGE.to_owned(),
+                pull_policy: ImagePullPolicy::Never,
+            },
+            ImageSourceAttempt {
+                reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
+                pull_policy: ImagePullPolicy::Missing,
+            },
+        ],
+    }
+}
+
+fn resolve_attempt(
+    attempt: &ImageSourceAttempt,
+    image_cache_root: &Path,
+    store: &KiriStore,
+) -> Result<ResolvedImage> {
+    if attempt.pull_policy == ImagePullPolicy::Always {
+        let image = pull_reference(store, &attempt.reference)?;
+        return Ok(resolved_from_image(&attempt.reference, image));
+    }
+    if let Some(image) = store.find(&attempt.reference)? {
+        return Ok(resolved_from_image(&attempt.reference, image));
+    }
+    if let Some((reference, digest)) = find_cache_reference(image_cache_root, &attempt.reference)? {
+        return Ok(ResolvedImage {
+            reference,
+            digest: Some(digest),
+            kiri_image: None,
+        });
+    }
+    if let Some(digest) = digest_from_reference(&attempt.reference)
+        && let Some(entry_digest) = cache_digest_if_complete(image_cache_root, digest)?
+    {
+        return Ok(ResolvedImage {
+            reference: attempt.reference.clone(),
+            digest: Some(entry_digest),
+            kiri_image: None,
+        });
+    }
+    match attempt.pull_policy {
+        ImagePullPolicy::Never => bail!(
+            "image '{}' is not present in cang's shared image store or rootfs cache and pull policy is never",
+            attempt.reference
+        ),
+        ImagePullPolicy::Missing | ImagePullPolicy::Always => {
+            let image = pull_reference(store, &attempt.reference)?;
+            Ok(resolved_from_image(&attempt.reference, image))
+        }
+    }
+}
+
+fn resolved_from_image(reference: &str, image: KiriImage) -> ResolvedImage {
+    ResolvedImage {
+        reference: reference.to_owned(),
+        digest: Some(image.digest.clone()),
+        kiri_image: Some(image),
+    }
+}
+
+fn pull_reference(store: &KiriStore, reference: &str) -> Result<KiriImage> {
+    let parsed = Reference::parse(reference)
+        .map_err(|err| anyhow!("invalid image reference '{reference}': {err}"))?;
+    let settings = container_registry::load_settings();
+    for warning in &settings.warnings {
+        eprintln!("cang: warning: {warning}");
+    }
+    let platform = Platform::host_linux();
+    if let Some(blocked) = settings.blocked_registry_for(&parsed.registry) {
+        bail!(
+            "registry '{}' is blocked by containers registries.conf (entry '{}')",
+            parsed.registry,
+            blocked
+        );
+    }
+    let credentials = settings.credentials_for(&parsed.registry);
+    let mut mirror_error = None;
+    for mirror in settings.mirrors_for(&parsed.registry) {
+        let target = parsed.via(&mirror.host, mirror.prefix.as_deref());
+        let mirror_credentials = settings
+            .credentials_for(&target.registry)
+            .or_else(|| credentials.clone());
+        let client = KiriClient::new()
+            .with_config(settings.config.clone())
+            .with_credentials(mirror_credentials);
+        match client.fetch_with(
+            store,
+            &target,
+            &platform,
+            &|_progress| {},
+            &kiri_image::Cancel::new(),
+        ) {
+            Ok(mut image) => {
+                image.name = parsed.short();
+                image.mirror = Some(mirror.host.clone());
+                store.put_image(image.clone()).map_err(|err| {
+                    anyhow!(
+                        "failed to record image '{reference}' pulled from mirror '{}': {err}",
+                        mirror.host
+                    )
+                })?;
+                return Ok(image);
+            }
+            Err(err) => mirror_error = Some(err),
+        }
+    }
+    let client = KiriClient::new()
+        .with_config(settings.config)
+        .with_credentials(credentials);
+    client
+        .pull(store, &parsed, &platform, &|_progress| {})
+        .map_err(|err| match mirror_error {
+            Some(mirror_err) => anyhow!(
+                "failed to pull image '{reference}': {err} (configured mirrors also failed: {mirror_err})"
+            ),
+            None => anyhow!("failed to pull image '{reference}': {err}"),
+        })
 }
 
 fn digest_from_reference(reference: &str) -> Option<&str> {
@@ -397,6 +578,140 @@ fn digest_from_reference(reference: &str) -> Option<&str> {
         .split_once('@')
         .map(|(_, digest)| digest)
         .filter(|digest| digest_is_known(digest))
+        .or_else(|| {
+            reference
+                .strip_prefix("sha256:")
+                .filter(|hex| !hex.is_empty())
+                .map(|_| reference)
+        })
+}
+
+fn find_cache_reference(
+    image_cache_root: &Path,
+    reference: &str,
+) -> Result<Option<(String, String)>> {
+    let cache_dir = image_cache_root.join(BTRFS_IMAGE_CACHE_DIR);
+    if !cache_dir.is_dir() {
+        return Ok(None);
+    }
+    for dir_entry in fs::read_dir(&cache_dir)? {
+        let dir_entry = dir_entry?;
+        if !dir_entry.file_type()?.is_dir() {
+            continue;
+        }
+        let digest_key = dir_entry.file_name().to_string_lossy().to_string();
+        if INTERNAL_IMAGE_CACHE_DIRS.contains(&digest_key.as_str()) {
+            continue;
+        }
+        let entry_dir = dir_entry.path();
+        if !entry_dir.join(CACHE_ROOTFS_DIR).is_dir()
+            || !entry_dir.join(CACHE_METADATA_FILE).is_file()
+        {
+            continue;
+        }
+        let metadata = match fs::read_to_string(entry_dir.join(CACHE_METADATA_FILE)) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let cached = match parse_cache_metadata(&metadata, &entry_dir.join(CACHE_ROOTFS_DIR)) {
+            Ok(cached) => cached,
+            Err(_) => continue,
+        };
+        if cached.selected_reference != reference {
+            continue;
+        }
+        let digest = cached
+            .image_digest
+            .or_else(|| digest_from_digest_key_path_component(&digest_key));
+        if let Some(digest) = digest {
+            return Ok(Some((cached.selected_reference, digest)));
+        }
+    }
+    Ok(None)
+}
+
+fn cache_digest_if_complete(image_cache_root: &Path, digest: &str) -> Result<Option<String>> {
+    let entry = BtrfsImageCacheEntry::new(image_cache_root, digest)?;
+    if entry.is_complete() {
+        return Ok(Some(entry.digest));
+    }
+    Ok(None)
+}
+
+fn extract_host_layers(
+    resolved: &ResolvedImage,
+    image_cache_root: &Path,
+    destination: &Path,
+) -> Result<OciProcessConfig> {
+    let image = resolved.kiri_image.as_ref().ok_or_else(|| {
+        anyhow!(
+            "image '{}' has no shared-store image record to extract",
+            resolved.reference
+        )
+    })?;
+    let store = open_store(image_cache_root)?;
+    let mut manifest = String::new();
+    for layer in &image.layers {
+        let blob = store
+            .verified_blob_path(&layer.digest)
+            .with_context(|| format!("image layer blob '{}' is not usable", layer.digest))?;
+        let blob_str = blob
+            .to_str()
+            .ok_or_else(|| anyhow!("layer blob path '{}' is not UTF-8", blob.display()))?;
+        manifest.push_str(blob_str);
+        manifest.push('\n');
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let manifest_path = parent.join(format!(
+        ".cang-extract-{}-{}.txt",
+        std::process::id(),
+        monotonic_nanos()
+    ));
+    fs::write(&manifest_path, manifest).with_context(|| {
+        format!(
+            "failed to write image extraction manifest '{}'",
+            manifest_path.display()
+        )
+    })?;
+    let extraction = (|| -> Result<()> {
+        let exe = std::env::current_exe()
+            .context("failed to resolve the cang executable for image extraction")?;
+        let mut command = Command::new(exe);
+        command
+            .arg("internal")
+            .arg(INTERNAL_IMAGE_EXTRACT_COMMAND)
+            .arg(&manifest_path)
+            .arg(destination);
+        namespace::wrap(&mut command)?;
+        let output = command.output().with_context(|| {
+            format!(
+                "failed to run cang's layer extractor for '{}'",
+                resolved.reference
+            )
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "cang's layer extractor failed for '{}' ({}): {}",
+                resolved.reference,
+                output.status,
+                stderr.trim()
+            );
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&manifest_path);
+    extraction?;
+    Ok(process_config_from_kiri(&image.config))
+}
+
+fn process_config_from_kiri(config: &RunConfig) -> OciProcessConfig {
+    OciProcessConfig {
+        env: config.env.clone(),
+        cmd: config.cmd.clone(),
+        entrypoint: config.entrypoint.clone(),
+        working_dir: (!config.working_dir.is_empty()).then(|| config.working_dir.clone()),
+    }
 }
 
 fn read_valid_cache_entry(entry: &BtrfsImageCacheEntry) -> Result<Option<ImageSourceRootfs>> {
@@ -426,7 +741,10 @@ fn read_valid_cache_entry(entry: &BtrfsImageCacheEntry) -> Result<Option<ImageSo
     Ok(Some(cached))
 }
 
-fn parse_cache_metadata(metadata: &str, rootfs_path: &Path) -> Result<ImageSourceRootfs> {
+pub(crate) fn parse_cache_metadata(
+    metadata: &str,
+    rootfs_path: &Path,
+) -> Result<ImageSourceRootfs> {
     let rootfs_path = rootfs_path
         .to_str()
         .ok_or_else(|| anyhow!("cang image-source cache rootfs path is not valid UTF-8"))?;
@@ -439,7 +757,7 @@ fn populate_cache_entry(
     btrfs: &impl BtrfsRootfsCommands,
 ) -> Result<()> {
     reset_cache_entry(entry, btrfs)?;
-    fs::create_dir_all(&entry.entry_dir).with_context(|| {
+    create_traversable_dir_all(&entry.entry_dir).with_context(|| {
         format!(
             "failed to create cang btrfs image-source cache entry '{}'",
             entry.entry_dir.display()
@@ -448,6 +766,8 @@ fn populate_cache_entry(
 
     let result = (|| {
         snapshot_mounted_rootfs(&source.rootfs_path, &entry.rootfs_path, btrfs)?;
+        ensure_traversable_dir(&entry.entry_dir)?;
+        ensure_traversable_dir(&entry.rootfs_path)?;
         fs::write(&entry.metadata_path, format_cache_metadata(source)).with_context(|| {
             format!(
                 "failed to write cang btrfs image-source cache metadata '{}'",
@@ -468,16 +788,18 @@ fn populate_cache_entry(
     Ok(())
 }
 
-fn reset_cache_entry(entry: &BtrfsImageCacheEntry, btrfs: &impl BtrfsRootfsCommands) -> Result<()> {
-    if entry.rootfs_path.exists() {
-        btrfs
-            .delete_btrfs_subvolume(&entry.rootfs_path)
-            .with_context(|| {
-                format!(
-                    "failed to delete stale cang btrfs image-source cache rootfs '{}'",
-                    entry.rootfs_path.display()
-                )
-            })?;
+pub(crate) fn reset_cache_entry(
+    entry: &BtrfsImageCacheEntry,
+    btrfs: &impl BtrfsRootfsCommands,
+) -> Result<()> {
+    if entry.rootfs_path.exists()
+        && let Err(err) = btrfs.delete_btrfs_subvolume(&entry.rootfs_path)
+    {
+        tracing::debug!(
+            path = %entry.rootfs_path.display(),
+            error = %format!("{err:#}"),
+            "btrfs subvolume delete did not succeed on cache entry; falling back to tree removal"
+        );
     }
     if entry.entry_dir.exists() {
         remove_cache_entry_tree(&entry.entry_dir).with_context(|| {
@@ -490,9 +812,54 @@ fn reset_cache_entry(entry: &BtrfsImageCacheEntry, btrfs: &impl BtrfsRootfsComma
     Ok(())
 }
 
-fn remove_cache_entry_tree(path: &Path) -> Result<()> {
-    make_directories_owner_writable(path)?;
-    fs::remove_dir_all(path)?;
+pub(crate) fn remove_cache_entry_tree(path: &Path) -> Result<()> {
+    if !path.exists() && fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    match remove_tree_direct(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::debug!(
+                path = %path.display(),
+                error = %format!("{err:#}"),
+                "direct cache tree removal failed; retrying inside cang's keep-id namespace"
+            );
+            let exe = std::env::current_exe()
+                .context("failed to resolve the cang executable for cache tree removal")?;
+            let mut command = Command::new(exe);
+            command
+                .arg("internal")
+                .arg(INTERNAL_IMAGE_REMOVE_TREE_COMMAND)
+                .arg(path);
+            namespace::wrap(&mut command)?;
+            let output = command.output().with_context(|| {
+                format!(
+                    "failed to remove cache tree '{}' inside cang's keep-id namespace",
+                    path.display()
+                )
+            })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "failed to remove cache tree '{}' inside cang's keep-id namespace: {}",
+                    path.display(),
+                    stderr.trim()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn remove_tree_direct(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat '{}'", path.display()))?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        make_directories_owner_writable(path)?;
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
     Ok(())
 }
 
@@ -502,7 +869,6 @@ fn make_directories_owner_writable(path: &Path) -> Result<()> {
     if !metadata.is_dir() {
         return Ok(());
     }
-
     let mode = metadata.permissions().mode();
     if mode & 0o200 == 0 {
         fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700)).with_context(|| {
@@ -512,7 +878,6 @@ fn make_directories_owner_writable(path: &Path) -> Result<()> {
             )
         })?;
     }
-
     for entry in
         fs::read_dir(path).with_context(|| format!("failed to read '{}'", path.display()))?
     {
@@ -521,23 +886,17 @@ fn make_directories_owner_writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn format_cache_metadata(rootfs: &ImageSourceRootfs) -> String {
+pub(crate) fn format_cache_metadata(rootfs: &ImageSourceRootfs) -> String {
     let mut output = String::new();
     output.push_str(&format!("selected_image={}\n", rootfs.selected_reference));
     if let Some(digest) = &rootfs.image_digest {
         output.push_str(&format!("image_digest={digest}\n"));
     }
-    if let Some(ref digest) = rootfs.image_local_digest {
-        output.push_str(&format!("image_local_digest={digest}\n"));
-    }
-    if let Some(ref id) = rootfs.image_id {
-        output.push_str(&format!("image_id={id}\n"));
-    }
     output.push_str(&format_oci_process_config(&rootfs.process_config));
     output
 }
 
-fn safe_digest_key(digest: &str) -> Result<String> {
+pub(crate) fn safe_digest_key(digest: &str) -> Result<String> {
     let (algorithm, value) = digest
         .split_once(':')
         .ok_or_else(|| anyhow!("image digest '{digest}' must use algorithm:value form"))?;
@@ -562,131 +921,31 @@ fn safe_digest_key(digest: &str) -> Result<String> {
     Ok(format!("{algorithm}-{value}"))
 }
 
-/// The image a launch serves, plus its local digest when the selection resolved
-/// one in the same round trip.
-struct SelectedImageSource {
-    attempt: ImageSourceAttempt,
-    digest: Option<String>,
-}
-
-/// What one `buildah inspect` managed to say about a reference.
-enum ImageProbe {
-    /// The reference is present in local storage and holds this digest; `None`
-    /// is "present, but buildah reports no digest for it", not a failure.
-    Present(Option<String>),
-    /// buildah did not answer: a storage object type whose template has no
-    /// `FromImageDigest` field, an absent image, or a failed exec. All three
-    /// exit non-zero with no way to tell them apart, so the caller keeps the
-    /// tested presence-then-digest sequence.
-    Unanswered,
-}
-
-/// Asks buildah one question instead of three: every launch pays for
-/// `buildah inspect` twice on the hit path - once to learn whether the local
-/// image is there, once to learn its digest - and the digest field answers both,
-/// because an image whose digest buildah reports is an image it also found.
-/// The field is `FromImageDigest` rather than `Digest` because cang's own local
-/// image is a `buildah.BuilderInfo`, whose template has no `Digest` field at all
-/// (that query fails and costs a second exec on every launch).
-fn probe_reference(reference: &str, commands: &impl BuildahCommands) -> ImageProbe {
-    let Ok(output) = commands.run(&[
-        "inspect",
-        "--type",
-        "image",
-        "--format",
-        "{{.FromImageDigest}}",
-        reference,
-    ]) else {
-        return ImageProbe::Unanswered;
-    };
-    ImageProbe::Present(optional_digest(output))
-}
-
-fn select_and_resolve(
-    selection: &ImageSelection,
-    commands: &impl BuildahCommands,
-) -> Result<SelectedImageSource> {
-    match selection {
-        // A refresh pulls first, so its digest query cannot be merged into a
-        // presence probe taken before the pull.
-        ImageSelection::CanonicalWithRefresh => {
-            let attempt = ImageSourceAttempt {
-                reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-                pull_policy: BuildahPullPolicy::Always,
-            };
-            let digest = resolve_attempt_digest(&attempt, commands)?;
-            Ok(SelectedImageSource { attempt, digest })
-        }
-        ImageSelection::Explicit { reference } => {
-            let attempt = ImageSourceAttempt {
-                reference: reference.clone(),
-                pull_policy: BuildahPullPolicy::Missing,
-            };
-            // A reference that names its own digest needs no query at all.
-            if let Some(digest) = digest_from_reference(reference) {
-                return Ok(SelectedImageSource {
-                    attempt,
-                    digest: Some(digest.to_owned()),
-                });
-            }
-            if let ImageProbe::Present(digest) = probe_reference(&attempt.reference, commands) {
-                return Ok(SelectedImageSource { attempt, digest });
-            }
-            let digest = resolve_attempt_digest(&attempt, commands)?;
-            Ok(SelectedImageSource { attempt, digest })
-        }
-        ImageSelection::PreferLocalhostThenCanonical => {
-            let attempt = ImageSourceAttempt {
-                reference: DEFAULT_IMAGE.to_owned(),
-                pull_policy: BuildahPullPolicy::Never,
-            };
-            if let ImageProbe::Present(digest) = probe_reference(&attempt.reference, commands) {
-                return Ok(SelectedImageSource { attempt, digest });
-            }
-            let attempt = select_attempt(selection, commands)?;
-            let digest = resolve_attempt_digest(&attempt, commands)?;
-            Ok(SelectedImageSource { attempt, digest })
-        }
+fn validate_digest_key_target(target: &str) -> Result<()> {
+    if target == "."
+        || target == ".."
+        || target.contains('/')
+        || target.contains('\\')
+        || !target
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        bail!("cang image cache digest key '{target}' is not safe");
     }
+    Ok(())
 }
 
-fn select_attempt(
-    selection: &ImageSelection,
-    commands: &impl BuildahCommands,
-) -> Result<ImageSourceAttempt> {
-    match selection {
-        ImageSelection::PreferLocalhostThenCanonical => {
-            if commands
-                .status(&["inspect", "--type", "image", DEFAULT_IMAGE])
-                .with_context(|| format!("failed to inspect local cang image '{DEFAULT_IMAGE}'"))?
-            {
-                Ok(ImageSourceAttempt {
-                    reference: DEFAULT_IMAGE.to_owned(),
-                    pull_policy: BuildahPullPolicy::Never,
-                })
-            } else {
-                Ok(ImageSourceAttempt {
-                    reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-                    pull_policy: BuildahPullPolicy::Missing,
-                })
-            }
-        }
-        ImageSelection::CanonicalWithRefresh => Ok(ImageSourceAttempt {
-            reference: DEFAULT_FALLBACK_IMAGE.to_owned(),
-            pull_policy: BuildahPullPolicy::Always,
-        }),
-        ImageSelection::Explicit { reference } => Ok(ImageSourceAttempt {
-            reference: reference.clone(),
-            pull_policy: BuildahPullPolicy::Missing,
-        }),
+pub(crate) fn digest_from_digest_key_path_component(key: &str) -> Option<String> {
+    let (algorithm, value) = key.split_once('-')?;
+    if algorithm.is_empty() || value.is_empty() {
+        return None;
     }
+    Some(format!("{algorithm}:{value}"))
 }
 
-fn parse_materializer_output(output: &str) -> Result<ImageSourceRootfs> {
+pub(crate) fn parse_materializer_output(output: &str) -> Result<ImageSourceRootfs> {
     let mut selected_reference = None;
     let mut image_digest = None;
-    let mut image_local_digest = None;
-    let mut image_id = None;
     let mut rootfs_path = None;
     let mut env = BTreeMap::new();
     let mut cmd = BTreeMap::new();
@@ -709,17 +968,15 @@ fn parse_materializer_output(output: &str) -> Result<ImageSourceRootfs> {
                     selected_reference = Some(value.to_owned());
                 }
                 "image_digest" if digest_is_known(value) => image_digest = Some(value.to_owned()),
-                "image_local_digest" if digest_is_known(value) => {
-                    image_local_digest = Some(value.to_owned());
-                }
-                "image_id" if !value.is_empty() => image_id = Some(value.to_owned()),
                 "rootfs_path" if !value.is_empty() => rootfs_path = Some(PathBuf::from(value)),
                 "oci_workdir" => {
                     if working_dir.is_some() {
-                        bail!("Buildah materializer repeated {key}");
+                        bail!("image cache metadata repeated {key}");
                     }
                     working_dir = Some(decode_hex_field(key, value)?);
                 }
+                // Legacy cache metadata may carry removed image_id and
+                // image_local_digest lines; ignore them for compatibility.
                 _ => {}
             }
         }
@@ -727,12 +984,10 @@ fn parse_materializer_output(output: &str) -> Result<ImageSourceRootfs> {
 
     Ok(ImageSourceRootfs {
         selected_reference: selected_reference
-            .ok_or_else(|| anyhow!("Buildah materializer did not report selected image"))?,
+            .ok_or_else(|| anyhow!("image cache metadata did not report a selected image"))?,
         image_digest,
-        image_local_digest,
-        image_id,
         rootfs_path: rootfs_path
-            .ok_or_else(|| anyhow!("Buildah materializer did not report task rootfs path"))?,
+            .ok_or_else(|| anyhow!("image cache metadata did not report a rootfs path"))?,
         process_config: OciProcessConfig {
             env: env.into_values().collect(),
             cmd: cmd.into_values().collect(),
@@ -746,12 +1001,12 @@ fn parse_materializer_output(output: &str) -> Result<ImageSourceRootfs> {
 fn parse_oci_index(key: &str, value: &str) -> Result<usize> {
     value
         .parse::<usize>()
-        .with_context(|| format!("Buildah materializer field {key} has invalid index"))
+        .with_context(|| format!("image cache metadata field {key} has invalid index"))
 }
 
 fn decode_hex_field(key: &str, encoded: &str) -> Result<String> {
     if !encoded.len().is_multiple_of(2) {
-        bail!("Buildah materializer field {key} has odd-length hex");
+        bail!("image cache metadata field {key} has odd-length hex");
     }
     let bytes = encoded
         .as_bytes()
@@ -764,7 +1019,7 @@ fn decode_hex_field(key: &str, encoded: &str) -> Result<String> {
         })
         .collect::<std::result::Result<Vec<_>, anyhow::Error>>()?;
     String::from_utf8(bytes)
-        .with_context(|| format!("Buildah materializer field {key} is not UTF-8"))
+        .with_context(|| format!("image cache metadata field {key} is not UTF-8"))
 }
 
 fn digest_is_known(value: &str) -> bool {
@@ -779,26 +1034,65 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
         .ok_or_else(|| anyhow!("missing internal command"))?;
 
     match command.as_str() {
-        INTERNAL_BTRFS_ROOTFS_COMMAND => {
-            let image_ref = next_utf8_arg(&mut args, "image reference")?;
-            let pull_policy = next_utf8_arg(&mut args, "pull policy")?;
+        INTERNAL_IMAGE_EXTRACT_COMMAND => {
+            let manifest = next_path_arg(&mut args, "extraction manifest")?;
             let destination = next_path_arg(&mut args, "destination rootfs")?;
             ensure_no_extra_args(args)?;
-            run_btrfs_rootfs_child(&image_ref, &pull_policy, &destination)
+            run_image_extract_child(&manifest, &destination)
+        }
+        INTERNAL_IMAGE_REMOVE_TREE_COMMAND => {
+            let path = next_path_arg(&mut args, "tree path")?;
+            ensure_no_extra_args(args)?;
+            remove_tree_direct(&path)
         }
         _ => bail!("unknown internal command '{command}'"),
     }
 }
 
-fn next_utf8_arg(args: &mut impl Iterator<Item = OsString>, label: &str) -> Result<String> {
-    args.next()
-        .ok_or_else(|| anyhow!("missing internal {label} argument"))?
-        .into_string()
-        .map_err(|_| anyhow!("internal {label} argument is not valid UTF-8"))
+fn run_image_extract_child(manifest_path: &Path, destination: &Path) -> Result<()> {
+    let manifest = fs::read_to_string(manifest_path).with_context(|| {
+        format!(
+            "failed to read image extraction manifest '{}'",
+            manifest_path.display()
+        )
+    })?;
+    let mut extractor = extract::LayerExtractor::new(destination);
+    for line in manifest
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let blob_path = Path::new(line);
+        let file = fs::File::open(blob_path)
+            .with_context(|| format!("failed to open layer blob '{}'", blob_path.display()))?;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let format = {
+            let head = reader
+                .fill_buf()
+                .context("failed to sniff layer blob format")?;
+            LayerFormat::sniff(head)
+        };
+        let mut layer_reader = kiri_zstd::tar_reader(format, reader);
+        extractor
+            .extract_layer(&mut layer_reader)
+            .with_context(|| format!("failed to extract layer blob '{}'", blob_path.display()))?;
+    }
+    extractor.finish().with_context(|| {
+        format!(
+            "failed to finish image rootfs extraction in '{}'",
+            destination.display()
+        )
+    })?;
+    Ok(())
 }
 
 fn next_path_arg(args: &mut impl Iterator<Item = OsString>, label: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(next_utf8_arg(args, label)?))
+    let arg = args
+        .next()
+        .ok_or_else(|| anyhow!("missing internal {label} argument"))?
+        .into_string()
+        .map_err(|_| anyhow!("internal {label} argument is not valid UTF-8"))?;
+    Ok(PathBuf::from(arg))
 }
 
 fn ensure_no_extra_args(mut args: impl Iterator<Item = OsString>) -> Result<()> {
@@ -808,220 +1102,7 @@ fn ensure_no_extra_args(mut args: impl Iterator<Item = OsString>) -> Result<()> 
     Ok(())
 }
 
-fn run_btrfs_rootfs_child(image_ref: &str, pull_policy: &str, destination: &Path) -> Result<()> {
-    run_btrfs_rootfs_child_with_commands(
-        image_ref,
-        pull_policy,
-        destination,
-        &HostChildBuildahCommands,
-        &UnsharedBtrfsRootfsCommands,
-    )
-}
-
-fn run_btrfs_rootfs_child_with_commands(
-    image_ref: &str,
-    pull_policy: &str,
-    destination: &Path,
-    buildah: &impl ChildBuildahCommands,
-    btrfs: &impl BtrfsRootfsCommands,
-) -> Result<()> {
-    let container_id = trim_required(
-        buildah.run(&["from", &format!("--pull={pull_policy}"), image_ref])?,
-        "buildah from did not return a container id",
-    )?;
-    let mut container = BuildahContainerGuard::new(buildah, container_id);
-    let image_local_digest = match buildah.run(&[
-        "inspect",
-        "--type",
-        "image",
-        "--format",
-        "{{.Digest}}",
-        image_ref,
-    ]) {
-        Ok(output) => optional_digest(output),
-        Err(err) => {
-            tracing::debug!(
-                image = image_ref,
-                error = %format!("{err:#}"),
-                "Buildah image digest inspect did not resolve a local digest"
-            );
-            None
-        }
-    };
-    let image_digest = optional_digest(buildah.run(&[
-        "inspect",
-        "--format",
-        "{{.FromImageDigest}}",
-        container.id(),
-    ])?);
-    let image_id = optional_digest(buildah.run(&[
-        "inspect",
-        "--format",
-        "{{.FromImageID}}",
-        container.id(),
-    ])?);
-    let process_config = inspect_oci_process_config(buildah, container.id())?;
-    let mounted_rootfs = PathBuf::from(trim_required(
-        buildah.run(&["mount", container.id()])?,
-        "buildah mount did not return a mounted rootfs path",
-    )?);
-    container.mark_mounted();
-
-    find_cang_guest_init(&mounted_rootfs).with_context(|| {
-        format!(
-            "Buildah-mounted image rootfs '{}' is not cang-compatible",
-            mounted_rootfs.display()
-        )
-    })?;
-    snapshot_mounted_rootfs(&mounted_rootfs, destination, btrfs).with_context(|| {
-        format!(
-            "failed to btrfs-snapshot Buildah-mounted rootfs '{}' to '{}'",
-            mounted_rootfs.display(),
-            destination.display()
-        )
-    })?;
-    fix_rootfs_ownership(destination).with_context(|| {
-        format!(
-            "failed to fix rootfs ownership for '{}'",
-            destination.display()
-        )
-    })?;
-    fix_nix_store_ownership(destination).with_context(|| {
-        format!(
-            "failed to fix nix store ownership for '{}'",
-            destination.display()
-        )
-    })?;
-
-    println!("selected_image={image_ref}");
-    if let Some(digest) = image_digest {
-        println!("image_digest={digest}");
-    }
-    if let Some(ref digest) = image_local_digest {
-        println!("image_local_digest={digest}");
-    }
-    if let Some(ref id) = image_id {
-        println!("image_id={id}");
-    }
-    println!("rootfs_path={}", destination.display());
-    print_oci_process_config(&process_config);
-    Ok(())
-}
-
-fn fix_rootfs_ownership(rootfs: &Path) -> Result<()> {
-    if !rootfs.exists() {
-        return Ok(());
-    }
-    fix_ownership_recursive(rootfs)
-}
-
-fn fix_nix_store_ownership(rootfs: &Path) -> Result<()> {
-    let store = rootfs.join("nix/store");
-    if !store.exists() {
-        return Ok(());
-    }
-    // SAFETY: fchownat with AT_SYMLINK_NOFOLLOW; we own the rootfs snapshot.
-    // In production this runs inside the keep-id namespace as uid 0 with
-    // CAP_CHOWN where gid 30000 is unconditionally mapped; the chown always
-    // succeeds. Gracefully skip when the caller lacks the capability or the
-    // gid is not mapped (e.g. test harnesses).
-    let rc = unsafe {
-        libc::fchownat(
-            libc::AT_FDCWD,
-            path_cstr(&store)?.as_ptr(),
-            u32::MAX,
-            30000,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        let code = err.raw_os_error();
-        // EPERM: caller lacks CAP_CHOWN outside the keep-id namespace.
-        // EINVAL: gid 30000 is not mapped in the caller's user namespace.
-        // Both are expected when running outside the keep-id namespace
-        // (e.g. test harnesses); in production the chown always succeeds.
-        if code == Some(libc::EPERM) || code == Some(libc::EINVAL) {
-            tracing::debug!("skipping nix store chown for '{}': {err}", store.display());
-        } else {
-            return Err(err).with_context(|| {
-                format!(
-                    "failed to chown '{}' to :nixbld (gid 30000)",
-                    store.display()
-                )
-            });
-        }
-    }
-    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o1775))
-        .with_context(|| format!("failed to chmod '{}' to 1775", store.display()))?;
-    Ok(())
-}
-
-fn fix_ownership_recursive(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to stat '{}'", path.display()))?;
-    let uid = metadata.uid();
-    let gid = metadata.gid();
-    if uid == 0 || gid == 0 {
-        let new_uid = if uid == 0 { 1 } else { uid };
-        let new_gid = if gid == 0 { 1 } else { gid };
-        // SAFETY: fchownat with AT_SYMLINK_NOFOLLOW; we own the path.
-        let rc = unsafe {
-            libc::fchownat(
-                libc::AT_FDCWD,
-                path_cstr(path)?.as_ptr(),
-                new_uid,
-                new_gid,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to chown '{}'", path.display()));
-        }
-    }
-    if metadata.is_dir() {
-        for entry in fs::read_dir(path)
-            .with_context(|| format!("failed to read dir '{}'", path.display()))?
-        {
-            let entry =
-                entry.with_context(|| format!("failed to read entry in '{}'", path.display()))?;
-            fix_ownership_recursive(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn path_cstr(path: &Path) -> Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes()).context("path contains interior NUL")
-}
-
-fn inspect_oci_process_config(
-    buildah: &impl ChildBuildahCommands,
-    container_id: &str,
-) -> Result<OciProcessConfig> {
-    let output = buildah.run(&[
-        "inspect",
-        "--format",
-        OCI_PROCESS_CONFIG_TEMPLATE,
-        container_id,
-    ])?;
-    parse_oci_process_config_output(&output)
-}
-
-fn parse_oci_process_config_output(output: &str) -> Result<OciProcessConfig> {
-    parse_materializer_output(&format!(
-        "selected_image=placeholder\nrootfs_path=/placeholder\n{output}"
-    ))
-    .map(|rootfs| rootfs.process_config)
-}
-
-fn print_oci_process_config(config: &OciProcessConfig) {
-    print!("{}", format_oci_process_config(config));
-}
-
-fn format_oci_process_config(config: &OciProcessConfig) -> String {
+pub(crate) fn format_oci_process_config(config: &OciProcessConfig) -> String {
     let mut output = String::new();
     for (index, value) in config.env.iter().enumerate() {
         output.push_str(&format!("oci_env.{index}={}\n", encode_hex(value)));
@@ -1044,93 +1125,6 @@ fn encode_hex(value: &str) -> String {
         encoded.push_str(&format!("{byte:02x}"));
     }
     encoded
-}
-
-fn run_buildah(args: &[&str]) -> Result<String> {
-    let output = Command::new(runtime_tool_program(RuntimeTool::Buildah))
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => anyhow!(
-                "buildah is not installed or not available on PATH; cang btrfs-snapshot task rootfs requires buildah"
-            ),
-            _ => err.into(),
-        })
-        .with_context(|| format!("failed to run buildah {}", args.join(" ")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.is_empty() {
-            bail!("buildah {} failed", args.join(" "));
-        }
-        bail!("buildah {} failed: {stderr}", args.join(" "));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-fn run_buildah_status(args: &[&str]) -> Result<bool> {
-    let status = match Command::new(runtime_tool_program(RuntimeTool::Buildah))
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) => status,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(anyhow!(err))
-                .with_context(|| format!("failed to run buildah {}", args.join(" ")));
-        }
-    };
-    Ok(status.success())
-}
-
-fn trim_required(output: String, empty_message: &'static str) -> Result<String> {
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        bail!(empty_message);
-    }
-    Ok(trimmed.to_owned())
-}
-
-fn optional_digest(output: String) -> Option<String> {
-    let digest = output.trim();
-    digest_is_known(digest).then(|| digest.to_owned())
-}
-
-struct BuildahContainerGuard<'a, C: ChildBuildahCommands> {
-    commands: &'a C,
-    id: String,
-    mounted: bool,
-}
-
-impl<'a, C: ChildBuildahCommands> BuildahContainerGuard<'a, C> {
-    fn new(commands: &'a C, id: String) -> Self {
-        Self {
-            commands,
-            id,
-            mounted: false,
-        }
-    }
-
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn mark_mounted(&mut self) {
-        self.mounted = true;
-    }
-}
-
-impl<C: ChildBuildahCommands> Drop for BuildahContainerGuard<'_, C> {
-    fn drop(&mut self) {
-        if self.mounted {
-            let _ = self.commands.run(&["umount", &self.id]);
-        }
-        let _ = self.commands.run(&["rm", &self.id]);
-    }
 }
 
 pub(crate) fn find_cang_guest_init(rootfs: &Path) -> Result<PathBuf> {
@@ -1168,6 +1162,13 @@ fn is_executable_file(path: &Path) -> bool {
     path.metadata()
         .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+fn monotonic_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

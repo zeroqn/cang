@@ -200,54 +200,40 @@ rm -f "$out_dir/weston-screenshot.png" "$out_dir/weston-screenshot-control.png"
 [ -n "$state_home" ] || state_home="$out_dir/state"
 
 # cang's only implemented task-rootfs backend is btrfs-snapshot, and it
-# snapshots the Buildah-mounted rootfs, so BOTH the hermetic container-store
-# graphroot and the cang state home must live on btrfs. Create the
-# directories first: `findmnt --target` fails on a path that does not exist
-# yet, which silently downgraded earlier runs to the unimplemented
-# fuse-overlay backend and a non-snapshottable vfs graphroot.
-mkdir -p "$state_home" "$out_dir/container-storage/graph"
-for required_btrfs_dir in "$out_dir/container-storage/graph" "$state_home"; do
+# needs the cang state home on btrfs. Create the directories first:
+# `findmnt --target` fails on a path that does not exist yet.
+mkdir -p "$state_home" "$out_dir/tmp"
+for required_btrfs_dir in "$state_home"; do
   if ! findmnt -t btrfs --target "$required_btrfs_dir" >/dev/null 2>&1; then
-    echo "FATAL: $required_btrfs_dir must be on btrfs; the btrfs-snapshot task-rootfs backend snapshots the Buildah graphroot, and neither the fuse-overlay backend nor a vfs graphroot can be snapshotted" >&2
+    echo "FATAL: $required_btrfs_dir must be on btrfs; cang's btrfs-snapshot task-rootfs backend needs a btrfs state root" >&2
     echo "       put --out-dir (and --state-home) on a btrfs filesystem." >&2
     exit 2
   fi
 done
 backend="btrfs-snapshot"
 
-# Image: build the flake container (which runs image wrapper checks) and load
-# the OCI archive into a hermetic storage, never the host's ambient
-# ~/.config/containers/storage.conf (which may point at a broken btrfs path).
+# Image: build the flake container (which runs image wrapper checks) and import
+# the archive into cang's shared image store, never a host container store.
 if [ -z "$container_ref" ]; then
   container_path="$(nix build "$repo_root#container" --no-link --print-out-paths)"
   container_ref="$container_path"
 fi
 if [[ "$container_ref" == /* ]]; then
-  # Hermetic podman/buildah storage using the btrfs driver: it creates one
-  # subvolume per layer, which is exactly what btrfs-snapshot needs. A vfs
-  # graphroot is plain directories and cannot be snapshotted. Fresh per run;
-  # the ambient ~/.config/containers/storage.conf is never used.
-  container_storage_dir="$out_dir/container-storage"
-  mkdir -p "$container_storage_dir/graph" "$container_storage_dir/run" "$container_storage_dir/tmp"
-  cat > "$container_storage_dir/storage.conf" <<EOF
-[storage]
-driver = "btrfs"
-graphroot = "$container_storage_dir/graph"
-runroot = "$container_storage_dir/run"
-EOF
-  container_fs_free_kib=$(df -Pk "$container_storage_dir" | awk 'NR==2 {print $4}')
+  container_fs_free_kib=$(df -Pk "$out_dir" | awk 'NR==2 {print $4}')
   container_size_kib=$(du -sk "$container_ref" 2>/dev/null | awk '{print $1}')
-  # The unpacked image is ~3x the compressed archive; 12 GiB covers the
-  # graphroot plus the btrfs-snapshot task state (which is CoW-shared).
   needed_kib=$((12 * 1024 * 1024))
   if [ "${container_fs_free_kib:-0}" -lt "$needed_kib" ]; then
-    echo "FATAL: not enough free space on $container_storage_dir (free ${container_fs_free_kib} KiB, need ${needed_kib} KiB for archive ${container_size_kib} KiB). Free disk space first." >&2
+    echo "FATAL: not enough free space on $out_dir (free ${container_fs_free_kib} KiB, need ${needed_kib} KiB for archive ${container_size_kib} KiB). Free disk space first." >&2
     exit 2
   fi
-  export CONTAINERS_STORAGE_CONF="$container_storage_dir/storage.conf"
-  export TMPDIR="$container_storage_dir/tmp"
-  echo "loading image archive $container_ref into hermetic storage ($container_storage_dir)"
-  podman load -i "$container_ref" >/dev/null
+  echo "importing image archive $container_ref into cang's shared image store"
+  env XDG_CONFIG_HOME="$out_dir/config" XDG_STATE_HOME="$state_home" TMPDIR="$out_dir/tmp" \
+    "$cang_bin" images import "$container_ref" --name localhost/cang:latest \
+    >"$out_dir/logs/images-import.log" 2>&1 || {
+      cat "$out_dir/logs/images-import.log" >&2
+      echo "FATAL: cang images import failed (log: $out_dir/logs/images-import.log)" >&2
+      exit 2
+    }
   container_ref="localhost/cang:latest"
 fi
 
@@ -402,6 +388,7 @@ run_vm() { # run_vm <guest-mode> <console-name>   uses the global vm_args
 echo "cang: $cang_bin"
 echo "image: $container_ref"
 echo "backend: $backend | state-home: $state_home"
+echo "reclaim state with: cang unshare -- rm -rf $state_home"
 
 vm_args=("${cang_args[@]}")
 if [ "$waypipe_mode" -eq 1 ]; then

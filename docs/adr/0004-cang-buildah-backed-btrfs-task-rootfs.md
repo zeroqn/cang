@@ -1,6 +1,16 @@
 # Cang digest-keyed btrfs image-source cache
 
-Status: accepted (revises the original Buildah-per-task btrfs decision)
+Status: accepted, superseded for host image source on 2026-12-27 (the digest-keyed cache and btrfs snapshot behaviour below still applies; cang now uses its own shared `kiri-image` store and OCI layer extractor inside its keep-id namespace, with no Buildah on the host)
+
+> **Historical record.** This ADR describes the Buildah-backed design that was
+> current when it was accepted. Buildah is no longer cang's host image-source
+> authority: cang now resolves and pulls images through its own shared
+> `kiri-image` store, extracts layers with its own OCI layer extractor inside
+> its keep-id namespace, and materializes rootfs caches with the same
+> digest-keyed btrfs snapshots. Read the body below as the historical decision;
+> for the current design see
+> [docs/images-and-storage.md](../images-and-storage.md) and
+> [the host Buildah/Podman removal map](../wayfinder/host-buildah-podman-removal/MAP.md).
 
 Cang's default `btrfs-snapshot` task rootfs path uses Buildah as the authority
 for OCI image resolution, local image presence, pulling, and freshness. For

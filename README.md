@@ -5,25 +5,23 @@ environment from an OCI image. It mounts the current working directory at
 `/workspace`, prepares persistent cache disks for `/nix` and rootless container
 storage, and enters the guest through the `cang-guest-init` bootstrap binary.
 
-Cang owns only the direct-libkrun microVM runtime: the host run path does not
-use Podman, crun, or runc. Buildah remains the image-source mechanism for
-resolving and refreshing OCI images, and the guest environment still provides
-rootless Podman tooling for development.
+Cang owns only the direct-libkrun microVM runtime: the host run path and host
+image source use no host container-build or container-runtime tooling. Cang
+resolves and pulls OCI images through its own shared image store and extracts
+rootfs layers with cang's own OCI layer extractor; the guest environment still provides rootless
+Podman tooling for development.
 
 ---
 
 ## Prerequisites
 
 - Linux with KVM available to the user running `cang`.
-- `buildah` for cang's default `btrfs-snapshot` Buildah image-source
-  transaction. Image ingestion is rootless and runs as one `buildah unshare`
-  transaction so Buildah storage, mount, snapshot, and cleanup share the same
-  user namespace.
 - `btrfs`, `mkfs.btrfs`, and `blkid` on the host for btrfs-snapshot task-rootfs
   materialization, persistent raw-image creation, and reuse validation
   (`btrfs-progs` + `util-linux`; included in `nix develop` and the Nix
-  `.#cang` helper dir). Task-rootfs btrfs snapshot and delete commands run
-  through `buildah unshare`. Rootless btrfs-snapshot cleanup also requires the
+  `.#cang` helper dir). Image extraction, ownership rewrite, and btrfs
+  subvolume create/snapshot/delete run in cang's own keep-id user namespace.
+  Rootless btrfs-snapshot cleanup also requires the
   backing btrfs mount to allow user-owned subvolume removal; add
   `user_subvol_rm_allowed` to that mount's options when using this fast path.
   The same tools build the read-only `/nix` lower image
@@ -370,7 +368,6 @@ nix build .#beads-prebuilt
 nix build .#fresh-prebuilt
 nix build .#monty-prebuilt
 nix build .#libkrunfw
-nix build .#podman
 nix build .#container-lib-policy-seccomp-json
 nix build .#container
 ```
@@ -406,12 +403,15 @@ Show the CLI help:
 nix develop --command cargo run -p cang -- --help
 ```
 
-Build the image and the cang binary, then load the image and run a task:
+Build the cang binary, then build the guest image and import it into cang's
+shared image store before running a task. `nix build .#container` produces a
+Docker image archive (`cang.tar.gz`); `cang images import` loads it directly
+without host container tooling:
 
 ```bash
-nix build .#container
-podman load < result
 nix build .#cang
+nix build .#container -o container
+./result/bin/cang images import ./container --name localhost/cang:latest
 ./result/bin/cang -- bash -lc 'echo ok'
 ```
 
@@ -458,8 +458,9 @@ command output.
 
 ## Usage
 
-`cang` builds a typed launch plan, uses Buildah as the durable OCI image source
-for the default btrfs path, materializes a per-task btrfs snapshot rootfs,
+`cang` builds a typed launch plan, resolves and pulls OCI images through its
+own shared image store for the default btrfs path, materializes a per-task
+btrfs snapshot rootfs,
 prepares cang-owned persistent raw btrfs disks for `/nix` and rootless
 container storage, starts a same-binary helper through a strict keep-id
 `unshare` wrapper around `<cang-exe> internal libkrun-network-enter
@@ -591,9 +592,11 @@ grafts and would cover the volume.
 
 The directory is cang's, not yours: it and the image inside it belong to your
 first subordinate uid/gid, mode `0755` and `0644`, so a `rm -rf` of the tree above
-it stops at that directory and leaves the image alone. `podman unshare rm -rf
-PATH` is how a workspace disk is reclaimed - cang never deletes one, and there is
-no `cang workspace reclaim` (`docs/usage.md` states the refusals,
+it stops at that directory and leaves the image alone. `cang unshare -- rm -rf
+PATH` is how a workspace disk is reclaimed (or hand it over with
+`cang unshare -- chown -R 0:0 PATH`; `cang unshare -- cang disk resize
+--workspace-disk ./work 100G` grows it) - cang never deletes a workspace disk,
+and there is no `cang workspace reclaim` (`docs/usage.md` states the refusals,
 `docs/security.md` the limit).
 
 Writing a 342 MB / 2136-entry source tree into the same `/workspace` took
@@ -864,10 +867,9 @@ cold `cargo build --workspace --all-targets` spends 20 s linking rather than
 `CARGO_TARGET_<TRIPLE>_LINKER`, so a link in a guest and a link in `nix develop`
 are the same command.
 
-Container task launches use Podman `--userns=keep-id`; libkrun task launches
-use cang's keep-id helper namespace to provide the same `/workspace` ownership
-contract for the guest dev user. The `--root` flag keeps the final shell as
-root, but does not otherwise change the persistent host mount layout.
+Task launches use cang's keep-id helper namespace to provide the `/workspace`
+ownership contract for the guest dev user. The `--root` flag keeps the final
+shell as root, but does not otherwise change the persistent host mount layout.
 
 ---
 

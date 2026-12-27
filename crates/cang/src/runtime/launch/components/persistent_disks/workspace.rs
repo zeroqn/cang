@@ -55,6 +55,61 @@ pub(crate) fn attachment(disk: &WorkspaceDisk) -> DiskAttachment {
     }
 }
 
+/// Validate a `--workspace-disk` directory before any image materialization:
+/// shape first, then owner against the keep-id namespace cang will use.
+pub(crate) fn validate_launch_unit(unit: &Path) -> Result<()> {
+    cang_workspace_disk::workspace::validate_launch_unit(unit)?;
+    if is_block_device(unit) {
+        return Ok(());
+    }
+    let metadata = match std::fs::symlink_metadata(unit) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect '{}'", unit.display()));
+        }
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let owner = metadata.uid();
+    let launcher =
+        crate::runtime::session::supervisor::identity::KeepIdLauncher::from_current_system()?;
+    let expected = launcher
+        .mapped_uid_start()
+        .unwrap_or_else(|| launcher.host_uid());
+    if owner == expected {
+        return Ok(());
+    }
+    if owner == launcher.host_uid() {
+        bail!(
+            "workspace disk directory '{}' is owned by uid {} and cang is writing as inner uid 0 in its keep-id namespace; hand it over with `cang unshare -- chown -R 0:0 {}` and launch again, or name a directory that does not exist yet and cang will create it",
+            unit.display(),
+            owner,
+            unit.display()
+        );
+    }
+    if launcher.outer_uid_is_mapped(owner) {
+        bail!(
+            "workspace disk directory '{}' is owned by uid {}, a subordinate id of yours but not the one cang writes as; hand it over with `cang unshare -- chown -R 0:0 {}` and launch again, or name a directory that does not exist yet and cang will create it",
+            unit.display(),
+            owner,
+            unit.display()
+        );
+    }
+    let uid_start = launcher.mapped_uid_start().unwrap_or(0);
+    let gid_start = launcher.mapped_gid_start().unwrap_or(0);
+    bail!(
+        "workspace disk directory '{}' is owned by an id this machine's user namespace cannot see (uid {}), so no unprivileged process here can open it - the directory came from another machine or from an earlier subordinate range. Only a privileged chown can hand it over: `sudo chown -R {}:{} {}`, after which it belongs to cang rather than to you",
+        unit.display(),
+        owner,
+        uid_start,
+        gid_start,
+        unit.display()
+    )
+}
+
 /// Create or validate the workspace disk, in the namespace that owns it.
 pub(crate) fn prepare(path: &Path, request: WorkspaceRequest) -> Result<WorkspaceDisk> {
     if is_block_device(path) {
@@ -151,7 +206,7 @@ enum OwnerVerdict {
     /// directory they made), which cang will not take over.
     CallerOwned,
     /// Another id in this machine's subordinate range: the user's, but not the one
-    /// cang writes as. Recoverable with `podman unshare chown -R 1:1`.
+    /// cang writes as. Recoverable with `cang unshare -- chown -R 0:0`.
     Subordinate,
     /// An id this machine's mapping cannot see at all, or the overflow id that is
     /// what such an owner *reads* as: either way only a privileged chown reaches it.
@@ -224,7 +279,7 @@ fn mapped_subid_start(map: &str) -> Option<u32> {
 }
 
 /// Refuse a directory whose owner cang cannot write as, with the remedy that
-/// actually applies to it (ticket `06`: `podman unshare` for a subordinate id, a
+/// actually applies to it (re-entry with `cang unshare` for a subordinate id, a
 /// privileged chown for an id this machine cannot see).
 fn refuse_foreign_unit(unit: &Path) -> Result<()> {
     let metadata = match std::fs::symlink_metadata(unit) {
@@ -267,7 +322,7 @@ fn owner_refusal(
         OwnerVerdict::Ours | OwnerVerdict::CallerOwned | OwnerVerdict::NoNamespace => None,
         OwnerVerdict::Subordinate => Some(anyhow!(
             "workspace disk directory '{}' is owned by uid {}, a subordinate id of yours but not \
-             the one cang writes as; hand it over with `podman unshare chown -R 1:1 {}` and \
+             the one cang writes as; hand it over with `cang unshare -- chown -R 0:0 {}` and \
              launch again, or name a directory that does not exist yet and cang will create it",
             unit.display(),
             owner,
@@ -505,7 +560,7 @@ mod tests {
         assert_eq!(classify_owner(4242, INITIAL_MAP), OwnerVerdict::NoNamespace);
         // The invoking user's own tree: never taken over.
         assert_eq!(classify_owner(1000, KEEP_ID_MAP), OwnerVerdict::CallerOwned);
-        // Another subordinate id: recoverable with `podman unshare`.
+        // Another subordinate id: recoverable with `cang unshare`.
         assert_eq!(classify_owner(1500, KEEP_ID_MAP), OwnerVerdict::Subordinate);
         // The overflow reading, and an id no range covers.
         assert_eq!(classify_owner(65534, KEEP_ID_MAP), OwnerVerdict::Unmapped);
@@ -521,9 +576,12 @@ mod tests {
         let subordinate = owner_refusal(unit, OwnerVerdict::Subordinate, 1500, KEEP_ID_MAP)
             .expect("a subordinate owner is refused");
         let message = format!("{subordinate:#}");
-        assert!(message.contains("podman unshare chown -R 1:1"), "{message}");
+        assert!(
+            message.contains("cang unshare -- chown -R 0:0"),
+            "{message}"
+        );
         assert!(message.contains("1500"), "{message}");
-        // An id this machine cannot see: `podman unshare` cannot reach it either, so
+        // An id this machine cannot see: `cang unshare` cannot reach it either, so
         // the privileged chown is the only remedy printed.
         let unmapped = owner_refusal(unit, OwnerVerdict::Unmapped, 65534, KEEP_ID_MAP)
             .expect("an unmapped owner is refused");

@@ -22,7 +22,7 @@ one commit to the next.
 
 ```bash
 # cang's only implemented task-rootfs backend is btrfs-snapshot, so the output
-# (hermetic podman graphroot + cang state) has to be on a btrfs filesystem
+# filesystem holding cang's state has to be on btrfs
 # (/home/dev/disp/disk on this host; no loop image needed):
 nix develop --command tools/zg-vulkan-cang-smoke/zg-vulkan-smoke.sh \
   --out-dir /home/dev/disp/disk/zg-vulkan-cang
@@ -30,12 +30,11 @@ nix develop --command tools/zg-vulkan-cang-smoke/zg-vulkan-smoke.sh \
 
 Everything is resolved from the flake (`.#cang`, `.#cang-musl`'s guest-init,
 `.#container`, `.#virglrenderer`), so no arguments are needed on a host that has
-the prerequisites. To reuse an image that is already loaded (the load is the slow
-part), pass its reference and its store:
+the prerequisites. To reuse an image that is already imported (the import is the slow
+part), pass its reference:
 
 ```bash
-CONTAINERS_STORAGE_CONF=/path/to/store/storage.conf \
-  nix develop --command tools/zg-vulkan-cang-smoke/zg-vulkan-smoke.sh \
+nix develop --command tools/zg-vulkan-cang-smoke/zg-vulkan-smoke.sh \
   --container localhost/cang:latest \
   --out-dir /home/dev/disp/disk/zg-vulkan-cang
 ```
@@ -50,10 +49,10 @@ CONTAINERS_STORAGE_CONF=/path/to/store/storage.conf \
    cang built against a different virglrenderer fails before anything boots. For
    a raw-ELF `.#cang` it sources `.#cang-render-server-env` (the same rule the
    other GPU smokes use; `.#cang-prebuilt`'s wrapper sets those itself).
-2. **One hermetic store**: a fresh btrfs-driver podman storage under `--out-dir`
-   (the ambient `~/.config/containers/storage.conf` is never read), the image
-   loaded once, and an isolated `<out-dir>/config/cang/cang.toml` pinning
-   `[state].location` and `backend = "btrfs-snapshot"`.
+2. **One shared image store**: cang's content-addressed store under `--out-dir`,
+   the image imported once with `cang images import`, and an isolated
+   `<out-dir>/config/cang/cang.toml` pinning `[state].location` and
+   `backend = "btrfs-snapshot"`.
 3. **A corpus cut from this repository**: `--corpus-bytes` bytes (default 64 KiB)
    of the working tree's Rust sources under `--corpus-path` (default
    `crates/cang/src`), each file contributing at most an eighth of the budget so
@@ -142,17 +141,16 @@ result of the embeddings rather than their side effects.
 ## Prerequisites
 
 - `/dev/kvm` and a `/dev/dri/renderD*` node accessible to the user.
-- `podman`, `buildah`, `script` (util-linux) and `nix` on PATH (the dev shell
-  provides them).
+- `script` (util-linux), `nix`, and `cang` (or `--cang`) on PATH.
 - **A btrfs `--out-dir`.** `btrfs-snapshot` is the only implemented task-rootfs
-  backend and it snapshots the Buildah graphroot; `fuse-overlay` is not
+  backend and keeps its cache under the cang state home; `fuse-overlay` is not
   implemented. On a non-btrfs output the smoke exits 2 up front. On this host
   `/home/dev/disp/disk` is btrfs and already mounted.
-- **Disk space**: the image unpacks to ~7.7 GiB per hermetic store; the smoke
+- **Disk space**: the imported image unpacks to ~7.7 GiB per store; the smoke
   keeps a 12 GiB free-space preflight on the output filesystem.
-- A finished run cannot be removed with a plain `rm -rf` (rootless podman owns
-  the layer subvolumes through its subuid mapping): clean it inside that mapping
-  with `podman unshare chmod -R u+w <out-dir> && podman unshare rm -rf <out-dir>`.
+- A finished run's state root cannot be removed with a plain `rm -rf` when it
+  holds subuid-owned btrfs subvolumes: clean it inside the keep-id namespace
+  with `cang unshare -- rm -rf <out-dir>`.
 
 ## Triage
 
@@ -166,8 +164,9 @@ result of the embeddings rather than their side effects.
   environment, the ICD manifests) and `evidence/zg-vulkaninfo.txt`; a guest
   started without `--gpu=drm` has no venus ICD at all.
 - **`zg-model-local` fails**: the image's `~/.zvec-grep/models` link is dangling —
-  a collected GC root, so the image build has to be rooted (`nix build
-  .#container -o <path outside the store>`) and kept.
+  the image is stale or incomplete, so rebuild and re-import it (`nix build
+  .#container -o <path outside the store>`, then `cang images import <path>
+  --name localhost/cang:latest`).
 - **`zg-throughput` fails while every device line passes**: the run used venus but
   spent the time somewhere else — check the index log for a long
   shader-compilation phase, and whether `--min-tokens-per-second` is simply too

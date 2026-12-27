@@ -58,7 +58,7 @@ let
   # (`nix flake update fenix`) from re-hashing it.
   cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
     inherit src;
-    hash = "sha256-wES1vFPEPbRYYWb6sxLK1mhXzhDbaV42wHzcBq2iO0U=";
+    hash = "sha256-BNFSK53jNFoT3hO7NCQIBdL4E5CxJehNHyAwx8U7jd0=";
   };
 
   # `mimalloc-sys`'s build script compiles the C sources at the root of
@@ -167,7 +167,7 @@ let
         install -Dm644 ${src}/crates/cang/assets/seccomp/default.json "$out/share/cang/seccomp/default.json"
         install -Dm644 ${src}/crates/cang/assets/seccomp/render-server.json "$out/share/cang/seccomp/render-server.json"
         install -Dm644 ${src}/crates/cang/assets/seccomp/registry.json "$out/share/cang/seccomp/registry.json"
-        ln -s ${pkgs.buildah}/bin/buildah "$out/libexec/cang-helpers/buildah"
+        install -Dm644 ${src}/crates/cang/LICENSE.kiri "$out/share/cang/LICENSE.kiri"
         ln -s ${pkgs.btrfs-progs}/bin/btrfs "$out/libexec/cang-helpers/btrfs"
         ln -s ${pkgs.btrfs-progs}/bin/mkfs.btrfs "$out/libexec/cang-helpers/mkfs.btrfs"
         ln -s ${pkgs.util-linux}/bin/blkid "$out/libexec/cang-helpers/blkid"

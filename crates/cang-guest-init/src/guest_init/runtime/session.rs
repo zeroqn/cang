@@ -369,7 +369,20 @@ impl TerminalState {
         restore.extend(snapshot.contents);
         restore.extend(snapshot.cursor);
         restore.extend(snapshot.attributes);
-        restore.extend(snapshot.input_mode);
+        // Input mode formatting carries the keypad reset as a bare two-byte
+        // escape (`ESC >`/`ESC =`); keep only the CSI input-mode sequences so a
+        // terminal that logs the stream sees a clean restored panel.
+        let mut index = 0;
+        while index < snapshot.input_mode.len() {
+            if snapshot.input_mode[index] == 0x1b
+                && matches!(snapshot.input_mode.get(index + 1), Some(b'>' | b'='))
+            {
+                index += 2;
+                continue;
+            }
+            restore.push(snapshot.input_mode[index]);
+            index += 1;
+        }
         restore
     }
 }

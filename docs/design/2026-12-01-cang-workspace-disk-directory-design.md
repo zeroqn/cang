@@ -75,7 +75,7 @@ The child classifies the directory's uid against `/proc/self/uid_map`:
 |---|---|---|
 | `Ours` | reads as `0` inside the namespace | none |
 | `CallerOwned` | the identity range: the caller's own uid | the crate's refusal (their tree) |
-| `Subordinate` | another id in the map | `podman unshare chown -R 1:1 PATH` |
+| `Subordinate` | another id in the map | `cang unshare -- chown -R 0:0 PATH` |
 | `Unmapped` | not in any range, or the overflow id `65534` | `sudo chown -R <subuid-start>:<subgid-start> PATH` |
 | `NoNamespace` | the initial map: no inner id to compare | none - the crate rules |
 
@@ -85,8 +85,8 @@ Without a subordinate range at all, the first mutation fails with a message nami
 ## What is deliberately absent
 
 - No delete path and no `cang workspace reclaim` (`03`, `05`): the reclaim is
-  `podman unshare rm -rf PATH`.
+  `cang unshare -- rm -rf PATH`.
 - No adopt or export verb (`06`): the image is host-local, and the move recipe is
-  `podman unshare cp -a`.
+  `cang unshare -- cp -a`.
 - No real `cang:cang` owner (ADR 0011): that needs root and cang running as that uid.
 - No keeper file for the empty-directory window (`02`): it holds no image.

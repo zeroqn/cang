@@ -28,7 +28,7 @@
 //! means - so neither half can drift from the other without a compile error.
 //!
 //! What is deliberately *not* here is execution: running `cp` and `mkfs.btrfs`
-//! inside the Buildah storage namespace needs the host's own tool resolution, and
+//! inside cang's keep-id namespace needs the host's own tool resolution, and
 //! mounting the share inside the guest needs the guest's mount helpers. The build
 //! is a [`image::RootImageBuilder`] the host implements, and the mount is the
 //! guest's.

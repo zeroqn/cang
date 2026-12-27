@@ -47,7 +47,6 @@ nix develop /home/dev/cang/cang-rootblk --command \
   tools/guest-root-arms/run-arms.sh \
     --cang /path/to/cang \
     --image localhost/cang:latest \
-    --storage-conf /path/to/storage.conf \
     --out-dir "$camp/run1" \
     --root-image /path/to/root-farm.raw \
     --root-image-label CANG_ROOT \
@@ -85,9 +84,9 @@ with `--empty-root-image`, and `nonbtrfs` is unchanged.
   `btrfs-snapshot`), and each arm gets its own state root, config dir and launch
   dir under it, so the per-workspace "one task" gate never blocks an arm.
 - One campaign directory per attempt: a half-written state root is not reusable,
-  and reclaiming one is `podman unshare rm -rf <out-dir>/arms/<arm>` (a rootless
-  btrfs graphroot's layer subvolumes are read-only, so plain `rm -rf` leaves the
-  directory and the next run dies "file exists").
+  and reclaiming one is `cang unshare -- rm -rf <out-dir>/arms/<arm>` (the
+  rootfs entries are subuid-owned, so plain `rm -rf` leaves the directory and
+  the next run dies "file exists").
 - Consoles, argv, host records and the image's own identity live under
   `<out-dir>/launches/<label>/`; scoring reads only those files, so a campaign
   can be re-scored and its evidence audited without the VM.

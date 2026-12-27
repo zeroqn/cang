@@ -86,7 +86,6 @@ if builtins.hasAttr prebuiltSystem cangPrebuiltRelease.systems then
         };
       };
       runtimeTools = [
-        pkgs.buildah
         pkgs.btrfs-progs
         pkgs.fuse-overlayfs
         pkgs.passt
@@ -145,7 +144,6 @@ if builtins.hasAttr prebuiltSystem cangPrebuiltRelease.systems then
         install -Dm644 ${../../crates/cang/assets/seccomp/render-server.json} "$out/share/cang/seccomp/render-server.json"
         install -Dm644 ${../../crates/cang/assets/seccomp/registry.json} "$out/share/cang/seccomp/registry.json"
         mkdir -p "$out/libexec/cang-helpers" "$out/lib/cang"
-        ln -s ${pkgs.buildah}/bin/buildah "$out/libexec/cang-helpers/buildah"
         ln -s ${pkgs.btrfs-progs}/bin/btrfs "$out/libexec/cang-helpers/btrfs"
         ln -s ${pkgs.btrfs-progs}/bin/mkfs.btrfs "$out/libexec/cang-helpers/mkfs.btrfs"
         ln -s ${pkgs.util-linux}/bin/blkid "$out/libexec/cang-helpers/blkid"

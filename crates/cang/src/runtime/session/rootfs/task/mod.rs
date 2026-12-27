@@ -1,16 +1,18 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::runtime::host_tools::{RuntimeTool, runtime_tool_program};
 use crate::runtime::launch::plan::ImageSelection;
+use crate::runtime::maintenance::namespace;
 use crate::runtime::session::profile::{
     DisabledRootfsMaterializationRecorder, RootfsMaterializationRecorder,
 };
 use crate::runtime::session::rootfs::image_source::{
-    self, BuildahCommands, ImageSourceCacheProfile, OciProcessConfig,
+    self, HostImageSource, ImageSourceCacheProfile, ImageSourceClient, OciProcessConfig,
 };
 use crate::task_rootfs::TaskRootfsBackend;
 
@@ -67,7 +69,7 @@ impl<C: BtrfsRootfsCommands> TaskRootfsLease<C> {
         let handle = self
             .handle
             .take()
-            .expect("task rootfs lease must hold handle until preserve");
+            .expect("task rootfs lease must hold handle until cleanup or preserve");
         CleanupResult::Preserved(handle.rootfs_path)
     }
 }
@@ -150,7 +152,7 @@ impl TaskRootfsHandle {
 
     pub(crate) fn preserve_debug_hint(&self) -> String {
         format!(
-            "btrfs snapshot task rootfs is preserved; delete it with `buildah unshare btrfs subvolume delete '{}'` before deleting '{}'. If deletion is denied, inspect the mount with `findmnt -T '{}' -o TARGET,SOURCE,FSTYPE,OPTIONS` and enable the btrfs `user_subvol_rm_allowed` mount option for rootless subvolume cleanup.",
+            "btrfs snapshot task rootfs is preserved; delete it with `cang unshare -- btrfs subvolume delete '{}'` before deleting '{}'. If deletion is denied, inspect the mount with `findmnt -T '{}' -o TARGET,SOURCE,FSTYPE,OPTIONS` and enable the btrfs `user_subvol_rm_allowed` mount option for rootless subvolume cleanup.",
             self.rootfs_path.display(),
             self.task_dir.display(),
             self.rootfs_path.display()
@@ -185,31 +187,30 @@ impl TaskRootfsManager {
         }
     }
 
-    pub(crate) fn materialize_btrfs_from_buildah(
+    pub(crate) fn materialize_btrfs_from_source(
         &self,
         selection: &ImageSelection,
         task_id: &str,
         preserve_debug: bool,
-        buildah: &impl BuildahCommands,
         btrfs: &impl BtrfsRootfsCommands,
     ) -> Result<TaskRootfsHandle> {
         let mut profile = DisabledRootfsMaterializationRecorder;
-        self.materialize_btrfs_from_buildah_profiled(
+        self.materialize_btrfs_from_source_profiled(
             selection,
             task_id,
             preserve_debug,
-            buildah,
+            &HostImageSource,
             btrfs,
             &mut profile,
         )
     }
 
-    pub(in crate::runtime::session) fn materialize_btrfs_from_buildah_profiled(
+    pub(in crate::runtime::session) fn materialize_btrfs_from_source_profiled(
         &self,
         selection: &ImageSelection,
         task_id: &str,
         preserve_debug: bool,
-        buildah: &impl BuildahCommands,
+        source: &impl ImageSourceClient,
         btrfs: &impl BtrfsRootfsCommands,
         profile: &mut impl RootfsMaterializationRecorder,
     ) -> Result<TaskRootfsHandle> {
@@ -223,7 +224,7 @@ impl TaskRootfsManager {
             selection,
             &rootfs_path,
             &self.image_cache_root,
-            buildah,
+            source,
             btrfs,
             profile,
         )
@@ -246,6 +247,7 @@ impl TaskRootfsManager {
 }
 
 pub(crate) trait BtrfsRootfsCommands {
+    fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()>;
     fn snapshot_btrfs_subvolume(&self, source: &Path, destination: &Path) -> Result<()>;
     fn delete_btrfs_subvolume(&self, subvolume: &Path) -> Result<()>;
 }
@@ -254,12 +256,19 @@ pub(crate) trait BtrfsRootfsCommands {
 pub(crate) struct HostBtrfsRootfsCommands;
 
 impl BtrfsRootfsCommands for HostBtrfsRootfsCommands {
+    fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+        if let Some(parent) = subvolume.parent() {
+            create_traversable_dir_all(parent)?;
+        }
+        run_btrfs_subvolume_in_namespace("create", &[subvolume])
+    }
+
     fn snapshot_btrfs_subvolume(&self, source: &Path, destination: &Path) -> Result<()> {
-        run_buildah_unshare_btrfs_subvolume("snapshot", &[source, destination])
+        run_btrfs_subvolume_in_namespace("snapshot", &[source, destination])
     }
 
     fn delete_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
-        run_buildah_unshare_btrfs_subvolume("delete", &[subvolume])
+        run_btrfs_subvolume_in_namespace("delete", &[subvolume])
     }
 }
 
@@ -267,6 +276,13 @@ impl BtrfsRootfsCommands for HostBtrfsRootfsCommands {
 pub(crate) struct UnsharedBtrfsRootfsCommands;
 
 impl BtrfsRootfsCommands for UnsharedBtrfsRootfsCommands {
+    fn create_btrfs_subvolume(&self, subvolume: &Path) -> Result<()> {
+        if let Some(parent) = subvolume.parent() {
+            create_traversable_dir_all(parent)?;
+        }
+        run_btrfs_subvolume("create", &[subvolume])
+    }
+
     fn snapshot_btrfs_subvolume(&self, source: &Path, destination: &Path) -> Result<()> {
         run_btrfs_subvolume("snapshot", &[source, destination])
     }
@@ -282,18 +298,115 @@ pub(crate) fn snapshot_mounted_rootfs(
     commands: &impl BtrfsRootfsCommands,
 ) -> Result<()> {
     if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create '{}'", parent.display()))?;
+        create_traversable_dir_all(parent)?;
     }
-    commands
-        .snapshot_btrfs_subvolume(source, destination)
-        .with_context(|| {
-            format!(
-                "btrfs-snapshot backend requires Buildah storage and cang task state on snapshot-compatible btrfs subvolumes; failed to snapshot '{}' to '{}'",
-                source.display(),
-                destination.display()
-            )
-        })
+    match commands.snapshot_btrfs_subvolume(source, destination) {
+        Ok(()) => {
+            ensure_traversable_dir(destination)?;
+            Ok(())
+        }
+        Err(snapshot_err) => {
+            // A legacy cache entry can be a plain directory rather than a btrfs
+            // subvolume; copy it in the keep-id namespace so it remains usable.
+            let not_a_subvolume = format!("{snapshot_err:#}")
+                .to_ascii_lowercase()
+                .contains("not a btrfs subvolume");
+            if not_a_subvolume && !destination.exists() && source.is_dir() {
+                let args = vec![
+                    "-a".to_owned(),
+                    "--".to_owned(),
+                    source.display().to_string(),
+                    destination.display().to_string(),
+                ];
+                if namespace::run_program_checked("cp", &args).is_ok() {
+                    ensure_traversable_dir(destination)?;
+                    return Ok(());
+                }
+            }
+            Err(snapshot_err).with_context(|| {
+                format!(
+                    "cang btrfs-snapshot task rootfs requires the source and task state on snapshot-compatible btrfs subvolumes; failed to snapshot '{}' to '{}' (run it inside cang's keep-id namespace with `cang unshare -- ...` if invoked manually)",
+                    source.display(),
+                    destination.display()
+                )
+            })
+        }
+    }
+}
+
+/// Creates `path` and any missing parents, making each directory created here
+/// mode 0755 regardless of the caller's umask so other host processes (and
+/// `find_cang_guest_init` in particular) can traverse the staging and rootfs
+/// trees.
+pub(crate) fn create_traversable_dir_all(path: &Path) -> Result<()> {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    bail!(
+                        "cang directory path '{}' is not a directory",
+                        current.display()
+                    );
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                if parent == current {
+                    break;
+                }
+                current = parent.to_path_buf();
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect '{}'", current.display()));
+            }
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to create '{}'", dir.display()));
+            }
+        }
+        ensure_traversable_dir(&dir)?;
+    }
+    Ok(())
+}
+
+/// Makes an existing directory traversable by others (mode bits 0755) while
+/// preserving special bits. A directory owned by a subordinate id cannot be
+/// chmodded from the invoking uid; snapshots inherit 0755 from the extracted
+/// rootfs, and the extraction child sets it inside the namespace.
+pub(crate) fn ensure_traversable_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)
+        .with_context(|| format!("failed to stat '{}'", path.display()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o755 == 0o755 {
+        return Ok(());
+    }
+    match fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o7777) | 0o755)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::debug!(
+                path = %path.display(),
+                "skipping traversable-mode fix on a directory owned by another id"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to make directory '{}' traversable", path.display())),
+    }
 }
 
 pub(in crate::runtime::session) fn cleanup_task_rootfs_dir(
@@ -359,31 +472,13 @@ fn cleanup_task_dir(task_dir: &Path, commands: &impl BtrfsRootfsCommands) -> Res
     })
 }
 
-fn run_buildah_unshare_btrfs_subvolume(action: &str, paths: &[&Path]) -> Result<()> {
-    let output = Command::new(runtime_tool_program(RuntimeTool::Buildah))
-        .arg("unshare")
-        .arg("btrfs")
-        .arg("subvolume")
-        .arg(action)
-        .args(paths)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => anyhow!(
-                "buildah is not installed or not available on PATH; btrfs-snapshot cleanup requires buildah unshare"
-            ),
-            _ => err.into(),
-        })
-        .with_context(|| format!("failed to run buildah unshare btrfs subvolume {action}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "buildah unshare btrfs subvolume {action} failed: {}",
-            stderr.trim()
-        );
-    }
-    Ok(())
+fn run_btrfs_subvolume_in_namespace(action: &str, paths: &[&Path]) -> Result<()> {
+    let mut args = vec!["subvolume".to_owned(), action.to_owned()];
+    args.extend(paths.iter().map(|path| path.display().to_string()));
+    let program: OsString = runtime_tool_program(RuntimeTool::Btrfs);
+    namespace::run_program_checked(program, &args).with_context(|| {
+        format!("failed to run btrfs subvolume {action} in cang's keep-id namespace")
+    })
 }
 
 fn run_btrfs_subvolume(action: &str, paths: &[&Path]) -> Result<()> {
@@ -391,7 +486,7 @@ fn run_btrfs_subvolume(action: &str, paths: &[&Path]) -> Result<()> {
         .arg("subvolume")
         .arg(action)
         .args(paths)
-        .stdin(Stdio::null())
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => {
@@ -410,7 +505,7 @@ fn run_btrfs_subvolume(action: &str, paths: &[&Path]) -> Result<()> {
 
 fn btrfs_subvolume_delete_failure_hint(rootfs: &Path, task_dir: &Path) -> String {
     format!(
-        "btrfs-snapshot cleanup uses `btrfs subvolume delete`, which is fast but requires root/CAP_SYS_ADMIN unless the host btrfs mount allows user-owned subvolume removal. For rootless cleanup, enable the btrfs `user_subvol_rm_allowed` mount option on the filesystem containing this task rootfs. Inspect the relevant mount with `findmnt -T '{}' -o TARGET,SOURCE,FSTYPE,OPTIONS`; add `user_subvol_rm_allowed` to the OPTIONS for the matching btrfs entry in /etc/fstab; then remount with `sudo mount -o remount,user_subvol_rm_allowed <mountpoint>`. After remounting, retry manual cleanup with `buildah unshare btrfs subvolume delete '{}'` and then remove the task state dir '{}' if it remains",
+        "btrfs-snapshot cleanup uses `btrfs subvolume delete`, which is fast but requires root/CAP_SYS_ADMIN unless the host btrfs mount allows user-owned subvolume removal. For rootless cleanup, enable the btrfs `user_subvol_rm_allowed` mount option on the filesystem containing this task rootfs. Inspect the relevant mount with `findmnt -T '{}' -o TARGET,SOURCE,FSTYPE,OPTIONS`; add `user_subvol_rm_allowed` to the OPTIONS for the matching btrfs entry in /etc/fstab; then remount with `sudo mount -o remount,user_subvol_rm_allowed <mountpoint>`. After remounting, retry manual cleanup with `cang unshare -- btrfs subvolume delete '{}'` and then remove the task state dir '{}' if it remains",
         rootfs.display(),
         rootfs.display(),
         task_dir.display()
