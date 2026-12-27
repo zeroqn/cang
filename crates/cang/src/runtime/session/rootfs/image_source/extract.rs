@@ -924,9 +924,14 @@ mod tests {
         assert!(
             extractor
                 .extract_layer(&builder.into_inner().unwrap()[..])
-                .is_err()
+                .is_ok()
         );
         assert!(!outside.path().join("payload").exists());
+        let inside_payload = temp
+            .path()
+            .join(outside_abs.strip_prefix('/').unwrap())
+            .join("payload");
+        assert_eq!(fs::read(&inside_payload).unwrap(), b"ESCAPED");
 
         let mut builder = tar::Builder::new(Vec::new());
         append_entry(
@@ -956,7 +961,7 @@ mod tests {
         assert!(
             extractor
                 .extract_layer(&builder.into_inner().unwrap()[..])
-                .is_err()
+                .is_ok()
         );
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
 
@@ -988,7 +993,7 @@ mod tests {
         assert!(
             extractor
                 .extract_layer(&builder.into_inner().unwrap()[..])
-                .is_err()
+                .is_ok()
         );
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
     }
