@@ -1,9 +1,9 @@
 ---
 label: wayfinder:prototype
 title: Can cang extract an OCI rootfs and compose the host path in its keep-id namespace without Buildah?
-status: open
+status: claimed
 blocked_by: []
-claimed_by:
+claimed_by: "pi (2026-12-27)"
 ---
 
 ## Question
@@ -39,3 +39,25 @@ errno and the exact mount/namespace flags). Deliverable:
 `notes/02-keep-id-rootfs-probe.md` with commands, raw read-outs, and one OK/NO
 line per arm. Use `pstack-prototype` for the probe, not a production edit. Do
 not choose the OCI client here.
+
+## Observations
+
+`notes/02-keep-id-rootfs-probe.md` and the two raw logs record the scratch
+probe run with the exact keep-id namespace flags. All required arms passed:
+
+- uid/gid maps, full namespace capabilities, btrfs subvolume create/snapshot/delete;
+- ownership rewrite `0:0`, `1:1`, `1000:1000`, and `/nix/store` `0:30000` mode
+  `1775` (outside: inner 0 -> host 165536, inner 1 -> host 165537, gid 30000 ->
+  host 195535);
+- whiteout char `0:0` mknod and `user.overlay.opaque` succeed; `trusted.*` xattr
+  and arbitrary device mknod fail with EPERM as expected;
+- overlay mount with `lowerdir=lower2:lower1,upperdir=...,workdir=...,userxattr`
+  hides the whiteout and opaque entries, shows FIFO, and writes to upper;
+- `user.demo` and `security.capability` survive tar extraction and `getcap`;
+- outside `rm -rf` of a subuid-owned protected directory fails with permission
+  denied; cleanup inside the namespace succeeds.
+
+Recommendation: **OK to proceed without Buildah's storage namespace**, with
+extraction translating `.wh..wh..opq` to `user.overlay.opaque`, whiteouts to
+char `0:0`, filtering `trusted.*` PAX xattrs, and skipping non-FIFO devices on
+EPERM. Awaiting bob's verdict to resolve this prototype gate.

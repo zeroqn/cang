@@ -1,0 +1,142 @@
+== identity ==
+id: uid=0(root) gid=0(root) groups=0(root)
+uid_map:
+         0     165536       1000
+      1000       1000          1
+      1001     166536      64536
+gid_map:
+         0     165536        993
+       993        993          1
+       994     166529      64543
+caps:
+CapInh:	000001ffffffffff
+CapPrm:	000001ffffffffff
+CapEff:	000001ffffffffff
+CapBnd:	000001ffffffffff
+CapAmb:	000001ffffffffff
+stat /home/dev/disp: 1000:993 755 /home/dev/disp
+== btrfs subvolume create ==
+$ btrfs subvolume create /home/dev/disp/.wf-keep-id-probe-20261227/lower1
+Create subvolume '/home/dev/disp/.wf-keep-id-probe-20261227/lower1'
+rc=0
+$ btrfs subvolume create /home/dev/disp/.wf-keep-id-probe-20261227/lower2
+Create subvolume '/home/dev/disp/.wf-keep-id-probe-20261227/lower2'
+rc=0
+$ btrfs subvolume create /home/dev/disp/.wf-keep-id-probe-20261227/source
+Create subvolume '/home/dev/disp/.wf-keep-id-probe-20261227/source'
+rc=0
+== lower1 ==
+== lower2 whiteouts and opaque ==
+$ mknod /home/dev/disp/.wf-keep-id-probe-20261227/lower2/hidden c 0 0
+rc=0
+$ mknod /home/dev/disp/.wf-keep-id-probe-20261227/lower2/devnode c 1 3
+mknod: /home/dev/disp/.wf-keep-id-probe-20261227/lower2/devnode: Operation not permitted
+rc=1
+$ mkfifo /home/dev/disp/.wf-keep-id-probe-20261227/lower2/fifo
+rc=0
+$ setfattr -n user.overlay.opaque -v y /home/dev/disp/.wf-keep-id-probe-20261227/lower2/dir
+rc=0
+$ setfattr -n trusted.overlay.opaque -v y /home/dev/disp/.wf-keep-id-probe-20261227/lower2/dir
+setfattr: /home/dev/disp/.wf-keep-id-probe-20261227/lower2/dir: Operation not permitted
+rc=1
+lower2/dir xattrs:
+getfattr: Removing leading '/' from absolute path names
+# file: home/dev/disp/.wf-keep-id-probe-20261227/lower2/dir
+user.overlay.opaque="y"
+
+lower2/hidden stat: character special file 0:0 0:0
+== source ownership/xattrs/special ==
+$ mkfifo /home/dev/disp/.wf-keep-id-probe-20261227/source/fifo
+rc=0
+$ mknod /home/dev/disp/.wf-keep-id-probe-20261227/source/char0 c 0 0
+rc=0
+$ mknod /home/dev/disp/.wf-keep-id-probe-20261227/source/null c 1 3
+mknod: /home/dev/disp/.wf-keep-id-probe-20261227/source/null: Operation not permitted
+rc=1
+$ setfattr -n user.demo -v value /home/dev/disp/.wf-keep-id-probe-20261227/source/etc/file
+rc=0
+$ setcap cap_net_bind_service=ep /home/dev/disp/.wf-keep-id-probe-20261227/source/etc/file
+rc=0
+source/etc/file xattrs:
+getfattr: Removing leading '/' from absolute path names
+# file: home/dev/disp/.wf-keep-id-probe-20261227/source/etc/file
+security.capability=0sAQAAAgAEAAAAAAAAAAAAAAAAAAA=
+user.demo="value"
+
+source/etc/file caps:
+/home/dev/disp/.wf-keep-id-probe-20261227/source/etc/file cap_net_bind_service=ep
+$ chown 0:0 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned0
+rc=0
+$ chown 1:1 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned1
+rc=0
+$ chown 1000:1000 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned1000
+rc=0
+$ chown 0:30000 /home/dev/disp/.wf-keep-id-probe-20261227/source/nix/store
+rc=0
+$ chmod 1775 /home/dev/disp/.wf-keep-id-probe-20261227/source/nix/store
+rc=0
+source ownership:
+0:0 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned0
+1:1 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned1
+1000:1000 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned1000
+0:30000 1775 /home/dev/disp/.wf-keep-id-probe-20261227/source/nix/store
+source file types:
+fifo 0:0 0:0 /home/dev/disp/.wf-keep-id-probe-20261227/source/fifo
+character special file 0:0 0:0 /home/dev/disp/.wf-keep-id-probe-20261227/source/char0
+stat: cannot statx '/home/dev/disp/.wf-keep-id-probe-20261227/source/null': No such file or directory
+== tar extract fixture ==
+$ setfattr -n user.demo -v tar /home/dev/disp/.wf-keep-id-probe-20261227/tarfixture/etc/file
+rc=0
+$ setcap cap_net_bind_service=ep /home/dev/disp/.wf-keep-id-probe-20261227/tarfixture/etc/file
+rc=0
+$ tar --format=posix --xattrs --xattrs-include=* --numeric-owner --owner=0 --group=0 -cf /home/dev/disp/.wf-keep-id-probe-20261227/layer.tar -C /home/dev/disp/.wf-keep-id-probe-20261227/tarfixture .
+rc=0
+$ tar --xattrs --xattrs-include=* --numeric-owner --same-owner -xf /home/dev/disp/.wf-keep-id-probe-20261227/layer.tar -C /home/dev/disp/.wf-keep-id-probe-20261227/extracted
+rc=0
+extracted stat:
+0:0 644 /home/dev/disp/.wf-keep-id-probe-20261227/extracted/etc/file
+0:0 644 /home/dev/disp/.wf-keep-id-probe-20261227/extracted/hard
+extracted xattrs:
+getfattr: Removing leading '/' from absolute path names
+# file: home/dev/disp/.wf-keep-id-probe-20261227/extracted/etc/file
+security.capability=0sAQAAAgAEAAAAAAAAAAAAAAAAAAA=
+user.demo="tar"
+
+extracted caps:
+/home/dev/disp/.wf-keep-id-probe-20261227/extracted/etc/file cap_net_bind_service=ep
+== btrfs snapshot/delete ==
+$ btrfs subvolume snapshot /home/dev/disp/.wf-keep-id-probe-20261227/source /home/dev/disp/.wf-keep-id-probe-20261227/snapshot
+Create snapshot of '/home/dev/disp/.wf-keep-id-probe-20261227/source' in '/home/dev/disp/.wf-keep-id-probe-20261227/snapshot'
+rc=0
+snapshot stat: 0:0 /home/dev/disp/.wf-keep-id-probe-20261227/snapshot
+snapshot file stat: 1:1 /home/dev/disp/.wf-keep-id-probe-20261227/snapshot/owned1
+$ btrfs subvolume delete /home/dev/disp/.wf-keep-id-probe-20261227/snapshot
+WARNING: cannot read default subvolume id: Operation not permitted
+Delete subvolume 10509 (no-commit): '/home/dev/disp/.wf-keep-id-probe-20261227/snapshot'
+rc=0
+== overlay mount ==
+$ mount -t overlay overlay -o lowerdir=/home/dev/disp/.wf-keep-id-probe-20261227/lower2:/home/dev/disp/.wf-keep-id-probe-20261227/lower1,upperdir=/home/dev/disp/.wf-keep-id-probe-20261227/upper,workdir=/home/dev/disp/.wf-keep-id-probe-20261227/work,userxattr /home/dev/disp/.wf-keep-id-probe-20261227/merged
+rc=0
+merged listing:
+total 4
+drwxr-xr-x 1 root root   0 Dec 27 12:47 .
+drwxr-xr-x 1 dev  dev  122 Dec 27 12:47 ..
+drwxr-xr-x 1 root root   6 Dec 27 12:47 dir
+prw-r--r-- 1 root root   0 Dec 27 12:47 fifo
+-rw-r--r-- 1 root root  12 Dec 27 12:47 keep
+merged/keep: from-lower2
+merged/hidden exists: no
+merged/dir listing:
+total 4
+drwxr-xr-x 1 root root 6 Dec 27 12:47 .
+drwxr-xr-x 1 root root 0 Dec 27 12:47 ..
+-rw-r--r-- 1 root root 4 Dec 27 12:47 new
+merged/dir/old exists: no
+merged/dir/old2 exists: no
+upper/written: written
+merged devnode exists: no
+$ umount /home/dev/disp/.wf-keep-id-probe-20261227/merged
+rc=0
+== protected dir for outside rm control ==
+0:0 755 /home/dev/disp/.wf-keep-id-probe-20261227/protected
+== done inside ==

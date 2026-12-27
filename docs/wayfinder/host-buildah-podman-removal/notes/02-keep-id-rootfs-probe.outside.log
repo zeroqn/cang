@@ -1,0 +1,15 @@
+outside id: uid=1000(dev) gid=993(dev) groups=993(dev),1(wheel),26(video),57(networkmanager),303(render)
+outside 1000:993 755 /home/dev/disp/.wf-keep-id-probe-20261227
+outside 165536:165536 755 /home/dev/disp/.wf-keep-id-probe-20261227/protected
+outside 165536:165536 644 /home/dev/disp/.wf-keep-id-probe-20261227/protected/child
+outside 165536:165536 755 /home/dev/disp/.wf-keep-id-probe-20261227/source
+outside 165536:165536 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/etc/file
+outside 165536:165536 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned0
+outside 165537:165537 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned1
+outside 1000:166535 644 /home/dev/disp/.wf-keep-id-probe-20261227/source/owned1000
+outside 165536:195535 1775 /home/dev/disp/.wf-keep-id-probe-20261227/source/nix/store
+outside 165536:165536 644 /home/dev/disp/.wf-keep-id-probe-20261227/lower2/hidden
+rm -rf protected:
+rm: cannot remove '/home/dev/disp/.wf-keep-id-probe-20261227/protected/child': Permission denied
+rm_rc=1
+drwxr-xr-x 1 165536 165536 10 Dec 27 12:47 /home/dev/disp/.wf-keep-id-probe-20261227/protected
