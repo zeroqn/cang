@@ -113,9 +113,13 @@ impl WorkloadCgroup {
         self.join_pid(std::process::id())
     }
 
-    /// Move one child process into the shared cgroup. Used after `spawn` for
-    /// `cang exec` commands rather than in an unsafe `pre_exec` hook.
-    pub(in crate::guest_init) fn join_pid(&self, pid: u32) -> Result<()> {
+    pub(in crate::guest_init) fn open_procs(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.path.join(CGROUP_PROCS_FILE))
+    }
+
+    fn join_pid(&self, pid: u32) -> Result<()> {
         join_pid_at(&self.path, pid)
     }
 

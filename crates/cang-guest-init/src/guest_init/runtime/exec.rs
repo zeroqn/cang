@@ -295,8 +295,25 @@ fn handle_client_with<B: health::HealthBackend>(
     // Resolved here, in the parent: reading the environment and `sysconf` are not
     // async-signal-safe, and the child may only apply a decision.
     let bounds = process::WorkloadBounds::prepare();
+    let procs = match workload_cgroup.map(WorkloadCgroup::open_procs).transpose() {
+        Ok(procs) => procs,
+        Err(err) => {
+            write_frame(
+                &mut client,
+                &Frame::Error(format!("failed to open workload cgroup: {err}")),
+            )?;
+            return Ok(());
+        }
+    };
     unsafe {
-        command.pre_exec(move || prepare_exec_child(&identity, permissions, bounds));
+        command.pre_exec(move || {
+            // Linux interprets 0 as the writer. Join before exec so even the
+            // command's first fork inherits the group. Only write after fork.
+            if let Some(mut file) = procs.as_ref() {
+                file.write_all(b"0")?;
+            }
+            prepare_exec_child(&identity, permissions, bounds)
+        });
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -308,19 +325,6 @@ fn handle_client_with<B: health::HealthBackend>(
             return Ok(());
         }
     };
-    if let Some(cgroup) = workload_cgroup
-        && let Err(err) = cgroup.join_pid(child.id())
-    {
-        let pgid = child.id() as libc::pid_t;
-        let _ = terminate_and_reap(&mut child, pgid);
-        write_frame(
-            &mut client,
-            &Frame::Error(format!(
-                "failed to place exec command in the workload cgroup: {err:#}"
-            )),
-        )?;
-        return Ok(());
-    }
     let pgid = child.id() as libc::pid_t;
     let mut child_stdin = Some(child.stdin.take().expect("piped stdin"));
     let mut child_stdout = child.stdout.take().expect("piped stdout");
@@ -851,7 +855,11 @@ mod tests {
         write_frame(
             &mut server,
             &Frame::Start {
-                argv: vec!["/bin/sh".into(), "-c".into(), "echo $$".into()],
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "cat cang-workload/cgroup.procs".into(),
+                ],
                 waypipe: WaypipeAction::Disabled,
             },
         )
@@ -871,14 +879,7 @@ mod tests {
         }
         thread.join().unwrap().unwrap();
 
-        let child_pid = String::from_utf8(stdout).unwrap();
-        let joined_pid = std::fs::read_to_string(&procs).unwrap();
-        assert_eq!(
-            joined_pid,
-            child_pid.trim(),
-            "cang exec's child is the process written to cgroup.procs"
-        );
-        assert!(!joined_pid.is_empty());
+        assert_eq!(stdout, b"0", "the command must see the join at startup");
         assert_eq!(
             std::fs::read_to_string(temp.path().join("cang-workload/memory.high")).unwrap(),
             (1280 * 1024 * 1024).to_string()
