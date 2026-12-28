@@ -31,14 +31,14 @@ use cang_libkrun::{
 pub(in crate::runtime::vm::libkrun) const PROFILE_KERNEL_CMDLINE_APPEND: &str =
     "ignore_loglevel loglevel=7 printk.time=1 initcall_debug";
 /// The libkrunfw kernel is built with `CONFIG_TRANSPARENT_HUGEPAGE_MADVISE`, so
-/// the guest hands out 4 KiB pages to everything that does not call
-/// `madvise(MADV_HUGEPAGE)` first - which glibc malloc, rustc and Chromium
-/// never do. Every launch therefore asks the guest kernel for an `always`
-/// default, which is what an allocation-heavy guest workload (compiler, browser,
-/// agent toolchain) buys its TLB and page-fault savings from. A workload that
-/// wants its old behaviour back can still call `madvise(MADV_NOHUGEPAGE)`.
+/// the guest hands out 4 KiB pages by default and only allocates huge pages for
+/// ranges that call `madvise(MADV_HUGEPAGE)` first. Every launch pins that
+/// `madvise` default explicitly, so allocation-heavy guests do not sit in
+/// continuous compaction when one huge page has to be split during reclaim or
+/// balloon deflation. A workload that wants huge pages can still opt in with
+/// `madvise(MADV_HUGEPAGE)`.
 pub(in crate::runtime::vm::libkrun) const GUEST_KERNEL_CMDLINE_APPEND: &str =
-    "transparent_hugepage=always";
+    "transparent_hugepage=madvise";
 /// Bounded virtio-console TX backpressure, read by the patched guest kernel's
 /// `virtio_console` module parameter. Appended unless
 /// `--console-backpressure=off` opted out.

@@ -36,13 +36,13 @@ Both halves of the huge-page path are on, and they are independent:
 
 - **Guest side** - the pinned libkrunfw kernel is built with
   `CONFIG_TRANSPARENT_HUGEPAGE=y` and, like the upstream defconfig, a
-  `CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y` default, which nobody in the guest
-  ever opts in to. Every launch therefore appends `transparent_hugepage=always`
-  with `krun_payload_append_cmdline` (`GUEST_KERNEL_CMDLINE_APPEND` in
+  `CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y` default. Every launch pins that
+  default by appending `transparent_hugepage=madvise` with
+  `krun_payload_append_cmdline` (`GUEST_KERNEL_CMDLINE_APPEND` in
   `crates/cang/src/runtime/vm/libkrun/launcher.rs`), so a booted guest reports
-  `enabled: [always] madvise never`. A workload that prefers the old behaviour
-  can still `madvise(MADV_NOHUGEPAGE)` its own ranges. `defrag` stays at
-  `[madvise]`, and the kernel's tmpfs/shmem knobs stay `[never]`.
+  `enabled: always [madvise] never` and only ranges a workload opts in with
+  `madvise(MADV_HUGEPAGE)` get huge pages. `defrag` stays at `[madvise]`, and
+  the kernel's tmpfs/shmem knobs stay `[never]`.
 - **Host side** - guest RAM is one anonymous mapping (memfd-backed under
   `--gpu=drm`/`--zero-copy-shm`), and libkrun's `create_guest_memory` now
   `madvise(MADV_HUGEPAGE)`s every region before the payload and the VM are set

@@ -1519,10 +1519,10 @@ fn audit_markers_are_not_emitted_outside_audit_mode() {
 
 /// The libkrunfw kernel defaults to `CONFIG_TRANSPARENT_HUGEPAGE_MADVISE`, which
 /// leaves every guest process that does not opt in on 4 KiB pages. The launcher
-/// asks for `always` on every launch, profiled or not, and does it before the
-/// init config consumes the payload.
+/// pins that `madvise` default on every launch, profiled or not, and does it
+/// before the init config consumes the payload.
 #[test]
-fn every_launch_asks_the_guest_kernel_for_always_transparent_hugepages() {
+fn every_launch_asks_the_guest_kernel_for_madvise_transparent_hugepages() {
     let calls = Rc::new(RefCell::new(Vec::new()));
     DirectLibkrunLauncher::new(FakeLibkrunApi::new(calls.clone()))
         .start_enter(&config())
@@ -1545,7 +1545,7 @@ fn every_launch_asks_the_guest_kernel_for_always_transparent_hugepages() {
         calls[append_index],
         Call::PayloadAppendCmdline(PAYLOAD, GUEST_KERNEL_CMDLINE_APPEND.to_owned())
     );
-    assert_eq!(GUEST_KERNEL_CMDLINE_APPEND, "transparent_hugepage=always");
+    assert_eq!(GUEST_KERNEL_CMDLINE_APPEND, "transparent_hugepage=madvise");
     let payload_index = calls
         .iter()
         .position(|call| matches!(call, Call::PayloadLoadKrunfw))
