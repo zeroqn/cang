@@ -205,8 +205,7 @@ Podman tooling for development.
   swap worker, the `/nix` overlay and Podman prep workers, the Pulse bridge, and
   the early out-of-memory responder. The workload and everything it starts stay
   killable, so the kernel always has a victim; `cang exec` commands included. The
-  guest also runs `earlyoom` (10% of free memory, swap ignored because the guest's
-  swap is zram), which kills the largest consumer before reclaim can thrash -
+  guest also runs `earlyoom` (10% of free memory, swap ignored), which kills the largest consumer before reclaim can thrash -
   `/run/cang/earlyoom.log` names the victim.
 - `cang --wayland` enables guest Wayland passthrough through
   `wl-cross-domain-proxy` and libkrun virtio-gpu DRM. The cang image includes
@@ -552,6 +551,14 @@ live in the topic docs:
   root, and the guest entry contract.
 
 ---
+
+For optional guest swap on disk, run `cang --mem 8 --swap-disk 2G` with a
+matching guest image. With this flag, explicit launch commands and `cang exec`
+share a guest cgroup. Linux starts reclaim at 62.5% of configured guest RAM.
+The default interactive shell and jobs you type there stay outside this group.
+Use `cang exec TASK -- COMMAND` for heavy jobs. Leave RAM for the host. Disk swap can stall a busy guest
+and does not prevent freezes. Check `/proc/swaps` inside the guest.
+See [guest memory and swap](docs/images-and-storage.md#guest-memory-and-zram-swap).
 
 ## Persistent host mounts
 

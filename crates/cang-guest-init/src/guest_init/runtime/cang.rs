@@ -14,6 +14,7 @@ use crate::guest_init::components::env::{
     nix_remote_uri,
 };
 use crate::guest_init::components::home::identity::{DevIdentity, validate_host_identity};
+use crate::guest_init::components::workload_cgroup::{WorkloadCgroup, WorkloadCgroupConfig};
 use crate::guest_init::runtime::exec::ExecConfig;
 use crate::guest_init::runtime::session::{self, ManagedSessionConfig};
 use crate::guest_init::{command, process, profile};
@@ -57,6 +58,7 @@ pub(in crate::guest_init) enum CangEnterOperation {
     ExportNixRemote,
     StartWaylandProxy,
     EnsureNofileFloor,
+    ConfigureWorkloadCgroup,
     ClearProfileEnvBeforeExec,
     ReportProfileBeforeExec,
     DropAndExec,
@@ -86,6 +88,7 @@ pub(in crate::guest_init) fn planned_enter_operations() -> Vec<CangEnterOperatio
         CangEnterOperation::StartWaylandProxy,
         CangEnterOperation::EnsureNofileFloor,
         CangEnterOperation::StartGuestSwap,
+        CangEnterOperation::ConfigureWorkloadCgroup,
         CangEnterOperation::ClearProfileEnvBeforeExec,
         CangEnterOperation::ReportProfileBeforeExec,
         CangEnterOperation::DropAndExec,
@@ -109,6 +112,7 @@ struct EnterEnv {
     waypipe_port: Option<u32>,
     exec: Option<ExecConfig>,
     managed_session: Option<ManagedSessionConfig>,
+    workload_cgroup: Option<WorkloadCgroupConfig>,
 }
 
 trait EnvSource {
@@ -388,6 +392,28 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
         }
     })?;
 
+    let explicit_launch_command = env_contract
+        .workload_cgroup
+        .is_some_and(|config| config.launch_command);
+    let workload_cgroup = profiler.measure_result("configure-workload-cgroup", || {
+        let Some(config) = env_contract.workload_cgroup else {
+            return Ok(None);
+        };
+        if !process::is_root() {
+            eprintln!("cang-guest-init: workload cgroup not configured: cang enter is not root");
+            return Ok(None);
+        }
+        match crate::guest_init::components::workload_cgroup::WorkloadCgroup::configure(config) {
+            Ok(cgroup) => Ok(Some(cgroup)),
+            Err(err) => {
+                eprintln!("cang-guest-init: workload cgroup not configured: {err:#}");
+                Ok(None)
+            }
+        }
+    })?;
+    let launch_workload_cgroup =
+        launch_workload_cgroup_for_explicit_command(&workload_cgroup, explicit_launch_command);
+
     // A trailing command is a scripted launch: its first command expects `/nix`
     // to be composed already. Interactive shells keep the fast enter path and
     // let the background prep finish while the prompt is drawn.
@@ -428,6 +454,7 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
                 identity.clone(),
                 env_contract.cang.permissions,
                 waypipe.clone(),
+                workload_cgroup.clone(),
             )
         })
         .transpose()?;
@@ -446,6 +473,7 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
             env_contract.cang.permissions,
             drop_to_identity,
             managed_session,
+            launch_workload_cgroup,
         );
     }
     debug_breadcrumb("final exec handoff starting");
@@ -455,10 +483,29 @@ pub(in crate::guest_init) fn enter(command: Vec<String>) -> Result<()> {
     if let Some(gate) = swap_gate {
         std::mem::forget(gate);
     }
+    if let Some(cgroup) = launch_workload_cgroup {
+        cgroup
+            .join_current_process()
+            .context("failed to place the explicit launch command in the workload cgroup")?;
+    }
     if drop_to_identity {
         process::drop_to_identity_and_exec(&identity, env_contract.cang.permissions, &command)
     } else {
         process::exec_command(&command)
+    }
+}
+
+/// Only an explicit launch command after `--` enters the workload cgroup.
+/// The default interactive shell, and every service started before this point,
+/// stay in the root cgroup.
+fn launch_workload_cgroup_for_explicit_command(
+    workload_cgroup: &Option<WorkloadCgroup>,
+    explicit_launch_command: bool,
+) -> Option<WorkloadCgroup> {
+    if explicit_launch_command {
+        workload_cgroup.as_ref().cloned()
+    } else {
+        None
     }
 }
 
@@ -473,6 +520,7 @@ impl EnterEnv {
             waypipe_port: parse_optional_u32(env, WAYPIPE_PORT_ENV)?,
             exec: exec_from_env(env)?,
             managed_session: managed_session_from_env(env)?,
+            workload_cgroup: WorkloadCgroupConfig::from_lookup(|name| env.var(name))?,
         })
     }
 }
@@ -921,6 +969,13 @@ mod tests {
         assert!(pos(CangEnterOperation::EnsureNofileFloor) < pos(CangEnterOperation::DropAndExec));
         assert!(pos(CangEnterOperation::StartPodmanPrep) < pos(CangEnterOperation::DropAndExec));
         assert!(pos(CangEnterOperation::ExportNixRemote) < pos(CangEnterOperation::DropAndExec));
+        assert!(
+            pos(CangEnterOperation::ConfigureWorkloadCgroup) < pos(CangEnterOperation::DropAndExec)
+        );
+        assert!(
+            pos(CangEnterOperation::ConfigureWorkloadCgroup)
+                < pos(CangEnterOperation::RunManagedSession)
+        );
     }
 
     #[test]
@@ -1025,6 +1080,66 @@ mod tests {
         assert_eq!(parsed.pulse, None);
         assert_eq!(parsed.waypipe_port, None);
         assert_eq!(parsed.exec, None);
+        assert_eq!(parsed.workload_cgroup, None);
+    }
+
+    #[test]
+    fn workload_cgroup_env_is_parsed_from_configured_ram_and_launch_marker() {
+        let parsed = EnterEnv::from_env(&env(&[
+            (
+                crate::guest_init::components::workload_cgroup::WORKLOAD_CGROUP_RAM_BYTES_ENV,
+                "2147483648",
+            ),
+            (
+                crate::guest_init::components::workload_cgroup::WORKLOAD_CGROUP_LAUNCH_COMMAND_ENV,
+                "1",
+            ),
+        ]))
+        .expect("workload cgroup env should parse");
+        assert_eq!(
+            parsed.workload_cgroup,
+            Some(WorkloadCgroupConfig {
+                memory_high_bytes: 1280 * 1024 * 1024,
+                launch_command: true,
+            })
+        );
+
+        let err = EnterEnv::from_env(&env(&[(
+            crate::guest_init::components::workload_cgroup::WORKLOAD_CGROUP_LAUNCH_COMMAND_ENV,
+            "1",
+        )]))
+        .expect_err("launch marker without RAM must fail");
+        assert!(
+            format!("{err:#}").contains("CANG_WORKLOAD_CGROUP_RAM_BYTES"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn only_an_explicit_launch_command_enters_the_workload_cgroup() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(temp.path().join("cgroup.subtree_control"), "").expect("control");
+        let cgroup = crate::guest_init::components::workload_cgroup::configure_for_test(
+            temp.path(),
+            1280 * 1024 * 1024,
+        )
+        .expect("workload cgroup fixture");
+
+        assert_eq!(
+            launch_workload_cgroup_for_explicit_command(&Some(cgroup.clone()), false),
+            None,
+            "the default interactive shell must stay outside the workload cgroup"
+        );
+        assert_eq!(
+            launch_workload_cgroup_for_explicit_command(&Some(cgroup.clone()), true),
+            Some(cgroup),
+            "an explicit launch command after -- is a workload"
+        );
+        assert_eq!(
+            launch_workload_cgroup_for_explicit_command(&None, true),
+            None,
+            "without --swap-disk there is no workload cgroup to join"
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::guest_init::components::health;
 use crate::guest_init::components::home::identity::DevIdentity;
 use crate::guest_init::components::memory;
 use crate::guest_init::components::waypipe::WaypipeService;
+use crate::guest_init::components::workload_cgroup::WorkloadCgroup;
 use crate::guest_init::process;
 use crate::guest_init::runtime::vsock::VsockListener;
 
@@ -30,6 +31,7 @@ pub(in crate::guest_init) fn start(
     identity: DevIdentity,
     permissions: GuestPermissions,
     waypipe: Option<WaypipeService>,
+    workload_cgroup: Option<WorkloadCgroup>,
 ) -> Result<thread::JoinHandle<()>> {
     if config.protocol_version != PROTOCOL_VERSION {
         bail!(
@@ -55,6 +57,7 @@ pub(in crate::guest_init) fn start(
             };
             let identity = identity.clone();
             let waypipe = waypipe.clone();
+            let workload_cgroup = workload_cgroup.clone();
             thread::spawn(move || {
                 super::priority::prioritise_current_thread(
                     "exec-client",
@@ -66,6 +69,7 @@ pub(in crate::guest_init) fn start(
                     permissions,
                     Path::new("/workspace"),
                     waypipe.as_ref(),
+                    workload_cgroup.as_ref(),
                 ) {
                     eprintln!("cang-guest-init: exec request failed: {err:#}");
                 }
@@ -223,6 +227,7 @@ fn handle_client(
     permissions: GuestPermissions,
     workdir: &Path,
     waypipe: Option<&WaypipeService>,
+    workload_cgroup: Option<&WorkloadCgroup>,
 ) -> Result<()> {
     handle_client_with(
         client,
@@ -231,6 +236,7 @@ fn handle_client(
         workdir,
         waypipe,
         &health::SystemHealthBackend,
+        workload_cgroup,
     )
 }
 
@@ -241,6 +247,7 @@ fn handle_client_with<B: health::HealthBackend>(
     workdir: &Path,
     waypipe: Option<&WaypipeService>,
     health_backend: &B,
+    workload_cgroup: Option<&WorkloadCgroup>,
 ) -> Result<()> {
     match read_frame(&mut client)? {
         Some(Frame::Hello { version }) if version == PROTOCOL_VERSION => {
@@ -301,6 +308,19 @@ fn handle_client_with<B: health::HealthBackend>(
             return Ok(());
         }
     };
+    if let Some(cgroup) = workload_cgroup
+        && let Err(err) = cgroup.join_pid(child.id())
+    {
+        let pgid = child.id() as libc::pid_t;
+        let _ = terminate_and_reap(&mut child, pgid);
+        write_frame(
+            &mut client,
+            &Frame::Error(format!(
+                "failed to place exec command in the workload cgroup: {err:#}"
+            )),
+        )?;
+        return Ok(());
+    }
     let pgid = child.id() as libc::pid_t;
     let mut child_stdin = Some(child.stdin.take().expect("piped stdin"));
     let mut child_stdout = child.stdout.take().expect("piped stdout");
@@ -538,7 +558,14 @@ mod tests {
         let client = unsafe { std::fs::File::from_raw_fd(client.into_raw_fd()) };
         let temp = tempfile::tempdir().unwrap();
         let thread = thread::spawn(move || {
-            handle_client(client, &identity(), Default::default(), temp.path(), None)
+            handle_client(
+                client,
+                &identity(),
+                Default::default(),
+                temp.path(),
+                None,
+                None,
+            )
         });
 
         write_frame(
@@ -571,7 +598,14 @@ mod tests {
         let client = unsafe { std::fs::File::from_raw_fd(client.into_raw_fd()) };
         let temp = tempfile::tempdir().unwrap();
         let thread = thread::spawn(move || {
-            handle_client(client, &identity(), Default::default(), temp.path(), None)
+            handle_client(
+                client,
+                &identity(),
+                Default::default(),
+                temp.path(),
+                None,
+                None,
+            )
         });
 
         write_frame(
@@ -601,7 +635,14 @@ mod tests {
         let client = unsafe { std::fs::File::from_raw_fd(client.into_raw_fd()) };
         let temp = tempfile::tempdir().unwrap();
         let thread = thread::spawn(move || {
-            handle_client(client, &identity(), Default::default(), temp.path(), None)
+            handle_client(
+                client,
+                &identity(),
+                Default::default(),
+                temp.path(),
+                None,
+                None,
+            )
         });
 
         write_frame(
@@ -660,6 +701,7 @@ mod tests {
                 temp.path(),
                 None,
                 &backend,
+                None,
             )
         });
 
@@ -754,6 +796,7 @@ mod tests {
                 temp.path(),
                 None,
                 &backend,
+                None,
             )
         });
         write_frame(
@@ -767,5 +810,78 @@ mod tests {
         write_frame(&mut server, &Frame::Stdin(b"sh -c id".to_vec())).unwrap();
         assert_eq!(read_frame(&mut server).unwrap(), None);
         assert!(thread.join().unwrap().is_err());
+    }
+    #[test]
+    fn exec_job_joins_the_shared_workload_cgroup() {
+        let temp = tempfile::tempdir().unwrap();
+        let control = temp.path().join("cgroup.subtree_control");
+        std::fs::write(&control, "").unwrap();
+        let cgroup = crate::guest_init::components::workload_cgroup::configure_for_test(
+            temp.path(),
+            1280 * 1024 * 1024,
+        )
+        .unwrap();
+        let procs = temp.path().join("cang-workload/cgroup.procs");
+        std::fs::write(&procs, "").unwrap();
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let client = unsafe { std::fs::File::from_raw_fd(client.into_raw_fd()) };
+        let root = temp.path().to_path_buf();
+        let thread = thread::spawn(move || {
+            let backend = health::test_fixture::valid_backend();
+            handle_client_with(
+                client,
+                &identity(),
+                Default::default(),
+                &root,
+                None,
+                &backend,
+                Some(&cgroup),
+            )
+        });
+
+        write_frame(
+            &mut server,
+            &Frame::Hello {
+                version: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_frame(&mut server).unwrap(), Some(Frame::Ready));
+        write_frame(
+            &mut server,
+            &Frame::Start {
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo $$".into()],
+                waypipe: WaypipeAction::Disabled,
+            },
+        )
+        .unwrap();
+
+        let mut stdout = Vec::new();
+        loop {
+            match read_frame(&mut server).unwrap().unwrap() {
+                Frame::Stdout(data) => stdout.extend(data),
+                Frame::Stderr(_) => {}
+                Frame::Exit { code } => {
+                    assert_eq!(code, 0);
+                    break;
+                }
+                frame => panic!("unexpected exec frame: {frame:?}"),
+            }
+        }
+        thread.join().unwrap().unwrap();
+
+        let child_pid = String::from_utf8(stdout).unwrap();
+        let joined_pid = std::fs::read_to_string(&procs).unwrap();
+        assert_eq!(
+            joined_pid,
+            child_pid.trim(),
+            "cang exec's child is the process written to cgroup.procs"
+        );
+        assert!(!joined_pid.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("cang-workload/memory.high")).unwrap(),
+            (1280 * 1024 * 1024).to_string()
+        );
     }
 }

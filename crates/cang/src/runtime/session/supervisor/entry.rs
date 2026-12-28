@@ -459,12 +459,36 @@ fn finalize_helper_seccomp_audit(run_result: Result<()>, seccomp_mode: &SeccompM
 }
 
 fn cleanup_managed_task_after_vm_exit(config: &LaunchConfig, task_state_dir: &Path) -> Result<()> {
+    remove_ephemeral_swap_disks(config, task_state_dir);
     cleanup_managed_task_after_vm_exit_with(
         config,
         task_state_dir,
         || prepared_root::cleanup_existing(config, task_state_dir),
         || cleanup_task_rootfs_dir(task_state_dir, &UnsharedBtrfsRootfsCommands),
     )
+}
+
+/// A `--swap-disk` file is ephemeral even when the task rootfs is preserved or
+/// the launcher already exited on a detached launch: once the VM worker is
+/// gone, unlink it. The path is derived only from this launch's task state
+/// directory, never from an arbitrary attached disk path.
+fn remove_ephemeral_swap_disks(config: &LaunchConfig, task_state_dir: &Path) {
+    if !config
+        .disks
+        .iter()
+        .any(|disk| disk.id == crate::runtime::swap_disk::SWAP_DISK_ID)
+    {
+        return;
+    }
+    let path = task_state_dir.join(crate::runtime::swap_disk::SWAP_DISK_FILE_NAME);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!(
+            path = %path.display(),
+            "failed to remove ephemeral swap disk after VM exit: {err}"
+        ),
+    }
 }
 
 fn cleanup_managed_task_after_vm_exit_with<PreparedRootCleanup, TaskRootfsCleanup>(
@@ -557,6 +581,46 @@ mod tests {
         .expect("managed cleanup should succeed");
 
         assert!(calls.into_inner().is_empty());
+    }
+
+    #[test]
+    fn helper_cleanup_removes_only_the_task_dir_swap_file_even_when_preserving_task_state() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let task_dir = temp.path().join("task");
+        std::fs::create_dir_all(&task_dir).expect("task dir");
+        let swap_path = task_dir.join(crate::runtime::swap_disk::SWAP_DISK_FILE_NAME);
+        std::fs::write(&swap_path, b"not really a swap disk").expect("swap file");
+        let other_path = task_dir.join("other.raw");
+        std::fs::write(&other_path, b"keep").expect("other disk");
+        let arbitrary_path = temp.path().join("outside.raw");
+        std::fs::write(&arbitrary_path, b"keep").expect("outside disk");
+        let mut config = managed_config(&task_dir, false);
+        config
+            .disks
+            .push(crate::runtime::launch::config::DiskAttachment {
+                id: crate::runtime::swap_disk::SWAP_DISK_ID.to_owned(),
+                path: arbitrary_path.clone(),
+                read_only: false,
+            });
+        config
+            .disks
+            .push(crate::runtime::launch::config::DiskAttachment {
+                id: "cang-other".to_owned(),
+                path: other_path.clone(),
+                read_only: false,
+            });
+
+        remove_ephemeral_swap_disks(&config, &task_dir);
+
+        assert!(!swap_path.exists(), "the task-dir swap file is unlinked");
+        assert!(
+            arbitrary_path.exists(),
+            "a disk.path outside task_state_dir is never unlinked"
+        );
+        assert!(
+            other_path.exists(),
+            "an ordinary attached disk is left alone"
+        );
     }
 
     #[test]

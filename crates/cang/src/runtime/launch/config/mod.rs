@@ -143,6 +143,29 @@ impl LaunchConfig {
                 &managed.protocol_version.to_string(),
             );
         }
+        // `--swap-disk` turns on the guest's shared workload cgroup. The guest
+        // must not infer the threshold from guest memory state: pass the
+        // configured guest RAM the launch resolved, and mark only an explicit
+        // command after `--` as a workload member.
+        if spec
+            .disks
+            .iter()
+            .any(|disk| disk.id == crate::runtime::swap_disk::SWAP_DISK_ID)
+        {
+            let configured_ram_bytes = u64::from(ram_mib) * 1024 * 1024;
+            guest_env::insert_env(
+                &mut guest_config_env,
+                model::GUEST_WORKLOAD_CGROUP_RAM_BYTES_ENV,
+                &configured_ram_bytes.to_string(),
+            );
+            if !spec.guest_command.is_empty() {
+                guest_env::insert_env(
+                    &mut guest_config_env,
+                    model::GUEST_WORKLOAD_CGROUP_LAUNCH_COMMAND_ENV,
+                    "1",
+                );
+            }
+        }
         for (key, value) in spec.extra_env {
             guest_config_env.insert(key, value);
         }

@@ -457,10 +457,34 @@ such directory (its scope is root-owned), so placement is refused, logged at
 debug level, and the launch is exactly what it was without it. The whole feature
 is an optimisation for the host's memory, never part of the boot contract.
 
+`cang --mem 8 --swap-disk 2G` reserves 2 GiB in a private `swap.raw` file
+in the task directory. The host refuses sparse allocation, tmpfs and ramfs.
+The VM uses direct I/O. Normal teardown removes the file, but does not erase
+its contents securely. Use encrypted storage for sensitive workloads.
+
+Use a matching `cang-guest-init`. Older images can leave the disk unused.
+After startup, check `/run/cang/swap.status` for `swap_disk_state=ready`
+and `/proc/swaps` for both devices. When the disk activates, the guest sets
+zram capacity to one quarter of RAM. Linux prefers zram (priority 100)
+over the disk (priority 10). If disk activation fails, the guest keeps the
+default zram capacity. The host does not wait for activation.
+
+With `--swap-disk`, `cang --mem 2 --swap-disk 1G -- make` and subsequent
+`cang exec` commands share a workload cgroup. In this example, `memory.high`
+is 1,280 MiB (five eighths of configured guest RAM). This threshold applies
+to the group as a whole. Linux can throttle its processes and reclaim pages
+above the threshold. It is not a hard cap or a reservation. The default
+interactive shell, its children and guest services stay outside the group.
+An explicit `-- bash` counts as a workload, even if you use it interactively.
+
+Keep the working set within RAM. Repeated disk reads can stall the guest
+and compete with host I/O. The flag does not reserve host RAM or change
+`earlyoom`. The guest can still terminate a workload with free swap left.
+
 Guest RAM is fixed for the life of the microVM, so the guest also gets zram
 swap: `cang-guest-init` sets the device capacity in `/sys/block/zram0/disksize`,
 bounds what the device may spend in `/sys/block/zram0/mem_limit`, signs it with
-`mkswap`, and activates it with `swapon -p 100`. The capacity equals guest RAM
+`mkswap`, and activates it with `swapon -p 100`. By default, the capacity equals guest RAM
 and the memory budget is a quarter of it. Capacity counts uncompressed bytes
 and zram holds a page compressed, so compressible content costs a fraction of
 the space it occupies, while the budget stops pages that do not compress from

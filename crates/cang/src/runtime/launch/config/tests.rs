@@ -2317,3 +2317,106 @@ fn launch_config_writes_console_backpressure_only_when_off_and_defaults_missing_
         "a missing field must default to on"
     );
 }
+
+fn launch_config_with_optional_swap_disk(
+    guest_command: &[String],
+    with_swap_disk: bool,
+    mem_gib: u32,
+) -> LaunchConfig {
+    let image_process_config = OciProcessConfig::default();
+    let mounts = test_mounts();
+    let disks = if with_swap_disk {
+        vec![DiskAttachment {
+            id: crate::runtime::swap_disk::SWAP_DISK_ID.to_owned(),
+            path: Path::new("/state/task/swap.raw").to_path_buf(),
+            read_only: false,
+        }]
+    } else {
+        Vec::new()
+    };
+    LaunchConfig::build_for_task(LaunchSpec {
+        task_rootfs: Path::new("/state/task/rootfs"),
+        hostname: "cang-workspace",
+        mounts: &mounts,
+        guest_init_override: None,
+        guest_init_exec: "/nix/store/hash-cang/bin/cang-guest-init",
+        guest_command,
+        image_process_config: &image_process_config,
+        mem_gib: Some(mem_gib),
+        log_level: LogLevel::Off,
+        network_mode: NetworkMode::Tsi,
+        pulse: None,
+        gpu_mode: GpuMode::Off,
+        gpu_shm_bytes: None,
+        zero_copy_shm: false,
+        zero_message_open: None,
+        no_flush: None,
+        cache_symlinks: None,
+        negative_entry_millis: None,
+        wayland: false,
+        new_perms: GuestPermissions::default(),
+        publish: &[],
+        profile: false,
+        root: false,
+        allocator: AllocatorMode::Mimalloc,
+        host_uid: 1000,
+        host_gid: 1001,
+        vcpus: 2,
+        disks,
+        extra_env: Vec::new(),
+        host_nix_overlay: None,
+        pulse_bridge: None,
+        waypipe: None,
+        exec: None,
+        managed_session: None,
+        workspace_relay: None,
+        balloon: BalloonMode::Off,
+        console_backpressure: false,
+    })
+    .expect("launch config should build")
+}
+
+/// `--swap-disk` enables the guest workload cgroup and passes the launch's
+/// configured guest RAM in bytes, never a free-memory reading. Only an
+/// explicit command after `--` is marked as a workload; the default interactive
+/// shell is not.
+#[test]
+fn swap_disk_guest_env_passes_configured_ram_and_marks_explicit_launch_commands() {
+    let explicit = vec!["bash".to_owned(), "-lc".to_owned(), "true".to_owned()];
+    let two_gib = 2u64 * 1024 * 1024 * 1024;
+
+    let command = launch_config_with_optional_swap_disk(&explicit, true, 2);
+    assert!(
+        command.guest_config_env_contains("CANG_WORKLOAD_CGROUP_RAM_BYTES", &two_gib.to_string())
+    );
+    assert!(command.guest_config_env_contains("CANG_WORKLOAD_CGROUP_LAUNCH_COMMAND", "1"));
+    let round_tripped =
+        LaunchConfig::parse(&command.serialize()).expect("config with workload env round trips");
+    assert!(
+        round_tripped
+            .guest_config_env_contains("CANG_WORKLOAD_CGROUP_RAM_BYTES", &two_gib.to_string())
+    );
+    assert!(round_tripped.guest_config_env_contains("CANG_WORKLOAD_CGROUP_LAUNCH_COMMAND", "1"));
+
+    let interactive = launch_config_with_optional_swap_disk(&[], true, 3);
+    assert!(interactive.guest_config_env_contains(
+        "CANG_WORKLOAD_CGROUP_RAM_BYTES",
+        &(3u64 * 1024 * 1024 * 1024).to_string()
+    ));
+    assert!(
+        !interactive
+            .guest_config_env
+            .iter()
+            .any(|(key, _)| key == "CANG_WORKLOAD_CGROUP_LAUNCH_COMMAND"),
+        "the default interactive shell must remain outside the workload cgroup"
+    );
+
+    let without_swap_disk = launch_config_with_optional_swap_disk(&explicit, false, 2);
+    assert!(
+        !without_swap_disk
+            .guest_config_env
+            .iter()
+            .any(|(key, _)| key.starts_with("CANG_WORKLOAD_CGROUP_")),
+        "the workload cgroup env is opt-in with --swap-disk only"
+    );
+}

@@ -47,6 +47,9 @@ pub(crate) struct LaunchPlan {
     /// `--workspace-format`: format a block device cang found empty. Only ever set
     /// with a device; the prepare path refuses it for an image.
     pub(crate) workspace_disk_format: bool,
+    /// `--swap-disk SIZE`: the validated byte size of this launch's ephemeral
+    /// guest swap overflow disk, or `None` for the default (no swap disk).
+    pub(crate) swap_disk_size_bytes: Option<u64>,
     /// Whether this launch also mounts the launch directory on the host, served
     /// by the guest's `/workspace` tree (`--workspace-relay`).
     pub(crate) workspace_relay: bool,
@@ -146,6 +149,11 @@ impl LaunchPlan {
         if let Some((path, _)) = &workspace_disk {
             workspace::validate_launch_unit(path)?;
         }
+        let swap_disk_size_bytes = options
+            .swap_disk
+            .as_deref()
+            .map(crate::runtime::swap_disk::parse_cli_size)
+            .transpose()?;
         let workspace_server = options.workspace_serve;
         let workspace_relay = resolve_workspace_relay(
             options.workspace_relay,
@@ -197,6 +205,7 @@ impl LaunchPlan {
             workspace_disk: workspace_disk.as_ref().map(|(path, _)| path.clone()),
             workspace_disk_size_bytes: workspace_disk.as_ref().and_then(|(_, size)| *size),
             workspace_disk_format: options.workspace_format,
+            swap_disk_size_bytes,
             workspace_relay,
             workspace_server,
             mem_gib: options.mem_gib,
@@ -603,6 +612,7 @@ mod tests {
             workspace_disk: None,
             workspace_size: None,
             workspace_format: false,
+            swap_disk: None,
             workspace_relay: None,
             workspace_serve: false,
             no_block_root: false,
@@ -801,6 +811,47 @@ mod tests {
             Some(PathBuf::from("/tmp/example-project/work.raw"))
         );
         assert_eq!(plan.workspace_disk_size_bytes, Some(8 * 1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn swap_disk_is_opt_in_and_its_size_is_checked_in_the_plan() {
+        let default_plan = plan_with(runtime_options());
+        assert_eq!(
+            default_plan.swap_disk_size_bytes, None,
+            "no --swap-disk means the default launch has no swap overflow disk"
+        );
+
+        let mut options = runtime_options();
+        options.swap_disk = Some("16G".to_owned());
+        let plan = plan_with(options);
+        assert_eq!(plan.swap_disk_size_bytes, Some(16 * 1024 * 1024 * 1024));
+
+        let mut options = runtime_options();
+        options.swap_disk = Some("1G".to_owned());
+        assert_eq!(
+            plan_with(options).swap_disk_size_bytes,
+            Some(1024 * 1024 * 1024),
+            "1G is 1 GiB"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir should exist");
+        for bad in ["0", "4097", "1.5G", "16GB"] {
+            let mut options = runtime_options();
+            options.swap_disk = Some(bad.to_owned());
+            let err = LaunchPlan::from_env_values(
+                options,
+                PathBuf::from("/tmp/example-project"),
+                Some(dir.path().join("state").as_path()),
+                Some(dir.path().join("config").as_path()),
+                Some(dir.path().join("home").as_path()),
+            )
+            .expect_err("invalid swap disk size must be refused");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("swap disk size"),
+                "error should name the swap disk size for {bad:?}: {text}"
+            );
+        }
     }
 
     #[test]

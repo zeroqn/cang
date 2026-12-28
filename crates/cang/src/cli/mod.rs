@@ -280,6 +280,15 @@ pub(crate) struct Cli {
     workspace_format: bool,
 
     #[arg(
+        long = "swap-disk",
+        value_name = "SIZE",
+        value_parser = parse_swap_disk_size_arg,
+        help = "Attach an ephemeral preallocated guest swap disk of this size, for example 16G (default off)",
+        long_help = "Attach one writable raw disk of SIZE as guest swap overflow (for example --swap-disk 16G), off by default.\n\nSIZE uses the same whole-number binary grammar as the other disk flags: bytes, K, M, G, T, KiB, MiB, GiB, or TiB. It must be at least 1 MiB (mkswap's minimum 10 pages) and a multiple of 4 KiB, and is the host file's full preallocated size. cang creates a private mode-0600 file in the task state directory with fallocate and refuses tmpfs/ramfs backing or any sparse fallback, then attaches it read-write through the normal libkrun block path (direct I/O). The file is ephemeral, unlinked when the launch ends; the guest finds the disk only by the virtio-blk serial 'cang-swap' at /sys/block/vd*/serial, with no environment variable or default policy change."
+    )]
+    swap_disk: Option<String>,
+
+    #[arg(
         long = "no-block-root",
         help = "Keep the guest root on the host-composed share instead of a read-only btrfs image",
         long_help = "Keep the guest's `/` on the host-composed virtio-fs share.\n\nBy default libkrun's init composes the guest root from a read-only btrfs image on virtio-blk - every top-level entry of the image's rootfs except `/nix` and `/workspace`, which stay mounts - over a tmpfs upper capped at a quarter of `--mem`, and pivots into it. This flag asks for the previous shape instead, for this launch.\n\nThere is no silent fallback: a launch that did not ask for this flag and whose root image cannot be built or validated is refused by name, and the refusal names this flag as the way to boot the old shape."
@@ -960,6 +969,11 @@ impl Cli {
                     "--console-backpressure is only valid for a new launch, not subcommand `{command:?}`"
                 ));
             }
+            if self.swap_disk.is_some() {
+                return Err(anyhow::anyhow!(
+                    "--swap-disk is only valid for a new launch, not subcommand `{command:?}`"
+                ));
+            }
             Ok(match command {
                 CliCommand::Disk { command } => {
                     command.validate()?;
@@ -1184,6 +1198,7 @@ impl Cli {
             },
             workspace_size: self.workspace_size,
             workspace_format: self.workspace_format,
+            swap_disk: self.swap_disk,
             workspace_serve: false,
             no_block_root: self.no_block_root,
 
@@ -1257,6 +1272,8 @@ pub(crate) struct RuntimeOptions {
     pub(crate) workspace_relay: Option<bool>,
     pub(crate) workspace_size: Option<String>,
     pub(crate) workspace_format: bool,
+    /// `--swap-disk SIZE`: opt-in ephemeral guest swap overflow disk.
+    pub(crate) swap_disk: Option<String>,
     /// `--no-block-root`: keep the guest's `/` on the host-composed share. The
     /// block root is the default, so this is the only spelling of the decision.
     pub(crate) no_block_root: bool,
@@ -1410,6 +1427,12 @@ fn virtiofs_zero_message_open(options: &[FsOption]) -> Option<bool> {
 
 fn parse_permissions_arg(value: &str) -> Result<GuestPermissions, String> {
     value.parse()
+}
+
+fn parse_swap_disk_size_arg(value: &str) -> Result<String, String> {
+    crate::runtime::swap_disk::parse_cli_size(value)
+        .map(|_| value.trim().to_owned())
+        .map_err(|err| format!("{err:#}"))
 }
 
 /// `--scx on|off`, with the spellings `parse_env_flag` already accepts elsewhere
@@ -1811,6 +1834,60 @@ mod tests {
         let options = cli.try_into_runtime_options().expect("valid options");
         assert_eq!(options.gpu_mode, crate::runtime::vm::gpu::GpuMode::Drm);
         assert_eq!(options.gpu_shm_bytes, Some(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn swap_disk_cli_checks_size_and_is_launch_only() {
+        let default = Cli::try_parse_from(["cang"]).expect("bare launch parses");
+        assert_eq!(
+            default
+                .try_into_runtime_options()
+                .expect("valid options")
+                .swap_disk,
+            None,
+            "--swap-disk is opt-in and has no default"
+        );
+
+        let sized = Cli::try_parse_from(["cang", "--swap-disk", "16G"]).expect("16G should parse");
+        assert_eq!(
+            sized
+                .try_into_runtime_options()
+                .expect("valid options")
+                .swap_disk
+                .as_deref(),
+            Some("16G")
+        );
+        let one_gib = Cli::try_parse_from(["cang", "--swap-disk", "1G"]).expect("1G should parse");
+        assert_eq!(
+            one_gib
+                .try_into_runtime_options()
+                .expect("valid options")
+                .swap_disk
+                .as_deref(),
+            Some("1G")
+        );
+
+        for bad in [
+            "",
+            "0",
+            "4096",
+            "4097",
+            "1.5G",
+            "16GB",
+            "18446744073709551616",
+        ] {
+            assert!(
+                Cli::try_parse_from(["cang", "--swap-disk", bad]).is_err(),
+                "swap disk size {bad:?} must be refused at the CLI boundary"
+            );
+        }
+
+        let on_subcommand = Cli::try_parse_from(["cang", "--swap-disk", "16G", "attach", "task-a"])
+            .expect("global parse succeeds");
+        let err = on_subcommand
+            .try_into_action()
+            .expect_err("--swap-disk is only valid for a launch");
+        assert!(format!("{err:#}").contains("--swap-disk"));
     }
 
     #[test]

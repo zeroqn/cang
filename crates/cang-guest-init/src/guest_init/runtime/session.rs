@@ -25,6 +25,7 @@ use cang_console_pty::port::{PortFlush, PortRead, PortTransport};
 use crate::guest_init::components::env::GuestPermissions;
 use crate::guest_init::components::fdwatch;
 use crate::guest_init::components::home::identity::DevIdentity;
+use crate::guest_init::components::workload_cgroup::WorkloadCgroup;
 use crate::guest_init::process;
 
 const IO_BUF_SIZE: usize = 16 * 1024;
@@ -81,6 +82,7 @@ pub(in crate::guest_init) fn run(
     permissions: GuestPermissions,
     drop_to_identity: bool,
     config: ManagedSessionConfig,
+    workload_cgroup: Option<WorkloadCgroup>,
 ) -> Result<()> {
     if config.protocol_version != PROTOCOL_VERSION {
         bail!(
@@ -94,6 +96,7 @@ pub(in crate::guest_init) fn run(
     // themselves the same way (see `runtime::protected_worker_label`).
     process::protect_from_oom("guest session supervisor");
     let modes = SessionModes {
+        attach_profile: config.attach_profile,
         pty_forwarding: PtyForwardingMode::from_process_env(),
         launcher_terminfo: LauncherTerminfo::from_process_env(),
         // Read before the flags are unset: the arm has to survive into the status
@@ -116,8 +119,8 @@ pub(in crate::guest_init) fn run(
         permissions,
         drop_to_identity,
         &port_name,
-        config.attach_profile,
         modes,
+        workload_cgroup,
     )
 }
 
@@ -126,6 +129,7 @@ pub(in crate::guest_init) fn run(
 /// data, and which thread parses the screen model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionModes {
+    attach_profile: bool,
     pty_forwarding: PtyForwardingMode,
     launcher_terminfo: LauncherTerminfo,
     screen_model: ScreenModelMode,
@@ -643,9 +647,10 @@ fn run_console_port_session(
     permissions: GuestPermissions,
     drop_to_identity: bool,
     port_name: &str,
-    attach_profile: bool,
     modes: SessionModes,
+    workload_cgroup: Option<WorkloadCgroup>,
 ) -> Result<()> {
+    let attach_profile = modes.attach_profile;
     // A pump thread that dies takes both directions with it: nothing forwards PTY
     // output and nothing reads host input, so a freeze looks the same whether the
     // pump panicked, parked or spun. The hook names the thread in the status file
@@ -699,7 +704,14 @@ fn run_console_port_session(
     let pty = Pty::open().context("failed to open the console-port session PTY")?;
     apply_launcher_terminfo(pty.master.as_raw_fd(), modes.launcher_terminfo)?;
     let effective_size = apply_initial_winsize(pty.master.as_raw_fd(), None)?;
-    let child = spawn_pty_child(&pty, command, identity, permissions, drop_to_identity)?;
+    let child = spawn_pty_child(
+        &pty,
+        command,
+        identity,
+        permissions,
+        drop_to_identity,
+        workload_cgroup.as_ref(),
+    )?;
     let mut terminal_state = TerminalState::with_screen_model(effective_size, modes.screen_model);
     queue_greeting(&mut port)?;
     match serve_attached_client_over_port(
@@ -2040,6 +2052,7 @@ fn spawn_pty_child(
     identity: &DevIdentity,
     permissions: GuestPermissions,
     drop_to_identity: bool,
+    workload_cgroup: Option<&WorkloadCgroup>,
 ) -> Result<libc::pid_t> {
     // Resolved before the `fork`: the child applies a decision, it does not read
     // the environment or call `sysconf`.
@@ -2064,6 +2077,7 @@ fn spawn_pty_child(
             identity,
             permissions,
             drop_to_identity,
+            workload_cgroup,
         );
         std::process::exit(code);
     }
@@ -2076,10 +2090,16 @@ fn child_main(
     identity: &DevIdentity,
     permissions: GuestPermissions,
     drop_to_identity: bool,
+    workload_cgroup: Option<&WorkloadCgroup>,
 ) -> i32 {
-    if let Err(err) =
-        child_main_result(slave_path, command, identity, permissions, drop_to_identity)
-    {
+    if let Err(err) = child_main_result(
+        slave_path,
+        command,
+        identity,
+        permissions,
+        drop_to_identity,
+        workload_cgroup,
+    ) {
         eprintln!("cang-guest-init managed session child: {err:#}");
         127
     } else {
@@ -2093,7 +2113,16 @@ fn child_main_result(
     identity: &DevIdentity,
     permissions: GuestPermissions,
     drop_to_identity: bool,
+    workload_cgroup: Option<&WorkloadCgroup>,
 ) -> Result<()> {
+    // A default interactive shell gets `None` here and stays in the root
+    // cgroup; only an explicit launch command after `--` joins the shared
+    // workload cgroup before credentials are dropped and `exec` runs.
+    if let Some(cgroup) = workload_cgroup {
+        cgroup
+            .join_current_process()
+            .context("failed to place the explicit launch command in the workload cgroup")?;
+    }
     if unsafe { libc::setsid() } < 0 {
         return Err(std::io::Error::last_os_error()).context("failed to create managed session");
     }

@@ -1041,6 +1041,41 @@ mod tests {
     }
 
     #[test]
+    fn swap_disk_attachment_is_a_read_write_disk_landlock_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        let swap_path = dir.path().join("swap.raw");
+        std::fs::write(&swap_path, b"swap").unwrap();
+        config
+            .disks
+            .push(crate::runtime::launch::config::DiskAttachment {
+                id: crate::runtime::swap_disk::SWAP_DISK_ID.to_owned(),
+                path: swap_path.clone(),
+                read_only: false,
+            });
+
+        let policy = EffectivePolicy::build_with_fd_report(
+            &config,
+            dir.path(),
+            false,
+            RetainedFdReport::default(),
+        )
+        .unwrap();
+        let rule = policy
+            .path_rules
+            .iter()
+            .find(|rule| {
+                rule.category
+                    == PathCategory::Disk {
+                        id: "cang-swap".to_owned(),
+                    }
+            })
+            .expect("the swap disk attachment contributes a Landlock disk rule");
+        assert_eq!(rule.path, swap_path);
+        assert_eq!(rule.access, PathAccess::ReadWrite);
+    }
+
+    #[test]
     fn parses_config_modes_with_relax_default_and_rejects_enforce() {
         assert_eq!(
             LandlockMode::parse_config_value(None).unwrap(),

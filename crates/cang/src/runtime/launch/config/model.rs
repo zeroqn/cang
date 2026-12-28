@@ -73,6 +73,9 @@ pub(super) const GUEST_EXEC_PROTOCOL_VERSION_ENV: &str = "CANG_EXEC_PROTOCOL_VER
 pub(super) const GUEST_PERMISSIONS_ENV: &str = "CANG_PERMISSIONS";
 pub(super) const GUEST_SESSION_MANAGED_ENV: &str = "CANG_SESSION_MANAGED";
 pub(super) const GUEST_ATTACH_PROTOCOL_VERSION_ENV: &str = "CANG_ATTACH_PROTOCOL_VERSION";
+pub(super) const GUEST_WORKLOAD_CGROUP_RAM_BYTES_ENV: &str = "CANG_WORKLOAD_CGROUP_RAM_BYTES";
+pub(super) const GUEST_WORKLOAD_CGROUP_LAUNCH_COMMAND_ENV: &str =
+    "CANG_WORKLOAD_CGROUP_LAUNCH_COMMAND";
 pub(super) const IMAGE_PATH_ENV: &str = "PATH";
 pub(super) const KRUN_CONFIG_ENV: &str = "KRUN_CONFIG";
 pub(crate) const CANG_KRUN_CONFIG_PATH: &str = "/.cang_config.json";

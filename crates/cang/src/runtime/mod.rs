@@ -24,6 +24,7 @@ pub(crate) mod publish;
 pub(crate) mod registry;
 pub(crate) mod seccomp;
 pub(crate) mod session;
+pub(crate) mod swap_disk;
 pub(crate) mod vm;
 
 #[derive(Debug, Clone, Copy)]

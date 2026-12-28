@@ -720,6 +720,35 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     // below.
                     let mut launch_mounts = plan.bind_mounts.clone();
                     let mut launch_disks = disks.attachments();
+                    // `--swap-disk`: one private, preallocated ephemeral file in this
+                    // launch's task state directory, owned by the worker id. Dropped
+                    // (unlinked) when this block ends; the helper removes it after the
+                    // VM worker exits too, so detached launches leave nothing behind.
+                    let swap_disk_guard = profiler
+                        .measure_result("swap_disk_preparation", || {
+                            plan.swap_disk_size_bytes.map_or(Ok(None), |size_bytes| {
+                                crate::runtime::swap_disk::prepare(
+                                    lease.handle().task_dir(),
+                                    size_bytes,
+                                )
+                                .map(Some)
+                            })
+                        })
+                        .context("failed to prepare the cang swap disk")?;
+                    match &swap_disk_guard {
+                        Some(swap) => {
+                            profiler.record_metadata("swap_disk_status", "enabled");
+                            profiler.record_metadata(
+                                "swap_disk_path",
+                                swap.disk().path.display().to_string(),
+                            );
+                            profiler.record_metadata(
+                                "swap_disk_size_bytes",
+                                swap.disk().size_bytes.to_string(),
+                            );
+                        }
+                        None => profiler.record_metadata("swap_disk_status", "disabled"),
+                    }
                     // PROTOTYPE ARM ONLY: one extra block disk named by the environment, so
                     // an experiment can compare the same bytes over virtio-blk and virtio-fs
                     // inside one guest. Not a CLI surface; nothing else may depend on it.
@@ -753,6 +782,14 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                         if let Some(mount) = block.share_upper_mount() {
                             launch_mounts.push(mount);
                         }
+                    }
+                    // The swap disk is appended last so existing disk indices (and the
+                    // root disk's derived device name) do not move. The guest still
+                    // finds the swap device only by the virtio-blk serial `cang-swap`
+                    // from the attachment id; the attachment also enables the guest's
+                    // shared workload cgroup through the launch config's guest env.
+                    if let Some(swap) = &swap_disk_guard {
+                        launch_disks.push(swap.attachment());
                     }
                     // `/nix` gets exactly one mount. When the guest composes the
                     // overlay from the block pair, the host grafts nothing there:
@@ -1274,6 +1311,11 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
             args.into_iter().skip(1).collect(),
         );
     }
+    // The swap disk's allocator: the same namespace seam, so the preallocated
+    // file is owned by the id the VM worker opens it as.
+    if args.first().and_then(|arg| arg.to_str()) == Some(crate::runtime::swap_disk::INTERNAL_ARG) {
+        return crate::runtime::swap_disk::run_internal(args.into_iter().skip(1).collect());
+    }
     rootfs::image_source::run_internal(args)
 }
 
@@ -1354,6 +1396,7 @@ mod tests {
             workspace_relay: None,
             workspace_size: None,
             workspace_format: false,
+            swap_disk: None,
             workspace_serve: false,
             no_block_root: false,
             mem_gib: None,

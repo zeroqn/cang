@@ -33,6 +33,18 @@
 //!
 //! [`ensure`] stays idempotent - a second boot of the same guest, or a second
 //! `enter`, reads the active device back instead of resizing it.
+//!
+//! # Optional host overflow disk
+//!
+//! When the host attaches a writable raw disk whose virtio-blk serial is exactly
+//! `cang-swap`, the worker discovers it only through `/sys/block/vd*/serial`,
+//! validates that the matched `/dev/vdX` node is that block device, writable,
+//! non-empty and unmounted, then signs and activates it at priority 10. Only a
+//! disk that actually activated reduces zram's logical capacity from 100% of
+//! guest RAM to zram's 25% physical budget, leaving room for disk overflow
+//! without letting zram's compressed pages crowd host and guest RAM. Without such
+//! a disk, discovery finds nothing and the default geometry and status file stay
+//! unchanged.
 
 use anyhow::{Context, Result, anyhow};
 use std::fmt::Write as _;
@@ -77,6 +89,20 @@ const DEVICE_SIZE_PATH: &str = "/sys/block/zram0/disksize";
 const MEM_LIMIT_PATH: &str = "/sys/block/zram0/mem_limit";
 const SWAPS_PATH: &str = "/proc/swaps";
 const MEMINFO_PATH: &str = "/proc/meminfo";
+/// Swap priority for the host-attached overflow disk.
+///
+/// The zram device stays at priority 100: compressed RAM is faster than a disk
+/// round trip, but only when the host supplied an overflow disk does zram's
+/// logical capacity shrink to its physical budget.
+const SWAP_DISK_PRIORITY: &str = "10";
+/// The exact virtio-blk serial the host attaches the overflow disk with.
+///
+/// Discovery is deliberately only `/sys/block/vd*/serial == cang-swap`: no
+/// environment variable, label or device letter is trusted, because another
+/// attached disk must never be signed or activated by mistake.
+const SWAP_DISK_SERIAL: &str = "cang-swap";
+const SYS_BLOCK_DIR: &str = "/sys/block";
+const PROC_MOUNTS_PATH: &str = "/proc/mounts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GuestSwapState {
@@ -103,6 +129,33 @@ struct GuestSwapReport {
     state: GuestSwapState,
     size_bytes: Option<u64>,
     mem_limit_bytes: Option<u64>,
+    error: Option<String>,
+    swap_disk: Option<SwapDiskReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapDiskState {
+    Ready,
+    Failed,
+}
+
+impl SwapDiskState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The outcome for the host-attached overflow disk, when one matched the exact
+/// serial. `None` on [`GuestSwapReport`] means no such disk is attached, which
+/// must leave every default byte of the status file and zram geometry unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SwapDiskReport {
+    state: SwapDiskState,
+    device: Option<String>,
+    size_bytes: Option<u64>,
     error: Option<String>,
 }
 
@@ -238,6 +291,13 @@ fn ensure_gated(backend: &impl SwapBackend, before_activation: impl FnOnce()) {
             GuestSwapReport::failed(&err)
         }
     };
+    if let Some(error) = report
+        .swap_disk
+        .as_ref()
+        .and_then(|disk| disk.error.as_deref())
+    {
+        eprintln!("cang-guest-init: guest swap disk not active: {error}");
+    }
     backend.record_status(&report.render());
 }
 
@@ -262,8 +322,24 @@ fn activate_with(backend: &impl SwapBackend) -> Result<GuestSwapReport> {
         .read(Path::new(MEMINFO_PATH))
         .context("failed to read guest memory size before sizing swap")?;
     let mem_total_bytes = parse_mem_total(&meminfo)?;
-    let size_bytes = plan_swap_capacity(mem_total_bytes);
+
+    // A host-attached overflow disk is activated before zram is sized: only a
+    // disk that actually validated and activated justifies shrinking zram's
+    // logical capacity, and a disk failure must not take the default guest swap
+    // away with it.
+    let swap_disk = match activate_swap_disk(backend, &swaps) {
+        Ok(report) => report,
+        Err(err) => Some(SwapDiskReport::failed(None, format!("{err:#}"))),
+    };
+    let has_swap_disk = swap_disk
+        .as_ref()
+        .is_some_and(|disk| disk.state == SwapDiskState::Ready);
     let mem_limit_bytes = plan_mem_limit(mem_total_bytes);
+    let size_bytes = if has_swap_disk {
+        plan_swap_capacity_with_disk(mem_total_bytes)
+    } else {
+        plan_swap_capacity(mem_total_bytes)
+    };
 
     backend
         .write(Path::new(DEVICE_SIZE_PATH), &format!("{size_bytes}\n"))
@@ -279,10 +355,158 @@ fn activate_with(backend: &impl SwapBackend) -> Result<GuestSwapReport> {
     backend
         .run("swapon", &["-p", SWAP_PRIORITY, DEVICE])
         .with_context(|| format!("failed to activate {DEVICE} as swap"))?;
-    Ok(GuestSwapReport::ready(
-        Some(size_bytes),
-        Some(mem_limit_bytes),
-    ))
+    Ok(GuestSwapReport::ready(Some(size_bytes), Some(mem_limit_bytes)).with_swap_disk(swap_disk))
+}
+
+/// The outcome of looking for the exact serial among `/sys/block/vd*`.
+#[derive(Debug, PartialEq, Eq)]
+enum SwapDiskLookup {
+    Absent,
+    Unique(String),
+    Ambiguous(Vec<String>),
+}
+
+fn find_swap_disk(backend: &impl SwapBackend) -> Result<SwapDiskLookup> {
+    let mut matches = Vec::new();
+    for name in backend.vd_block_names()? {
+        if !is_vd_block_name(&name) {
+            continue;
+        }
+        let serial_path = format!("{SYS_BLOCK_DIR}/{name}/serial");
+        // A block device without a readable serial cannot be the exact match;
+        // ignore it rather than letting one unrelated disk fail guest swap.
+        if let Ok(serial) = backend.read(Path::new(&serial_path))
+            && serial.trim() == SWAP_DISK_SERIAL
+        {
+            matches.push(name);
+        }
+    }
+    match matches.len() {
+        0 => Ok(SwapDiskLookup::Absent),
+        1 => Ok(SwapDiskLookup::Unique(matches.remove(0))),
+        _ => Ok(SwapDiskLookup::Ambiguous(matches)),
+    }
+}
+
+fn activate_swap_disk(backend: &impl SwapBackend, swaps: &str) -> Result<Option<SwapDiskReport>> {
+    let name = match find_swap_disk(backend)? {
+        SwapDiskLookup::Absent => return Ok(None),
+        SwapDiskLookup::Unique(name) => name,
+        SwapDiskLookup::Ambiguous(names) => {
+            let error = format!(
+                "multiple vd devices carry the {SWAP_DISK_SERIAL} serial ({names:?}); refusing to touch any disk"
+            );
+            return Ok(Some(SwapDiskReport::failed(None, error)));
+        }
+    };
+    let device = format!("/dev/{name}");
+    match activate_named_swap_disk(backend, &name, &device, swaps) {
+        Ok(size_bytes) => Ok(Some(SwapDiskReport::ready(Some(device), Some(size_bytes)))),
+        Err(err) => Ok(Some(SwapDiskReport::failed(
+            Some(device),
+            format!("{err:#}"),
+        ))),
+    }
+}
+
+fn activate_named_swap_disk(
+    backend: &impl SwapBackend,
+    name: &str,
+    device: &str,
+    swaps: &str,
+) -> Result<u64> {
+    let size_bytes = validate_swap_disk(backend, name, device)?;
+    if !swap_active(swaps, device) {
+        backend
+            .run("mkswap", &[device])
+            .with_context(|| format!("failed to write a swap signature to {device}"))?;
+        backend
+            .run("swapon", &["-p", SWAP_DISK_PRIORITY, device])
+            .with_context(|| {
+                format!("failed to activate {device} as swap at priority {SWAP_DISK_PRIORITY}")
+            })?;
+    }
+    Ok(size_bytes)
+}
+
+/// Validate everything a destructive `mkswap` depends on before it runs: the
+/// name is a plain virtio-blk device name, `/dev/<name>` is the block device
+/// the matching sysfs entry describes, the disk is writable and non-empty, and
+/// nothing has it mounted.
+fn validate_swap_disk(backend: &impl SwapBackend, name: &str, device: &str) -> Result<u64> {
+    if !is_vd_block_name(name) {
+        return Err(anyhow!("{name:?} is not a virtio block device name"));
+    }
+
+    let sysfs_dev = format!("{SYS_BLOCK_DIR}/{name}/dev");
+    let expected = parse_sysfs_dev(&backend.read(Path::new(&sysfs_dev))?)
+        .with_context(|| format!("failed to parse {sysfs_dev}"))?;
+    let actual = backend
+        .block_device_rdev(Path::new(device))
+        .ok_or_else(|| {
+            anyhow!("{device} is not an existing block device for serial {SWAP_DISK_SERIAL}")
+        })?;
+    if actual != expected {
+        return Err(anyhow!(
+            "{device} is block device {}:{}, but {sysfs_dev} reports {}:{}",
+            actual.0,
+            actual.1,
+            expected.0,
+            expected.1
+        ));
+    }
+
+    let ro_path = format!("{SYS_BLOCK_DIR}/{name}/ro");
+    let ro = backend.read(Path::new(&ro_path))?;
+    if ro.trim() != "0" {
+        return Err(anyhow!(
+            "{device} is read-only ({ro_path} is {:?})",
+            ro.trim()
+        ));
+    }
+
+    let size_path = format!("{SYS_BLOCK_DIR}/{name}/size");
+    let size_sectors = backend
+        .read(Path::new(&size_path))?
+        .trim()
+        .parse::<u64>()
+        .with_context(|| format!("failed to parse sector count from {size_path}"))?;
+    let size_bytes = size_sectors
+        .checked_mul(512)
+        .ok_or_else(|| anyhow!("{size_path} sector count overflows bytes"))?;
+    if size_bytes == 0 {
+        return Err(anyhow!("{device} has zero capacity"));
+    }
+
+    let mounts = backend.read(Path::new(PROC_MOUNTS_PATH))?;
+    if device_is_mounted(&mounts, device) {
+        return Err(anyhow!(
+            "{device} or one of its partitions is mounted; refusing to run mkswap"
+        ));
+    }
+
+    Ok(size_bytes)
+}
+
+fn is_vd_block_name(name: &str) -> bool {
+    name.len() >= 3 && name.starts_with("vd") && name[2..].chars().all(|ch| ch.is_ascii_lowercase())
+}
+
+fn parse_sysfs_dev(value: &str) -> Option<(u64, u64)> {
+    let (major, minor) = value.trim().split_once(':')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn device_is_mounted(mounts: &str, device: &str) -> bool {
+    mounts.lines().any(|line| {
+        let Some(source) = line.split_whitespace().next() else {
+            return false;
+        };
+        source == device
+            || source
+                .strip_prefix(device)
+                .is_some_and(|rest| rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+    })
 }
 
 /// A byte count the kernel reports in one of the device's sysfs attributes.
@@ -305,6 +529,13 @@ fn plan_swap_capacity(mem_total_bytes: u64) -> u64 {
 
 /// Compressed-memory budget for the device, which always stays below the
 /// capacity returned by [`plan_swap_capacity`].
+/// Logical capacity when a host overflow disk is active: zram is a fast,
+/// compressed tier whose logical size no longer needs to pretend to be the
+/// whole guest RAM, only what its physical budget can hold.
+fn plan_swap_capacity_with_disk(mem_total_bytes: u64) -> u64 {
+    plan_mem_limit(mem_total_bytes)
+}
+
 fn plan_mem_limit(mem_total_bytes: u64) -> u64 {
     percent_of(mem_total_bytes, SWAP_MEM_LIMIT_PERCENT)
 }
@@ -339,7 +570,13 @@ impl GuestSwapReport {
             size_bytes,
             mem_limit_bytes,
             error: None,
+            swap_disk: None,
         }
+    }
+
+    fn with_swap_disk(mut self, swap_disk: Option<SwapDiskReport>) -> Self {
+        self.swap_disk = swap_disk;
+        self
     }
 
     fn unavailable() -> Self {
@@ -348,6 +585,7 @@ impl GuestSwapReport {
             size_bytes: None,
             mem_limit_bytes: None,
             error: None,
+            swap_disk: None,
         }
     }
 
@@ -357,6 +595,7 @@ impl GuestSwapReport {
             size_bytes: None,
             mem_limit_bytes: None,
             error: Some(format!("{error:#}")),
+            swap_disk: None,
         }
     }
 
@@ -371,10 +610,47 @@ impl GuestSwapReport {
             let _ = writeln!(out, "mem_limit_bytes={mem_limit_bytes}");
         }
         let _ = writeln!(out, "priority={SWAP_PRIORITY}");
+        if let Some(swap_disk) = &self.swap_disk {
+            swap_disk.render_into(&mut out);
+        }
         if let Some(error) = &self.error {
             let _ = writeln!(out, "error={error}");
         }
         out
+    }
+}
+
+impl SwapDiskReport {
+    fn ready(device: Option<String>, size_bytes: Option<u64>) -> Self {
+        Self {
+            state: SwapDiskState::Ready,
+            device,
+            size_bytes,
+            error: None,
+        }
+    }
+
+    fn failed(device: Option<String>, error: String) -> Self {
+        Self {
+            state: SwapDiskState::Failed,
+            device,
+            size_bytes: None,
+            error: Some(error),
+        }
+    }
+
+    fn render_into(&self, out: &mut String) {
+        if let Some(device) = &self.device {
+            let _ = writeln!(out, "swap_disk={device}");
+        }
+        let _ = writeln!(out, "swap_disk_state={}", self.state.as_str());
+        if let Some(size_bytes) = self.size_bytes {
+            let _ = writeln!(out, "swap_disk_size_bytes={size_bytes}");
+        }
+        let _ = writeln!(out, "swap_disk_priority={SWAP_DISK_PRIORITY}");
+        if let Some(error) = &self.error {
+            let _ = writeln!(out, "swap_disk_error={error}");
+        }
     }
 }
 
@@ -384,6 +660,8 @@ trait SwapBackend {
     fn write(&self, path: &Path, value: &str) -> Result<()>;
     fn run(&self, program: &str, args: &[&str]) -> Result<()>;
     fn record_status(&self, contents: &str);
+    fn vd_block_names(&self) -> Result<Vec<String>>;
+    fn block_device_rdev(&self, path: &Path) -> Option<(u64, u64)>;
 }
 
 struct SystemSwapBackend;
@@ -408,6 +686,50 @@ impl SwapBackend for SystemSwapBackend {
     /// Reporting must never fail a session, so a failed status write is dropped.
     fn record_status(&self, contents: &str) {
         let _ = guest_fs::write_file(Path::new(SWAP_STATUS_PATH), contents, 0o644);
+    }
+
+    fn vd_block_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(SYS_BLOCK_DIR)
+            .with_context(|| format!("failed to read {SYS_BLOCK_DIR}"))?
+        {
+            let entry =
+                entry.with_context(|| format!("failed to read an entry in {SYS_BLOCK_DIR}"))?;
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("failed to stat {}", entry.path().display()))?;
+            // `/sys/block/vdX` is a symlink to the device directory; `file_type`
+            // on the directory entry is a symlink, so check the target.
+            let is_dir = if file_type.is_symlink() {
+                fs::metadata(entry.path())
+                    .map(|metadata| metadata.is_dir())
+                    .unwrap_or(false)
+            } else {
+                file_type.is_dir()
+            };
+            if !is_dir {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_vd_block_name(&name) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn block_device_rdev(&self, path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let metadata = fs::metadata(path).ok()?;
+        if !metadata.file_type().is_block_device() {
+            return None;
+        }
+        let rdev = metadata.rdev();
+        Some((libc::major(rdev) as u64, libc::minor(rdev) as u64))
     }
 }
 
