@@ -85,6 +85,12 @@ entry for an image and moves a tag to its current registry digest:
   tag (normal after a tag move); a selector matching different image
   references still fails as ambiguous before staging.
 
+Progress is written to stderr while sync runs: `sync:` lines for the current
+stage (pull, unpack into staging rootfs, cache snapshot, or cache update) and
+`pull:` lines for manifest resolution, layer downloads at 25% steps, cached or
+completed layers, and mirror fallback. The final `synced` TSV line stays on
+stdout so scripts can read stdout alone.
+
 `cang images remove <image-selector>` removes a matching btrfs cache entry and
 its matching shared-store image record. It accepts exact digests (`sha256:...`),
 digest keys (`sha256-...`), and unique repository/tag or digest prefixes.

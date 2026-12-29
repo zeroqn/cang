@@ -227,6 +227,7 @@ impl TaskRootfsManager {
             source,
             btrfs,
             profile,
+            None,
         )
         .map_err(|err| {
             cleanup_after_materialization_failure(&task_dir, btrfs, preserve_debug, err)

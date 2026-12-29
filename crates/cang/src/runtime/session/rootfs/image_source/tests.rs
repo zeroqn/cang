@@ -232,6 +232,12 @@ fn materialize_populates_cache_then_hits_without_reextracting() {
     let mut profile = DisabledRootfsMaterializationRecorder;
     let btrfs = CopyBtrfs;
 
+    let stages = std::sync::Mutex::new(Vec::new());
+    let record_stage = |event: SyncProgress| {
+        if let SyncProgress::Stage(message) = event {
+            stages.lock().unwrap().push(message);
+        }
+    };
     let first_dest = temp.path().join("first/rootfs");
     let first = materialize_btrfs_source_rootfs_profiled(
         &ImageSelection::PreferLocalhostThenCanonical,
@@ -240,6 +246,7 @@ fn materialize_populates_cache_then_hits_without_reextracting() {
         &source,
         &btrfs,
         &mut profile,
+        Some(&record_stage),
     )
     .unwrap();
     assert_eq!(
@@ -261,8 +268,17 @@ fn materialize_populates_cache_then_hits_without_reextracting() {
         &source,
         &btrfs,
         &mut profile,
+        Some(&record_stage),
     )
     .unwrap();
+    assert_eq!(
+        stages.lock().unwrap().as_slice(),
+        [
+            "extracting image layers into staging rootfs",
+            "updating btrfs image cache",
+            "snapshotting cached rootfs",
+        ]
+    );
     assert_eq!(second.cache_profile.status, ImageSourceCacheStatus::Hit);
     assert_eq!(source.extract_calls.get(), 1);
     assert!(second_dest.join("etc/marker").is_file());
@@ -315,6 +331,7 @@ fn materialized_staging_and_cache_directories_are_traversable_under_umask_077() 
             &source,
             &btrfs,
             &mut profile,
+            None,
         )?;
         let entry = BtrfsImageCacheEntry::new(&cache_root, "sha256:feedface")?;
         for dir in [&destination, &entry.entry_dir, &entry.rootfs_path] {

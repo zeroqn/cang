@@ -21,10 +21,12 @@ use crate::runtime::session::rootfs::task::{
     snapshot_mounted_rootfs,
 };
 use crate::{DEFAULT_FALLBACK_IMAGE, DEFAULT_IMAGE};
+use progress::{SyncProgress, SyncProgressFn, SyncProgressReporter};
 
 mod commands;
 mod container_registry;
 mod extract;
+mod progress;
 pub(crate) use commands::{ImageCacheCommand, run_image_cache_command};
 
 pub(crate) const BTRFS_IMAGE_CACHE_DIR: &str = "btrfs-snapshots";
@@ -139,6 +141,15 @@ pub(crate) trait ImageSourceClient {
     fn version(&self) -> Result<String>;
     fn resolve(&self, selection: &ImageSelection, image_cache_root: &Path)
     -> Result<ResolvedImage>;
+    fn resolve_with_progress(
+        &self,
+        selection: &ImageSelection,
+        image_cache_root: &Path,
+        progress: Option<&SyncProgressFn<'_>>,
+    ) -> Result<ResolvedImage> {
+        let _ = progress;
+        self.resolve(selection, image_cache_root)
+    }
     fn extract_layers(
         &self,
         image: &ResolvedImage,
@@ -160,7 +171,16 @@ impl ImageSourceClient for HostImageSource {
         selection: &ImageSelection,
         image_cache_root: &Path,
     ) -> Result<ResolvedImage> {
-        resolve_host_image(selection, image_cache_root)
+        resolve_host_image(selection, image_cache_root, None)
+    }
+
+    fn resolve_with_progress(
+        &self,
+        selection: &ImageSelection,
+        image_cache_root: &Path,
+        progress: Option<&SyncProgressFn<'_>>,
+    ) -> Result<ResolvedImage> {
+        resolve_host_image(selection, image_cache_root, progress)
     }
 
     fn extract_layers(
@@ -260,6 +280,8 @@ pub(crate) fn materialize_btrfs_source_rootfs(
     btrfs: &impl BtrfsRootfsCommands,
 ) -> Result<ImageSourceRootfs> {
     let mut profile = DisabledRootfsMaterializationRecorder;
+    let reporter = SyncProgressReporter::new();
+    let progress = |event: SyncProgress| reporter.report(event);
     materialize_btrfs_source_rootfs_profiled(
         selection,
         destination,
@@ -267,6 +289,7 @@ pub(crate) fn materialize_btrfs_source_rootfs(
         &HostImageSource,
         btrfs,
         &mut profile,
+        Some(&progress),
     )
 }
 
@@ -277,6 +300,7 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
     source: &impl ImageSourceClient,
     btrfs: &impl BtrfsRootfsCommands,
     profile: &mut impl RootfsMaterializationRecorder,
+    progress: Option<&SyncProgressFn<'_>>,
 ) -> Result<ImageSourceRootfs> {
     profile
         .measure_result("task_rootfs_materialization:image_source_version", || {
@@ -285,7 +309,7 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
         .context("failed to verify cang's image source")?;
 
     let resolved = profile.measure_result("task_rootfs_materialization:image_resolve", || {
-        source.resolve(selection, image_cache_root)
+        source.resolve_with_progress(selection, image_cache_root, progress)
     })?;
     let mut invalid_cached_entry = false;
 
@@ -298,6 +322,7 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
             })?;
         match cached_entry {
             Ok(Some(cached)) => {
+                emit_sync_stage(progress, "snapshotting cached rootfs");
                 profile
                     .measure_result("task_rootfs_materialization:cache_snapshot", || {
                         snapshot_mounted_rootfs(&entry.rootfs_path, destination, btrfs)
@@ -330,6 +355,7 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
         }
     }
 
+    emit_sync_stage(progress, "extracting image layers into staging rootfs");
     let materialized =
         profile.measure_result("task_rootfs_materialization:image_materializer", || {
             materialize_task_rootfs_from_source(
@@ -347,6 +373,7 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
         });
     };
 
+    emit_sync_stage(progress, "updating btrfs image cache");
     let (entry, rebuilt) =
         profile.measure_result("task_rootfs_materialization:cache_population", || {
             let entry = BtrfsImageCacheEntry::new(image_cache_root, digest)?;
@@ -365,6 +392,12 @@ pub(in crate::runtime::session) fn materialize_btrfs_source_rootfs_profiled(
         cache_profile: ImageSourceCacheProfile::populated(&entry, rebuilt),
         ..materialized
     })
+}
+
+fn emit_sync_stage(progress: Option<&SyncProgressFn<'_>>, message: &str) {
+    if let Some(report) = progress {
+        report(SyncProgress::Stage(message.to_owned()));
+    }
 }
 
 fn materialize_task_rootfs_from_source(
@@ -419,12 +452,13 @@ fn materialize_task_rootfs_from_source(
 fn resolve_host_image(
     selection: &ImageSelection,
     image_cache_root: &Path,
+    progress: Option<&SyncProgressFn<'_>>,
 ) -> Result<ResolvedImage> {
     let store = open_store(image_cache_root)?;
     let attempts = selection_attempts(selection);
     let mut last_error = None;
     for (index, attempt) in attempts.iter().enumerate() {
-        match resolve_attempt(attempt, image_cache_root, &store) {
+        match resolve_attempt(attempt, image_cache_root, &store, progress) {
             Ok(resolved) => return Ok(resolved),
             Err(err) => {
                 let is_last = index + 1 == attempts.len();
@@ -486,9 +520,10 @@ fn resolve_attempt(
     attempt: &ImageSourceAttempt,
     image_cache_root: &Path,
     store: &KiriStore,
+    progress: Option<&SyncProgressFn<'_>>,
 ) -> Result<ResolvedImage> {
     if attempt.pull_policy == ImagePullPolicy::Always {
-        let image = pull_reference(store, &attempt.reference)?;
+        let image = pull_reference(store, &attempt.reference, progress)?;
         return Ok(resolved_from_image(&attempt.reference, image));
     }
     if let Some(image) = store.find(&attempt.reference)? {
@@ -516,7 +551,7 @@ fn resolve_attempt(
             attempt.reference
         ),
         ImagePullPolicy::Missing | ImagePullPolicy::Always => {
-            let image = pull_reference(store, &attempt.reference)?;
+            let image = pull_reference(store, &attempt.reference, progress)?;
             Ok(resolved_from_image(&attempt.reference, image))
         }
     }
@@ -530,7 +565,17 @@ fn resolved_from_image(reference: &str, image: KiriImage) -> ResolvedImage {
     }
 }
 
-fn pull_reference(store: &KiriStore, reference: &str) -> Result<KiriImage> {
+fn pull_reference(
+    store: &KiriStore,
+    reference: &str,
+    progress: Option<&SyncProgressFn<'_>>,
+) -> Result<KiriImage> {
+    emit_sync_stage(progress, &format!("pulling {reference} from registry"));
+    let pull_progress = |event: kiri_image::Progress| {
+        if let Some(report) = progress {
+            report(SyncProgress::Pull(event));
+        }
+    };
     let parsed = Reference::parse(reference)
         .map_err(|err| anyhow!("invalid image reference '{reference}': {err}"))?;
     let settings = container_registry::load_settings();
@@ -559,7 +604,7 @@ fn pull_reference(store: &KiriStore, reference: &str) -> Result<KiriImage> {
             store,
             &target,
             &platform,
-            &|_progress| {},
+            &pull_progress,
             &kiri_image::Cancel::new(),
         ) {
             Ok(mut image) => {
@@ -580,7 +625,7 @@ fn pull_reference(store: &KiriStore, reference: &str) -> Result<KiriImage> {
         .with_config(settings.config)
         .with_credentials(credentials);
     client
-        .pull(store, &parsed, &platform, &|_progress| {})
+        .pull(store, &parsed, &platform, &pull_progress)
         .map_err(|err| match mirror_error {
             Some(mirror_err) => anyhow!(
                 "failed to pull image '{reference}': {err} (configured mirrors also failed: {mirror_err})"

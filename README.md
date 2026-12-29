@@ -432,6 +432,8 @@ even when cached; digest selectors stay pinned to their digest):
 ./result/bin/cang images sync ghcr.io/zeroqn/cang:latest
 ```
 
+Sync progress is printed on stderr; stdout carries only the final `synced` TSV line.
+
 Override the image explicitly:
 
 ```bash
