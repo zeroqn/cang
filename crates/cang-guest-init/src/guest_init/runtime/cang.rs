@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(
             parsed.workload_cgroup,
             Some(WorkloadCgroupConfig {
-                memory_high_bytes: 1280 * 1024 * 1024,
+                memory_high_bytes: 1152 * 1024 * 1024,
                 launch_command: true,
             })
         );

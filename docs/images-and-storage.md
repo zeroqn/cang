@@ -485,13 +485,14 @@ its contents securely. Use encrypted storage for sensitive workloads.
 Use a matching `cang-guest-init`. Older images can leave the disk unused.
 After startup, check `/run/cang/swap.status` for `swap_disk_state=ready`
 and `/proc/swaps` for both devices. When the disk activates, the guest sets
+its virtio-blk queue `max_sectors_kb` to 64 and `nr_requests` to 16, and sets
 zram capacity to one quarter of RAM. Linux prefers zram (priority 100)
 over the disk (priority 10). If disk activation fails, the guest keeps the
 default zram capacity. The host does not wait for activation.
 
 With `--swap-disk`, `cang --mem 2 --swap-disk 1G -- make` and subsequent
 `cang exec` commands share a workload cgroup. In this example, `memory.high`
-is 1,280 MiB (five eighths of configured guest RAM). This threshold applies
+is 1,152 MiB (nine sixteenths, 56.25%, of configured guest RAM). This threshold applies
 to the group as a whole. Linux can throttle its processes and reclaim pages
 above the threshold. It is not a hard cap or a reservation. The default
 interactive shell, its children and guest services stay outside the group.

@@ -95,6 +95,11 @@ const MEMINFO_PATH: &str = "/proc/meminfo";
 /// round trip, but only when the host supplied an overflow disk does zram's
 /// logical capacity shrink to its physical budget.
 const SWAP_DISK_PRIORITY: &str = "10";
+/// Queue limits for the dedicated swap disk: 64 KiB max requests and depth 16
+/// reduced worst-case terminal stalls in pressure trials compared with the
+/// 4 MiB / depth-128 virtio-blk defaults.
+const SWAP_DISK_MAX_SECTORS_KB: &str = "64";
+const SWAP_DISK_NR_REQUESTS: &str = "16";
 /// The exact virtio-blk serial the host attaches the overflow disk with.
 ///
 /// Discovery is deliberately only `/sys/block/vd*/serial == cang-swap`: no
@@ -416,6 +421,18 @@ fn activate_named_swap_disk(
     swaps: &str,
 ) -> Result<u64> {
     let size_bytes = validate_swap_disk(backend, name, device)?;
+    let max_sectors_kb_path = format!("{SYS_BLOCK_DIR}/{name}/queue/max_sectors_kb");
+    backend
+        .write(Path::new(&max_sectors_kb_path), SWAP_DISK_MAX_SECTORS_KB)
+        .with_context(|| {
+            format!("failed to write {SWAP_DISK_MAX_SECTORS_KB} to {max_sectors_kb_path}")
+        })?;
+    let nr_requests_path = format!("{SYS_BLOCK_DIR}/{name}/queue/nr_requests");
+    backend
+        .write(Path::new(&nr_requests_path), SWAP_DISK_NR_REQUESTS)
+        .with_context(|| {
+            format!("failed to write {SWAP_DISK_NR_REQUESTS} to {nr_requests_path}")
+        })?;
     if !swap_active(swaps, device) {
         backend
             .run("mkswap", &[device])

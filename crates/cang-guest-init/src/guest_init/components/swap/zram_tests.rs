@@ -371,6 +371,48 @@ fn multiple_disks_with_the_swap_serial_are_refused_without_touching_any() {
 }
 
 #[test]
+fn swap_disk_queue_limits_are_written_before_mkswap_and_swapon() {
+    let backend = FakeSwapBackend::with_swap_disk();
+    let report = activate_with(&backend).expect("swap activation");
+
+    assert!(report.swap_disk.as_ref().expect("disk report").state == SwapDiskState::Ready);
+    let ops = backend.operations();
+    let max_pos = ops
+        .iter()
+        .position(|op| op == "write:/sys/block/vdb/queue/max_sectors_kb=64")
+        .expect("max_sectors_kb write recorded");
+    let depth_pos = ops
+        .iter()
+        .position(|op| op == "write:/sys/block/vdb/queue/nr_requests=16")
+        .expect("nr_requests write recorded");
+    let mkswap_pos = ops
+        .iter()
+        .position(|op| op == "run:mkswap /dev/vdb")
+        .expect("mkswap runs");
+    assert!(max_pos < mkswap_pos && depth_pos < mkswap_pos);
+    assert!(!ops.iter().any(|op| op.contains("/sys/block/vda/queue/")));
+}
+
+#[test]
+fn swap_disk_queue_tuning_failure_leaves_disk_unused() {
+    let backend = FakeSwapBackend::with_swap_disk();
+    *backend.failing.borrow_mut() = Some("/sys/block/vdb/queue/nr_requests".to_owned());
+
+    let report = activate_with(&backend).expect("zram still activates");
+
+    assert_eq!(report.state, GuestSwapState::Ready);
+    assert_eq!(report.size_bytes, Some(EIGHT_GIB));
+    let disk = report.swap_disk.as_ref().expect("disk report");
+    assert_eq!(disk.state, SwapDiskState::Failed);
+    let ops = backend.operations();
+    assert!(!ops.iter().any(|op| op == "run:mkswap /dev/vdb"));
+    assert!(
+        !ops.iter()
+            .any(|op| op.starts_with("run:swapon -p 10 /dev/vdb"))
+    );
+}
+
+#[test]
 fn a_mismatched_device_node_is_not_signed() {
     let backend = FakeSwapBackend::with_swap_disk();
     backend.set_rdev("vdb", (8, 32));
@@ -689,14 +731,19 @@ impl SwapBackend for FakeSwapBackend {
 
     fn write(&self, path: &Path, value: &str) -> Result<()> {
         self.record(format!("write:{}={}", path.display(), value.trim()));
-        if self.failing.borrow().as_deref() == Some("write") {
-            return Err(anyhow!("failed to write {}", path.display()));
+        let path_str = path.to_str().unwrap_or_default();
+        if self.failing.borrow().as_deref() == Some("write")
+            || self.failing.borrow().as_deref() == Some(path_str)
+        {
+            return Err(anyhow!("failed to write {path_str}"));
         }
         match path.to_str() {
             Some(DEVICE_SIZE_PATH) => {
                 *self.device_size.borrow_mut() = Some(value.trim().to_owned())
             }
             Some(MEM_LIMIT_PATH) => *self.mem_limit.borrow_mut() = Some(value.trim().to_owned()),
+            Some(p)
+                if p.ends_with("/queue/max_sectors_kb") || p.ends_with("/queue/nr_requests") => {}
             other => return Err(anyhow!("unexpected write to {other:?}")),
         }
         Ok(())

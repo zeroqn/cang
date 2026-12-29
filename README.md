@@ -564,7 +564,7 @@ live in the topic docs:
 
 For optional guest swap on disk, run `cang --mem 8 --swap-disk 2G` with a
 matching guest image. With this flag, explicit launch commands and `cang exec`
-share a guest cgroup. Linux starts reclaim at 62.5% of configured guest RAM.
+share a guest cgroup. Linux starts reclaim at 56.25% of configured guest RAM.
 The default interactive shell and jobs you type there stay outside this group.
 Use `cang exec TASK -- COMMAND` for heavy jobs. Leave RAM for the host. Disk swap can stall a busy guest
 and does not prevent freezes. Check `/proc/swaps` inside the guest.

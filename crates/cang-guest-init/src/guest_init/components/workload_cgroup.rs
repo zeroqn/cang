@@ -2,8 +2,8 @@
 //!
 //! A `--swap-disk` launch puts its explicit trailing command and every
 //! `cang exec` job in one cgroup v2 subtree at
-//! `/sys/fs/cgroup/cang-workload` with `memory.high` set to five eighths of
-//! the launch's configured guest RAM. The threshold makes Linux throttle and
+//! `/sys/fs/cgroup/cang-workload` with `memory.high` set to nine sixteenths (56.25%)
+//! of the launch's configured guest RAM. The threshold makes Linux throttle and
 //! reclaim the workload as a group before it pushes the guest into swap; it is
 //! not a hard cap. The default interactive shell and guest services stay in
 //! the root cgroup.
@@ -30,8 +30,8 @@ const WORKLOAD_CGROUP_NAME: &str = "cang-workload";
 const CGROUP_CONTROL_FILE: &str = "cgroup.subtree_control";
 const CGROUP_PROCS_FILE: &str = "cgroup.procs";
 const MEMORY_HIGH_FILE: &str = "memory.high";
-const WORKLOAD_MEMORY_HIGH_NUMERATOR: u64 = 5;
-const WORKLOAD_MEMORY_HIGH_DENOMINATOR: u64 = 8;
+const WORKLOAD_MEMORY_HIGH_NUMERATOR: u64 = 9;
+const WORKLOAD_MEMORY_HIGH_DENOMINATOR: u64 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::guest_init) struct WorkloadCgroupConfig {
@@ -76,7 +76,7 @@ impl WorkloadCgroupConfig {
     }
 }
 
-/// `memory.high` for configured guest RAM: exactly five eighths of the RAM
+/// `memory.high` for configured guest RAM: exactly nine sixteenths of the RAM
 /// bytes. Host configured RAM is whole MiB, but floor 5/8 for any byte value
 /// and reject a threshold that would round to zero.
 pub(in crate::guest_init) fn memory_high_bytes_for_ram(configured_ram_bytes: u64) -> Result<u64> {
@@ -197,18 +197,18 @@ mod tests {
     const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
 
     #[test]
-    fn memory_high_is_five_eighths_of_configured_ram() {
+    fn memory_high_is_nine_sixteenths_of_configured_ram() {
         assert_eq!(
             memory_high_bytes_for_ram(TWO_GIB).unwrap(),
-            1280 * 1024 * 1024
+            1152 * 1024 * 1024
         );
         assert_eq!(
             memory_high_bytes_for_ram(1024 * 1024 * 1024).unwrap(),
-            640 * 1024 * 1024
+            576 * 1024 * 1024
         );
         assert_eq!(
             memory_high_bytes_for_ram(13 * 1024 * 1024 * 1024).unwrap(),
-            8320 * 1024 * 1024
+            7488 * 1024 * 1024
         );
     }
 
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(
             interactive,
             WorkloadCgroupConfig {
-                memory_high_bytes: 1280 * 1024 * 1024,
+                memory_high_bytes: 1152 * 1024 * 1024,
                 launch_command: false,
             }
         );
