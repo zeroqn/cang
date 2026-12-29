@@ -549,7 +549,13 @@ pub(crate) struct ConfigDiagnostics {
 pub(crate) enum ImageSelection {
     PreferLocalhostThenCanonical,
     CanonicalWithRefresh,
-    Explicit { reference: String },
+    Explicit {
+        reference: String,
+    },
+    /// Refresh a tag from its registry before falling back to a cached copy.
+    ExplicitRefresh {
+        reference: String,
+    },
 }
 
 impl ImageSelection {
@@ -565,7 +571,7 @@ impl ImageSelection {
         match self {
             Self::PreferLocalhostThenCanonical => DEFAULT_IMAGE,
             Self::CanonicalWithRefresh => DEFAULT_FALLBACK_IMAGE,
-            Self::Explicit { reference } => reference,
+            Self::Explicit { reference } | Self::ExplicitRefresh { reference } => reference,
         }
     }
 }

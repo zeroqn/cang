@@ -183,8 +183,18 @@ fn selection_policy_attempts_match_contract() {
     let explicit = selection_attempts(&ImageSelection::Explicit {
         reference: "localhost/demo:1".to_owned(),
     });
+    assert_eq!(explicit.len(), 1);
     assert_eq!(explicit[0].reference, "localhost/demo:1");
     assert_eq!(explicit[0].pull_policy, ImagePullPolicy::Missing);
+
+    let explicit_refresh = selection_attempts(&ImageSelection::ExplicitRefresh {
+        reference: "ghcr.io/zeroqn/cang:latest".to_owned(),
+    });
+    assert_eq!(explicit_refresh.len(), 2);
+    assert_eq!(explicit_refresh[0].reference, "ghcr.io/zeroqn/cang:latest");
+    assert_eq!(explicit_refresh[0].pull_policy, ImagePullPolicy::Always);
+    assert_eq!(explicit_refresh[1].reference, "ghcr.io/zeroqn/cang:latest");
+    assert_eq!(explicit_refresh[1].pull_policy, ImagePullPolicy::Missing);
 }
 
 #[test]

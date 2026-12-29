@@ -425,6 +425,13 @@ Force GHCR latest:
 ./result/bin/cang --pull-latest
 ```
 
+Refresh a tagged image's btrfs cache from its registry (tags are pulled again
+even when cached; digest selectors stay pinned to their digest):
+
+```bash
+./result/bin/cang images sync ghcr.io/zeroqn/cang:latest
+```
+
 Override the image explicitly:
 
 ```bash

@@ -67,11 +67,23 @@ status `complete`, `incomplete`, or `invalid`. Shared-store images without a
 cached rootfs appear as `CACHE=uncached`; `PATH` is the relative cache entry path
 for cached rows and `<none>` for uncached rows.
 
-`cang images sync <reference-or-selector>` resolves a unique reference or
-selector against cached rows and shared-store images, then materializes the
-btrfs rootfs cache entry. Selectors match repository/tag prefixes and digest
-prefixes; ambiguous selectors fail before staging. If no local row matches, the
-argument is used as the image reference to resolve or pull.
+`cang images sync <reference-or-selector>` materializes a btrfs rootfs cache
+entry for an image and moves a tag to its current registry digest:
+
+- Tag references pull the current manifest from the registry first, even when
+  the tag is already cached locally, and update the shared-store tag record. If
+  the registry pull fails (for example offline, or for a tag imported only
+  locally from an archive), cang prints a warning and falls back to the local
+  shared-store or cached image. The old digest's cache entry is kept and can be
+  removed with `cang images remove <digest>`.
+- Digest selectors (`@sha256:...`, `sha256:...`, `sha256-...`, or a matching
+  digest prefix) stay pinned to that exact digest and reuse its cached copy
+  when complete, never a retagged image. If a unique cached row carries a
+  friendly name, syncing its digest keeps that name on the row.
+- Repository/tag prefixes are resolved against cached rows. A tag selector
+  matching several cached digests that all carry the same tag resolves to that
+  tag (normal after a tag move); a selector matching different image
+  references still fails as ambiguous before staging.
 
 `cang images remove <image-selector>` removes a matching btrfs cache entry and
 its matching shared-store image record. It accepts exact digests (`sha256:...`),

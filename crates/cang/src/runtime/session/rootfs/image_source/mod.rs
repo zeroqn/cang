@@ -431,6 +431,12 @@ fn resolve_host_image(
                 if is_last {
                     return Err(err);
                 }
+                if attempt.pull_policy == ImagePullPolicy::Always {
+                    eprintln!(
+                        "cang: warning: failed to pull image '{}' for refresh: {err:#}; falling back to a cached copy",
+                        attempt.reference
+                    );
+                }
                 tracing::debug!(
                     image = attempt.reference,
                     error = %format!("{err:#}"),
@@ -453,6 +459,16 @@ fn selection_attempts(selection: &ImageSelection) -> Vec<ImageSourceAttempt> {
             reference: reference.clone(),
             pull_policy: ImagePullPolicy::Missing,
         }],
+        ImageSelection::ExplicitRefresh { reference } => vec![
+            ImageSourceAttempt {
+                reference: reference.clone(),
+                pull_policy: ImagePullPolicy::Always,
+            },
+            ImageSourceAttempt {
+                reference: reference.clone(),
+                pull_policy: ImagePullPolicy::Missing,
+            },
+        ],
         ImageSelection::PreferLocalhostThenCanonical => vec![
             ImageSourceAttempt {
                 reference: DEFAULT_IMAGE.to_owned(),

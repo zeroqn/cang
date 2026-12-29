@@ -723,7 +723,7 @@ pub(crate) enum ImagesCommand {
 
     #[command(
         name = "sync",
-        about = "Sync one image reference or unique local selector into cang's btrfs rootfs cache"
+        about = "Sync an image into cang's btrfs rootfs cache (tags pull latest; digests stay pinned)"
     )]
     Sync {
         #[arg(value_name = "REFERENCE_OR_SELECTOR")]

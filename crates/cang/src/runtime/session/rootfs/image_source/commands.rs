@@ -16,9 +16,9 @@ use crate::runtime::session::rootfs::task::{create_traversable_dir_all, ensure_t
 use super::{
     BTRFS_IMAGE_CACHE_DIR, BtrfsImageCacheEntry, CACHE_METADATA_FILE, CACHE_ROOTFS_DIR,
     INTERNAL_IMAGE_CACHE_DIRS, ImageSourceCacheStatus, ImageSourceRootfs,
-    digest_from_digest_key_path_component, format_cache_metadata, materialize_btrfs_source_rootfs,
-    open_existing_store, open_store, parse_cache_metadata, remove_cache_entry_tree,
-    reset_cache_entry, safe_digest_key,
+    digest_from_digest_key_path_component, digest_from_reference, format_cache_metadata,
+    materialize_btrfs_source_rootfs, open_existing_store, open_store, parse_cache_metadata,
+    remove_cache_entry_tree, reset_cache_entry, safe_digest_key,
 };
 
 const STAGING_DIR: &str = ".staging";
@@ -563,24 +563,12 @@ fn sync_image_cache(
     if reference.is_empty() {
         bail!("image reference must not be empty");
     }
-    let selected_name = match resolve_local_selector(image_cache_root, reference)? {
-        SelectorResolution::One(row) if row_digest_selector_match(&row, reference).is_some() => {
-            row.selected_reference.clone()
-        }
-        _ => None,
-    };
-    let reference = resolve_sync_reference(reference, image_cache_root)?;
+    let (selection, selected_name) = resolve_sync_selection(reference, image_cache_root)?;
 
     let staging = ImageCacheStagingDir::create(image_cache_root)?;
     let staging_rootfs = staging.path().join(CACHE_ROOTFS_DIR);
-    let materialized = materialize_btrfs_source_rootfs(
-        &ImageSelection::Explicit {
-            reference: reference.to_owned(),
-        },
-        &staging_rootfs,
-        image_cache_root,
-        btrfs,
-    );
+    let materialized =
+        materialize_btrfs_source_rootfs(&selection, &staging_rootfs, image_cache_root, btrfs);
     let cleanup = staging.cleanup(btrfs);
 
     let mut rootfs = match (materialized, cleanup) {
@@ -756,6 +744,76 @@ enum SelectorResolution {
     None,
     One(ImageCacheListEntry),
     Multiple(Vec<ImageCacheListEntry>),
+}
+
+/// Resolves what `images sync` should materialize and which reference to record
+/// on the cache entry. Digest selectors follow their immutable digest with pull
+/// policy `Missing`. Tag selectors pull (`Always`, then cached `Missing` fallback)
+/// because a tag can move on the registry; once a tag move leaves two cached rows
+/// carrying the same tag, that shared tag is still unambiguous to sync.
+fn resolve_sync_selection(
+    reference: &str,
+    image_cache_root: &Path,
+) -> Result<(ImageSelection, Option<String>)> {
+    let local = resolve_local_selector(image_cache_root, reference)?;
+    let is_digest = digest_from_reference(reference).is_some()
+        || reference.starts_with("sha256-")
+        || match &local {
+            SelectorResolution::One(row) => row_digest_selector_match(row, reference).is_some(),
+            SelectorResolution::Multiple(rows) => rows
+                .iter()
+                .any(|row| row_digest_selector_match(row, reference).is_some()),
+            SelectorResolution::None => false,
+        };
+    if is_digest {
+        let selected_name = match &local {
+            SelectorResolution::One(row) => row.selected_reference.clone(),
+            _ => None,
+        };
+        let digest_reference = resolve_sync_reference(reference, image_cache_root)?;
+        return Ok((
+            ImageSelection::Explicit {
+                reference: digest_reference,
+            },
+            selected_name,
+        ));
+    }
+
+    let tag_reference = match &local {
+        SelectorResolution::None => reference.to_owned(),
+        SelectorResolution::One(row) => row.sync_reference().ok_or_else(|| {
+            anyhow!("image selector '{reference}' matched a row without a usable image reference")
+        })?,
+        SelectorResolution::Multiple(rows) => {
+            let mut references = rows.iter().map(ImageCacheListEntry::sync_reference);
+            let first = references.next().flatten();
+            match first {
+                Some(first)
+                    if references.all(|candidate| candidate.as_deref() == Some(first.as_str())) =>
+                {
+                    first
+                }
+                _ => bail!(
+                    "image selector '{reference}' matched multiple rows; refusing to sync; candidates: {}",
+                    format_selector_candidates(rows)
+                ),
+            }
+        }
+    };
+    if digest_from_reference(&tag_reference).is_some() {
+        return Ok((
+            ImageSelection::Explicit {
+                reference: tag_reference.clone(),
+            },
+            Some(tag_reference),
+        ));
+    }
+    Ok((
+        ImageSelection::ExplicitRefresh {
+            reference: tag_reference.clone(),
+        },
+        Some(tag_reference),
+    ))
 }
 
 fn resolve_sync_reference(reference: &str, image_cache_root: &Path) -> Result<String> {
@@ -1758,6 +1816,93 @@ mod tests {
         for internal in INTERNAL_IMAGE_CACHE_DIRS {
             assert!(snapshots.join(internal).join("scratch-marker").is_file());
         }
+    }
+
+    fn seed_named_cache_entry(cache_root: &Path, digest: &str, selected_image: &str) {
+        let entry = BtrfsImageCacheEntry::new(cache_root, digest).unwrap();
+        fs::create_dir_all(entry.rootfs_path.join("etc")).unwrap();
+        fs::write(
+            entry.metadata_path,
+            format!("selected_image={selected_image}\nimage_digest={digest}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sync_tag_refresh_handles_moved_tag_rows_and_keeps_digests_pinned() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+        let d1 = format!("sha256:{}", "a".repeat(63) + "0");
+        let d2 = format!("sha256:{}", "a".repeat(63) + "1");
+        let tag = "ghcr.io/zeroqn/cang:latest";
+        seed_named_cache_entry(&root, &d1, tag);
+        seed_named_cache_entry(&root, &d2, tag);
+
+        // A moved tag left two cache rows carrying the same tag: syncing the
+        // tag must still pull that tag, not refuse it as ambiguous.
+        let (selection, name) = resolve_sync_selection(tag, &root).unwrap();
+        assert_eq!(
+            selection,
+            ImageSelection::ExplicitRefresh {
+                reference: tag.to_owned()
+            }
+        );
+        assert_eq!(name.as_deref(), Some(tag));
+
+        // Explicit digest selectors follow the exact digest and keep its row name.
+        let (selection, name) = resolve_sync_selection(&d1, &root).unwrap();
+        assert_eq!(
+            selection,
+            ImageSelection::Explicit {
+                reference: d1.clone()
+            }
+        );
+        assert_eq!(name.as_deref(), Some(tag));
+        let digest_key = format!("sha256-{}", "a".repeat(63) + "0");
+        let (selection, _) = resolve_sync_selection(&digest_key, &root).unwrap();
+        assert_eq!(
+            selection,
+            ImageSelection::Explicit {
+                reference: d1.clone()
+            }
+        );
+
+        // An ambiguous digest prefix still fails before pulling anything.
+        let err = resolve_sync_selection("sha256:aaaaaaaa", &root).unwrap_err();
+        assert!(err.to_string().contains("matched multiple rows"), "{err:#}");
+    }
+
+    #[test]
+    fn sync_selector_resolution_handles_fresh_tags_and_mixed_prefix_ambiguity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("images");
+
+        let (selection, name) =
+            resolve_sync_selection("ghcr.io/zeroqn/cang:latest", &root).unwrap();
+        assert_eq!(
+            selection,
+            ImageSelection::ExplicitRefresh {
+                reference: "ghcr.io/zeroqn/cang:latest".to_owned()
+            }
+        );
+        assert_eq!(name.as_deref(), Some("ghcr.io/zeroqn/cang:latest"));
+
+        let unseen_digest = format!("sha256:{}", "d".repeat(64));
+        let (selection, _) = resolve_sync_selection(&unseen_digest, &root).unwrap();
+        assert_eq!(
+            selection,
+            ImageSelection::Explicit {
+                reference: unseen_digest
+            }
+        );
+
+        // A prefix shared by two *different* tags stays ambiguous.
+        let d1 = format!("sha256:{}", "1".repeat(64));
+        let d2 = format!("sha256:{}", "2".repeat(64));
+        seed_named_cache_entry(&root, &d1, "ghcr.io/one/cang:latest");
+        seed_named_cache_entry(&root, &d2, "ghcr.io/two/cang:latest");
+        let err = resolve_sync_selection("ghcr.io", &root).unwrap_err();
+        assert!(err.to_string().contains("matched multiple rows"), "{err:#}");
     }
 
     #[test]
