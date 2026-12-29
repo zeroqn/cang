@@ -537,6 +537,12 @@ Use it to reclaim or re-own directories cang created, or to nest a cang maintena
     #[command(name = "ps", about = "List active cang task VMs across workspaces")]
     Ps,
 
+    #[command(name = "tasks", about = "Maintain cang task state directories")]
+    Tasks {
+        #[command(subcommand)]
+        command: TasksCommand,
+    },
+
     #[command(
         name = "registry",
         about = "Run and inspect the host-side service registry guests discover services through"
@@ -755,6 +761,40 @@ pub(crate) enum ImagesCommand {
 }
 
 #[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub(crate) enum TasksCommand {
+    #[command(name = "prune", about = "Remove stale task state")]
+    Prune {
+        #[command(subcommand)]
+        command: PruneTasksCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub(crate) enum PruneTasksCommand {
+    #[command(
+        name = "orphan",
+        about = "Remove task directories that cang ps does not show as running"
+    )]
+    Orphan {
+        #[arg(
+            long = "dry-run",
+            action = ArgAction::SetTrue,
+            help = "Report what would be pruned without removing anything"
+        )]
+        dry_run: bool,
+
+        #[arg(
+            long = "min-age-secs",
+            value_name = "SECS",
+            value_parser = clap::value_parser!(u64),
+            default_value_t = crate::runtime::session::task_control::DEFAULT_ORPHAN_MIN_AGE_SECS,
+            help = "Only prune task directories without an active-task record when older than SECS (protects in-flight launches)"
+        )]
+        min_age_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
 pub(crate) enum NixCommand {
     #[command(
         name = "gc",
@@ -915,6 +955,11 @@ pub(crate) enum CliAction {
     Ps {
         log_settings: LogSettings,
     },
+    PruneOrphanTasks {
+        dry_run: bool,
+        min_age_secs: u64,
+        log_settings: LogSettings,
+    },
     Registry {
         command: RegistryCommand,
         log_settings: LogSettings,
@@ -1006,6 +1051,19 @@ impl Cli {
                 }
                 CliCommand::Ps => CliAction::Ps {
                     log_settings: LogSettings::from_process_env(self.log_level, self.debug),
+                },
+                CliCommand::Tasks { command } => match command {
+                    TasksCommand::Prune {
+                        command:
+                            PruneTasksCommand::Orphan {
+                                dry_run,
+                                min_age_secs,
+                            },
+                    } => CliAction::PruneOrphanTasks {
+                        dry_run,
+                        min_age_secs,
+                        log_settings: LogSettings::from_process_env(self.log_level, self.debug),
+                    },
                 },
                 CliCommand::Registry { command } => CliAction::Registry {
                     command,
@@ -3295,6 +3353,51 @@ fn parses_task_control_ps_and_kill_subcommands() {
         }
         other => panic!("expected kill action, got {other:?}"),
     }
+}
+
+#[test]
+fn parses_tasks_prune_orphan_with_dry_run_and_min_age() {
+    let cli = Cli::try_parse_from(["cang", "tasks", "prune", "orphan"])
+        .expect("tasks prune orphan should parse");
+    match cli.try_into_action().expect("valid action") {
+        crate::cli::CliAction::PruneOrphanTasks {
+            dry_run,
+            min_age_secs,
+            ..
+        } => {
+            assert!(!dry_run);
+            assert_eq!(
+                min_age_secs,
+                crate::runtime::session::task_control::DEFAULT_ORPHAN_MIN_AGE_SECS
+            );
+        }
+        other => panic!("expected prune orphan action, got {other:?}"),
+    }
+
+    let cli = Cli::try_parse_from([
+        "cang",
+        "tasks",
+        "prune",
+        "orphan",
+        "--dry-run",
+        "--min-age-secs",
+        "0",
+    ])
+    .expect("dry-run flags should parse");
+    match cli.try_into_action().expect("valid action") {
+        crate::cli::CliAction::PruneOrphanTasks {
+            dry_run,
+            min_age_secs,
+            ..
+        } => {
+            assert!(dry_run);
+            assert_eq!(min_age_secs, 0);
+        }
+        other => panic!("expected prune orphan action, got {other:?}"),
+    }
+
+    assert!(Cli::try_parse_from(["cang", "tasks", "prune"]).is_err());
+    assert!(Cli::try_parse_from(["cang", "tasks"]).is_err());
 }
 
 #[test]

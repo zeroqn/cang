@@ -1316,6 +1316,11 @@ pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
     if args.first().and_then(|arg| arg.to_str()) == Some(crate::runtime::swap_disk::INTERNAL_ARG) {
         return crate::runtime::swap_disk::run_internal(args.into_iter().skip(1).collect());
     }
+    if args.first().and_then(|arg| arg.to_str())
+        == Some(crate::runtime::session::task_control::PRUNE_INTERNAL_ARG)
+    {
+        return task_control::run_prune_internal(args.into_iter().skip(1).collect());
+    }
     rootfs::image_source::run_internal(args)
 }
 

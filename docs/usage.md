@@ -175,6 +175,38 @@ subsequent `ps` output. If cleanup fails after the VM process is gone, `cang
 kill` returns a visible error and leaves or restores the active record so rerun
 `cang kill <task-id-or-handle-selector>` can retry the same cleanup.
 
+### Pruning orphan task directories
+
+`cang ps` only lists task directories that hold an `active-task` record. A
+launch interrupted before its record is written, or a task whose exit left
+rootfs state behind after removing the record, leaves an orphan directory
+under `<state>/cang/<workspace>/tasks/<task-id>/` (often holding a large
+`rootfs-btrfs-snapshot`).
+
+Preview or run orphan cleanup across all workspaces under cang's app state
+directory (the same `state.location` root `cang ps` scans):
+
+```bash
+cang tasks prune orphan --dry-run
+cang tasks prune orphan
+```
+
+A task directory is pruned only when:
+
+- its `active-task` record exists and its recorded VM process is `Stale` or
+  `PidReused` (already gone; never signaled); or
+- it has no `active-task` record, was last modified more than
+  `--min-age-secs SECS` ago (default `600`), and has no process fd, cwd or root
+  open inside it and no mount point inside it. This guards an in-flight launch
+  between rootfs preparation and `active-task` creation.
+
+Running tasks, unreadable process identities, unparseable `active-task`
+records, symlinks, and non-directory entries are skipped. Removal runs inside
+cang's keep-id user namespace (`btrfs subvolume delete` plus the task
+directory tree). `--dry-run` prints `WOULD PRUNE` and `SKIP` lines without
+touching anything. Note that cleanup unlinks data; it does not securely wipe
+it.
+
 ## A workspace on its own disk
 
 `--workspace-disk PATH` serves `/workspace` from a btrfs filesystem in a

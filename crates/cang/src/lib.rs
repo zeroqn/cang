@@ -175,6 +175,31 @@ pub fn entrypoint() -> ExitCode {
                 }
             }
         }
+        CliAction::PruneOrphanTasks {
+            dry_run,
+            min_age_secs,
+            log_settings,
+        } => {
+            if let Err(err) = logging::init_tracing(&log_settings) {
+                eprintln!("cang: {err:#}");
+                return ExitCode::from(1);
+            }
+            match runtime::run_task_control_command(
+                runtime::session::task_control::TaskControlCommand::PruneOrphan {
+                    dry_run,
+                    min_age_secs,
+                },
+            ) {
+                Ok(output) => {
+                    print!("{output}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("cang: {err:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         CliAction::Registry {
             command,
             log_settings,

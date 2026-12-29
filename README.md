@@ -522,6 +522,7 @@ Run/help:
 ./result/bin/cang attach --force <task-id-or-handle-selector>
 ./result/bin/cang a <task-id-or-handle-selector>
 ./result/bin/cang kill <task-id-or-handle-selector>
+./result/bin/cang tasks prune orphan --dry-run
 ./result/bin/cang disk resize --containers 128G
 ./result/bin/cang disk reset --containers --force
 ./result/bin/cang disk resize --build 100G

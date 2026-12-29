@@ -13,9 +13,14 @@ const PROC_ROOT: &str = "/proc";
 const MIN_HANDLE_PREFIX_LEN: usize = 2;
 const TERM_GRACE: Duration = Duration::from_millis(500);
 
+mod prune;
+
+pub(crate) use prune::{DEFAULT_ORPHAN_MIN_AGE_SECS, PRUNE_INTERNAL_ARG, run_prune_internal};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskControlCommand {
     Ps,
+    PruneOrphan { dry_run: bool, min_age_secs: u64 },
     Kill { task_id: String },
     Attach { task_id: String, force: bool },
 }
@@ -266,6 +271,10 @@ pub(crate) fn run_task_control_command(
 ) -> Result<String> {
     match command {
         TaskControlCommand::Ps => render_ps(app_dir, &ProcfsInspector),
+        TaskControlCommand::PruneOrphan {
+            dry_run,
+            min_age_secs,
+        } => prune::prune_orphan_tasks(app_dir, dry_run, Duration::from_secs(min_age_secs)),
         TaskControlCommand::Kill { task_id } => kill_task(
             app_dir,
             &task_id,
