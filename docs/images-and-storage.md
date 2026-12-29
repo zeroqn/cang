@@ -476,7 +476,9 @@ debug level, and the launch is exactly what it was without it. The whole feature
 is an optimisation for the host's memory, never part of the boot contract.
 
 `cang --mem 8 --swap-disk 2G` reserves 2 GiB in a private `swap.raw` file
-in the task directory. The host refuses sparse allocation, tmpfs and ramfs.
+in the task directory. Before `fallocate`, the host sets `FS_NOCOW_FL` and clears `FS_COMPR_FL` and refuses
+the launch if the filesystem will not apply them (avoids CoW fragmentation
+and compression on btrfs). The host refuses sparse allocation, tmpfs and ramfs.
 The VM uses direct I/O. Normal teardown removes the file, but does not erase
 its contents securely. Use encrypted storage for sensitive workloads.
 

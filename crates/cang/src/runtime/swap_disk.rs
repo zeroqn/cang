@@ -13,7 +13,9 @@
 //! its guard; the helper also unlinks it after the VM worker exits, so a
 //! detached launch is still cleaned up when its guest ends. No sparse fallback:
 //! allocation is `fallocate(0)` and the result is checked for full block
-//! allocation.
+//! allocation. CoW and compression are disabled (`FS_NOCOW_FL` set,
+//! `FS_COMPR_FL` clear) before `fallocate` so CoW filesystems such as btrfs do
+//! not fragment or rewrite extents on random guest swap writes.
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
@@ -42,6 +44,11 @@ pub(crate) const MIN_SWAP_BYTES: u64 = 1024 * 1024;
 /// The file length must be a whole number of guest pages, and the raw block
 /// device must be a whole number of 512-byte sectors.
 pub(crate) const SWAP_ALIGNMENT_BYTES: u64 = 4096;
+
+/// `FS_NOCOW_FL` and `FS_COMPR_FL` from `<linux/fs.h>` (file flags, not btrfs's
+/// internal inode flag bits).
+const FS_NOCOW_FL: libc::c_int = 0x0000_0080;
+const FS_COMPR_FL: libc::c_int = 0x0000_0004;
 
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const RAMFS_MAGIC: u64 = 0x8584_58f6;
@@ -103,6 +110,52 @@ fn reject_memory_backed_filesystem(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn read_fs_flags(file: &fs::File, path: &Path) -> Result<libc::c_int> {
+    let mut flags: libc::c_int = 0;
+    // SAFETY: `file` is a live descriptor and `flags` is a writable `int`,
+    // which is what the kernel reads and writes for `FS_IOC_*FLAGS`.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to read file flags on swap disk '{}' (filesystem must support FS_IOC_GETFLAGS to disable CoW and compression)",
+                path.display()
+            )
+        });
+    }
+    Ok(flags)
+}
+
+/// Set `FS_NOCOW_FL` and clear `FS_COMPR_FL` before `fallocate` so preallocated
+/// extents start out non-CoW and uncompressed. Required, not best-effort: a
+/// filesystem that silently drops these bits on a swap carrier would fragment
+/// and amplify random swap overwrites.
+fn disable_cow_and_compression(file: &fs::File, path: &Path) -> Result<()> {
+    let flags = read_fs_flags(file, path)?;
+    let mut desired = (flags | FS_NOCOW_FL) & !FS_COMPR_FL;
+    if desired != flags {
+        // SAFETY: `file` is a live descriptor and `desired` is a readable
+        // `int` pointer valid for the duration of the ioctl.
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &mut desired) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to disable CoW and compression on swap disk '{}' via FS_IOC_SETFLAGS",
+                    path.display()
+                )
+            });
+        }
+    }
+    let after = read_fs_flags(file, path)?;
+    if after & FS_NOCOW_FL == 0 || after & FS_COMPR_FL != 0 {
+        bail!(
+            "swap disk '{}' does not have CoW and compression disabled after FS_IOC_SETFLAGS (flags {after:#x})",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Allocate `path` as a private, fully preallocated raw file of `size_bytes`.
 ///
 /// This is the child half of [`prepare`] (and directly exercised by unit
@@ -131,6 +184,10 @@ pub(crate) fn allocate_file(path: &Path, size_bytes: u64) -> Result<()> {
             return Err(io::Error::last_os_error())
                 .with_context(|| format!("failed to set mode 0600 on '{}'", path.display()));
         }
+
+        // Must run before fallocate so the preallocated extents themselves
+        // are created without CoW and without compression.
+        disable_cow_and_compression(&file, path)?;
 
         // fallocate(0) both sets the length and allocates the blocks. There is
         // deliberately no `set_len`/sparse fallback when it fails.
@@ -453,6 +510,21 @@ mod tests {
         assert_eq!(attachment.id, "cang-swap");
         assert_eq!(attachment.path, PathBuf::from("/state/task/swap.raw"));
         assert!(!attachment.read_only);
+    }
+
+    #[test]
+    fn allocated_swap_file_disables_cow_and_compression() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("swap.raw");
+        allocate_file(&path, 1024 * 1024).expect("swap file");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("reopen swap file");
+        let flags = read_fs_flags(&file, &path).expect("read flags");
+        assert_ne!(flags & FS_NOCOW_FL, 0, "FS_NOCOW_FL must be set");
+        assert_eq!(flags & FS_COMPR_FL, 0, "FS_COMPR_FL must be clear");
     }
 
     #[test]
