@@ -76,6 +76,43 @@ pub(crate) fn validate_size_bytes(size_bytes: u64) -> Result<()> {
     Ok(())
 }
 
+/// The largest swap disk the default automatic policy derives (`16 GiB`).
+pub(crate) const MAX_AUTO_SWAP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Automatic allocation uses at most one fourth of the filesystem's free bytes.
+const AUTO_FREE_SPACE_DIVISOR: u64 = 4;
+
+/// How a launch chooses its guest swap overflow disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapDiskPolicy {
+    /// Default: derive `ram / 2` capped at `MAX_AUTO_SWAP_BYTES`, bounded by free
+    /// space, and fall back to zram-only swap with a warning on failure.
+    Auto,
+    /// `--swap-disk off`: attach no swap disk.
+    Off,
+    /// `--swap-disk SIZE`: attach this exact size and fail closed on error.
+    Explicit(u64),
+}
+
+/// Parse `--swap-disk`: `off`, `auto`, or an explicit preallocated size.
+pub(crate) fn parse_cli_policy(value: &str) -> Result<SwapDiskPolicy> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(SwapDiskPolicy::Off),
+        "auto" => Ok(SwapDiskPolicy::Auto),
+        _ => parse_cli_size(value).map(SwapDiskPolicy::Explicit),
+    }
+}
+
+/// Size for the automatic policy from guest RAM and filesystem free bytes.
+pub(crate) fn derived_auto_size_bytes(ram_bytes: u64, available_bytes: u64) -> Option<u64> {
+    let desired = (ram_bytes / 2).min(MAX_AUTO_SWAP_BYTES);
+    let budget = (available_bytes / AUTO_FREE_SPACE_DIVISOR) & !(SWAP_ALIGNMENT_BYTES - 1);
+    let size = desired.min(budget);
+    if size < MIN_SWAP_BYTES {
+        return None;
+    }
+    Some(size)
+}
+
 /// The name of a memory-backed filesystem that must not host the swap file,
 /// or `None` for a disk-backed one.
 fn memory_backed_filesystem(magic: u64) -> Option<&'static str> {
@@ -376,6 +413,56 @@ pub(crate) fn prepare(task_state_dir: &Path, size_bytes: u64) -> Result<SwapDisk
     })
 }
 
+fn available_space_bytes(path: &Path) -> Result<u64> {
+    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    bytes.push(0);
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a NUL-terminated byte string that outlives the call,
+    // and `stat` is a valid, writable `statvfs` buffer.
+    let rc = unsafe { libc::statvfs(bytes.as_ptr() as *const libc::c_char, &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to read free space for the swap disk directory '{}'",
+                path.display()
+            )
+        });
+    }
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+/// Best-effort swap disk for the default launch: derives `ram / 2` (16 GiB cap)
+/// within a quarter of the filesystem's free space, and falls back to zram-only
+/// swap with a warning when no swap file can be allocated. Never fails a launch.
+pub(crate) fn prepare_auto(task_state_dir: &Path, ram_bytes: u64) -> Option<SwapDiskGuard> {
+    if let Err(err) = reject_memory_backed_filesystem(task_state_dir) {
+        eprintln!("cang: automatic swap disk skipped: {err:#}; continuing with zram swap only");
+        return None;
+    }
+    let available = match available_space_bytes(task_state_dir) {
+        Ok(available) => available,
+        Err(err) => {
+            eprintln!("cang: automatic swap disk skipped: {err:#}; continuing with zram swap only");
+            return None;
+        }
+    };
+    let Some(size_bytes) = derived_auto_size_bytes(ram_bytes, available) else {
+        eprintln!(
+            "cang: automatic swap disk skipped: only {available} bytes free on the task state filesystem (too little for a >=1 MiB swap disk within the free-space budget); continuing with zram swap only"
+        );
+        return None;
+    };
+    match prepare(task_state_dir, size_bytes) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            eprintln!(
+                "cang: automatic swap disk unavailable: {err:#}; continuing with zram swap only"
+            );
+            None
+        }
+    }
+}
+
 /// The internal child: allocate one swap file, here, as the id this process
 /// already runs as inside the keep-id namespace.
 pub(crate) fn run_internal(args: Vec<OsString>) -> Result<()> {
@@ -525,6 +612,50 @@ mod tests {
         let flags = read_fs_flags(&file, &path).expect("read flags");
         assert_ne!(flags & FS_NOCOW_FL, 0, "FS_NOCOW_FL must be set");
         assert_eq!(flags & FS_COMPR_FL, 0, "FS_COMPR_FL must be clear");
+    }
+
+    #[test]
+    fn cli_policy_accepts_off_auto_and_explicit_sizes() {
+        assert_eq!(parse_cli_policy("off").unwrap(), SwapDiskPolicy::Off);
+        assert_eq!(parse_cli_policy("OFF").unwrap(), SwapDiskPolicy::Off);
+        assert_eq!(parse_cli_policy(" auto ").unwrap(), SwapDiskPolicy::Auto);
+        assert_eq!(
+            parse_cli_policy("2G").unwrap(),
+            SwapDiskPolicy::Explicit(2 * 1024 * 1024 * 1024)
+        );
+        assert!(parse_cli_policy("0").is_err());
+    }
+
+    #[test]
+    fn derived_auto_size_is_half_ram_capped_at_16gib_and_bounded_by_free_space() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            derived_auto_size_bytes(2 * GIB, 100 * GIB),
+            Some(GIB),
+            "2 GiB guest RAM gets 1 GiB (matches the tested 2G+1G arm)"
+        );
+        assert_eq!(
+            derived_auto_size_bytes(25 * GIB, 100 * GIB),
+            Some(12 * GIB + 512 * 1024 * 1024)
+        );
+        assert_eq!(derived_auto_size_bytes(40 * GIB, 100 * GIB), Some(16 * GIB));
+        assert_eq!(derived_auto_size_bytes(64 * GIB, 100 * GIB), Some(16 * GIB));
+        assert_eq!(
+            derived_auto_size_bytes(16 * GIB, 8 * GIB),
+            Some(2 * GIB),
+            "free-space budget of one quarter of 8 GiB clamps 8 GiB down to 2 GiB"
+        );
+        assert_eq!(derived_auto_size_bytes(2 * GIB, 3 * 1024 * 1024), None);
+        assert_eq!(
+            derived_auto_size_bytes(2 * GIB, 100 * GIB - 4095),
+            Some(GIB),
+            "desired size is already page-aligned and smaller than the budget"
+        );
+        assert_eq!(
+            derived_auto_size_bytes(2 * GIB, 20 * 1024 * 1024 + 4095),
+            Some(5 * 1024 * 1024),
+            "clamped budget is rounded down to a 4 KiB multiple"
+        );
     }
 
     #[test]

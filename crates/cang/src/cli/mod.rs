@@ -282,9 +282,9 @@ pub(crate) struct Cli {
     #[arg(
         long = "swap-disk",
         value_name = "SIZE",
-        value_parser = parse_swap_disk_size_arg,
-        help = "Attach an ephemeral preallocated guest swap disk of this size, for example 16G (default off)",
-        long_help = "Attach one writable raw disk of SIZE as guest swap overflow (for example --swap-disk 16G), off by default.\n\nSIZE uses the same whole-number binary grammar as the other disk flags: bytes, K, M, G, T, KiB, MiB, GiB, or TiB. It must be at least 1 MiB (mkswap's minimum 10 pages) and a multiple of 4 KiB, and is the host file's full preallocated size. cang creates a private mode-0600 file in the task state directory with fallocate and refuses tmpfs/ramfs backing or any sparse fallback, then attaches it read-write through the normal libkrun block path (direct I/O). The file is ephemeral, unlinked when the launch ends; the guest finds the disk only by the virtio-blk serial 'cang-swap' at /sys/block/vd*/serial, with no environment variable or default policy change."
+        value_parser = parse_swap_disk_policy_arg,
+        help = "Guest swap disk size, off, or auto (default: auto, ram/2 capped at 16G)",
+        long_help = "Configure the guest swap overflow disk (default: auto).\n\nBy default (`auto`), cang derives half of guest RAM capped at 16 GiB (for example 1G for --mem 2, 6G for 12 GiB guest RAM), using at most one quarter of the task state filesystem's free space. If free space is too small, the backing filesystem is tmpfs/ramfs, or preallocation fails, `auto` warns and launches with zram swap only instead of failing.\n\nPass SIZE to force a fixed size, which fails the launch if it cannot be preallocated. SIZE uses the whole-number binary grammar: bytes, K, M, G, T, KiB, MiB, GiB, or TiB, at least 1 MiB and a multiple of 4 KiB. Pass `off` to attach no swap disk.\n\nThe file is private mode-0600, NOCOW and uncompressed on supporting filesystems, fallocate-preallocated without a sparse fallback, attached read-write over direct I/O, and unlinked at teardown. The guest finds it only by the virtio-blk serial 'cang-swap' and sets it up at priority 10 below zram (priority 100), reducing zram's logical capacity to its 25% physical budget. While a swap disk is attached, explicit `-- COMMAND` and `cang exec` jobs share a workload cgroup with `memory.high` at 56.25% of guest RAM; the default interactive shell stays outside it."
     )]
     swap_disk: Option<String>,
 
@@ -1487,8 +1487,8 @@ fn parse_permissions_arg(value: &str) -> Result<GuestPermissions, String> {
     value.parse()
 }
 
-fn parse_swap_disk_size_arg(value: &str) -> Result<String, String> {
-    crate::runtime::swap_disk::parse_cli_size(value)
+fn parse_swap_disk_policy_arg(value: &str) -> Result<String, String> {
+    crate::runtime::swap_disk::parse_cli_policy(value)
         .map(|_| value.trim().to_owned())
         .map_err(|err| format!("{err:#}"))
 }
@@ -1903,7 +1903,7 @@ mod tests {
                 .expect("valid options")
                 .swap_disk,
             None,
-            "--swap-disk is opt-in and has no default"
+            "--swap-disk has no explicit CLI value by default (the plan applies auto)"
         );
 
         let sized = Cli::try_parse_from(["cang", "--swap-disk", "16G"]).expect("16G should parse");
@@ -1923,6 +1923,15 @@ mod tests {
                 .swap_disk
                 .as_deref(),
             Some("1G")
+        );
+
+        let off = Cli::try_parse_from(["cang", "--swap-disk", "off"]).expect("off should parse");
+        assert_eq!(
+            off.try_into_runtime_options()
+                .expect("valid options")
+                .swap_disk
+                .as_deref(),
+            Some("off")
         );
 
         for bad in [

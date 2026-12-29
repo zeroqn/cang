@@ -47,9 +47,9 @@ pub(crate) struct LaunchPlan {
     /// `--workspace-format`: format a block device cang found empty. Only ever set
     /// with a device; the prepare path refuses it for an image.
     pub(crate) workspace_disk_format: bool,
-    /// `--swap-disk SIZE`: the validated byte size of this launch's ephemeral
-    /// guest swap overflow disk, or `None` for the default (no swap disk).
-    pub(crate) swap_disk_size_bytes: Option<u64>,
+    /// `--swap-disk` policy: automatic `ram / 2` (default), off, or an explicit
+    /// preallocated size for this launch's guest swap overflow disk.
+    pub(crate) swap_disk: crate::runtime::swap_disk::SwapDiskPolicy,
     /// Whether this launch also mounts the launch directory on the host, served
     /// by the guest's `/workspace` tree (`--workspace-relay`).
     pub(crate) workspace_relay: bool,
@@ -149,11 +149,12 @@ impl LaunchPlan {
         if let Some((path, _)) = &workspace_disk {
             workspace::validate_launch_unit(path)?;
         }
-        let swap_disk_size_bytes = options
+        let swap_disk = options
             .swap_disk
             .as_deref()
-            .map(crate::runtime::swap_disk::parse_cli_size)
-            .transpose()?;
+            .map(crate::runtime::swap_disk::parse_cli_policy)
+            .transpose()?
+            .unwrap_or(crate::runtime::swap_disk::SwapDiskPolicy::Auto);
         let workspace_server = options.workspace_serve;
         let workspace_relay = resolve_workspace_relay(
             options.workspace_relay,
@@ -205,7 +206,7 @@ impl LaunchPlan {
             workspace_disk: workspace_disk.as_ref().map(|(path, _)| path.clone()),
             workspace_disk_size_bytes: workspace_disk.as_ref().and_then(|(_, size)| *size),
             workspace_disk_format: options.workspace_format,
-            swap_disk_size_bytes,
+            swap_disk,
             workspace_relay,
             workspace_server,
             mem_gib: options.mem_gib,
@@ -820,25 +821,26 @@ mod tests {
     }
 
     #[test]
-    fn swap_disk_is_opt_in_and_its_size_is_checked_in_the_plan() {
+    fn swap_disk_defaults_to_auto_and_its_policy_is_checked_in_the_plan() {
+        use crate::runtime::swap_disk::SwapDiskPolicy;
+
         let default_plan = plan_with(runtime_options());
         assert_eq!(
-            default_plan.swap_disk_size_bytes, None,
-            "no --swap-disk means the default launch has no swap overflow disk"
+            default_plan.swap_disk,
+            SwapDiskPolicy::Auto,
+            "no --swap-disk selects the automatic swap disk policy"
         );
 
-        let mut options = runtime_options();
-        options.swap_disk = Some("16G".to_owned());
-        let plan = plan_with(options);
-        assert_eq!(plan.swap_disk_size_bytes, Some(16 * 1024 * 1024 * 1024));
-
-        let mut options = runtime_options();
-        options.swap_disk = Some("1G".to_owned());
-        assert_eq!(
-            plan_with(options).swap_disk_size_bytes,
-            Some(1024 * 1024 * 1024),
-            "1G is 1 GiB"
-        );
+        for (value, expected) in [
+            ("16G", SwapDiskPolicy::Explicit(16 * 1024 * 1024 * 1024)),
+            ("1G", SwapDiskPolicy::Explicit(1024 * 1024 * 1024)),
+            ("off", SwapDiskPolicy::Off),
+            ("auto", SwapDiskPolicy::Auto),
+        ] {
+            let mut options = runtime_options();
+            options.swap_disk = Some(value.to_owned());
+            assert_eq!(plan_with(options).swap_disk, expected, "value {value}");
+        }
 
         let dir = tempfile::tempdir().expect("tempdir should exist");
         for bad in ["0", "4097", "1.5G", "16GB"] {

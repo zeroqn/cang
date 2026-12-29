@@ -720,19 +720,30 @@ pub(crate) fn run(options: RuntimeOptions, profile_scope: RuntimeProfileScope) -
                     // below.
                     let mut launch_mounts = plan.bind_mounts.clone();
                     let mut launch_disks = disks.attachments();
-                    // `--swap-disk`: one private, preallocated ephemeral file in this
-                    // launch's task state directory, owned by the worker id. Dropped
-                    // (unlinked) when this block ends; the helper removes it after the
-                    // VM worker exits too, so detached launches leave nothing behind.
+                    // Swap disk (`auto` by default, explicit `SIZE`, or `off`): one
+                    // private, preallocated ephemeral file in this launch's task
+                    // state directory. Dropped (unlinked) when this block ends;
+                    // the helper removes it after the VM worker exits too, so
+                    // detached launches leave nothing behind. Explicit sizes fail
+                    // closed; `auto` degrades to zram-only swap with a warning.
                     let swap_disk_guard = profiler
                         .measure_result("swap_disk_preparation", || {
-                            plan.swap_disk_size_bytes.map_or(Ok(None), |size_bytes| {
-                                crate::runtime::swap_disk::prepare(
-                                    lease.handle().task_dir(),
-                                    size_bytes,
-                                )
-                                .map(Some)
-                            })
+                            use crate::runtime::swap_disk::SwapDiskPolicy;
+                            let task_dir = lease.handle().task_dir();
+                            match plan.swap_disk {
+                                SwapDiskPolicy::Off => Ok(None),
+                                SwapDiskPolicy::Explicit(size_bytes) => {
+                                    crate::runtime::swap_disk::prepare(task_dir, size_bytes)
+                                        .map(Some)
+                                }
+                                SwapDiskPolicy::Auto => {
+                                    let ram_bytes =
+                                        u64::from(config::resolve_ram_mib(plan.mem_gib)?)
+                                            * 1024
+                                            * 1024;
+                                    Ok(crate::runtime::swap_disk::prepare_auto(task_dir, ram_bytes))
+                                }
+                            }
                         })
                         .context("failed to prepare the cang swap disk")?;
                     match &swap_disk_guard {

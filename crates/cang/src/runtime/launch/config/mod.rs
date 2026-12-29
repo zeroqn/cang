@@ -24,7 +24,8 @@ pub(crate) use model::{
 #[cfg(test)]
 use self::codec::{decode_text_for_debug, push_field};
 #[cfg(test)]
-use self::components::resources::{default_ram_mib_from_meminfo, resolve_ram_mib};
+use self::components::resources::default_ram_mib_from_meminfo;
+pub(crate) use self::components::resources::resolve_ram_mib;
 
 impl LaunchConfig {
     /// Build the serialized helper/libkrun launch contract from explicit contributors.

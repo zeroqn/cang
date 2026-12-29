@@ -562,12 +562,24 @@ live in the topic docs:
 
 ---
 
-For optional guest swap on disk, run `cang --mem 8 --swap-disk 2G` with a
-matching guest image. With this flag, explicit launch commands and `cang exec`
-share a guest cgroup. Linux starts reclaim at 56.25% of configured guest RAM.
-The default interactive shell and jobs you type there stay outside this group.
-Use `cang exec TASK -- COMMAND` for heavy jobs. Leave RAM for the host. Disk swap can stall a busy guest
-and does not prevent freezes. Check `/proc/swaps` inside the guest.
+By default (`--swap-disk auto`), cang attaches an ephemeral preallocated guest
+swap disk sized at half of guest RAM, capped at 16 GiB (for example 1G for
+`--mem 2`, 6G for 12 GiB guest RAM) and bounded by one quarter of free space on
+the task state filesystem. If space is tight, the state filesystem is
+tmpfs/ramfs, or allocation fails, cang warns and launches with zram swap only.
+Pass `--swap-disk SIZE` (for example `--swap-disk 2G`) to force an exact size and
+fail closed if it cannot be allocated, or `--swap-disk off` to disable disk swap.
+Use a matching guest image.
+
+When the swap disk activates, the guest finds it by serial `cang-swap`, gives it
+priority 10 below zram (priority 100), and shrinks zram's logical capacity to its
+25% physical budget. With the `ram/2` default ratio, total nominal swap is 0.75x guest
+RAM (0.25x zram + 0.5x disk). While a swap disk is attached, explicit launch
+commands (`cang -- COMMAND`) and `cang exec` share a guest cgroup with
+`memory.high` at 56.25% of configured guest RAM. The default interactive shell
+and jobs you type there stay outside this group. Use `cang exec TASK -- COMMAND`
+for heavy jobs. Disk swap can still stall a busy guest and does not prevent
+freezes. Check `/proc/swaps` inside the guest.
 See [guest memory and swap](docs/images-and-storage.md#guest-memory-and-zram-swap).
 
 ## Persistent host mounts

@@ -475,11 +475,20 @@ such directory (its scope is root-owned), so placement is refused, logged at
 debug level, and the launch is exactly what it was without it. The whole feature
 is an optimisation for the host's memory, never part of the boot contract.
 
-`cang --mem 8 --swap-disk 2G` reserves 2 GiB in a private `swap.raw` file
-in the task directory. Before `fallocate`, the host sets `FS_NOCOW_FL` and clears `FS_COMPR_FL` and refuses
-the launch if the filesystem will not apply them (avoids CoW fragmentation
-and compression on btrfs). The host refuses sparse allocation, tmpfs and ramfs.
-The VM uses direct I/O. Normal teardown removes the file, but does not erase
+Disk swap is enabled by default in `auto` mode. The host derives
+`min(guest RAM / 2, 16 GiB)` (for example 1 GiB at `--mem 2`, 6 GiB at 12 GiB guest
+RAM) and clamps it to one quarter of the task state filesystem's available bytes,
+rounded down to 4 KiB. If the result is below 1 MiB, the state directory is on
+tmpfs/ramfs, or preallocation fails, `auto` prints a warning to stderr and
+launches with zram-only swap. `--swap-disk SIZE` forces an exact size and fails
+the launch closed on any of those errors. `--swap-disk off` attaches no swap
+disk, and `--swap-disk auto` explicitly selects the default policy.
+
+An active swap disk reserves its size in a private `swap.raw` file in the task
+directory. Before `fallocate`, the host sets `FS_NOCOW_FL` and clears `FS_COMPR_FL` and refuses
+allocation if the filesystem will not apply them (avoids CoW fragmentation
+and compression on btrfs). The host refuses sparse allocation. The VM uses
+direct I/O. Normal teardown removes the file, but does not erase
 its contents securely. Use encrypted storage for sensitive workloads.
 
 Use a matching `cang-guest-init`. Older images can leave the disk unused.
@@ -490,8 +499,10 @@ zram capacity to one quarter of RAM. Linux prefers zram (priority 100)
 over the disk (priority 10). If disk activation fails, the guest keeps the
 default zram capacity. The host does not wait for activation.
 
-With `--swap-disk`, `cang --mem 2 --swap-disk 1G -- make` and subsequent
-`cang exec` commands share a workload cgroup. In this example, `memory.high`
+Whenever a swap disk is attached (by default `auto` or an explicit `SIZE`,
+not with `--swap-disk off`), `cang -- COMMAND` and subsequent
+`cang exec` commands share a workload cgroup. At `--mem 2` (for example
+`cang --mem 2 -- make`), `memory.high`
 is 1,152 MiB (nine sixteenths, 56.25%, of configured guest RAM). This threshold applies
 to the group as a whole. Linux can throttle its processes and reclaim pages
 above the threshold. It is not a hard cap or a reservation. The default
@@ -499,7 +510,7 @@ interactive shell, its children and guest services stay outside the group.
 An explicit `-- bash` counts as a workload, even if you use it interactively.
 
 Keep the working set within RAM. Repeated disk reads can stall the guest
-and compete with host I/O. The flag does not reserve host RAM or change
+and compete with host I/O. Disk swap does not reserve host RAM or change
 `earlyoom`. The guest can still terminate a workload with free swap left.
 
 Guest RAM is fixed for the life of the microVM, so the guest also gets zram
